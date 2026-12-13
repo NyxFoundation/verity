@@ -6,20 +6,9 @@ version = 2
 yanked = "deny"
 ignore = [
     # `paste` is archived and unmaintained. It is a proc macro with no runtime surface, reached
-    # only transitively by two independent paths we do not control: alloy-primitives (via
-    # ethereum_ssz, pulled in by leanSig) and netlink-packet-core (via libp2p-quic). There is no
-    # vulnerability, only the unmaintained status. Revisit when either path drops it.
+    # only transitively through netlink-packet-core (libp2p's interface watcher). There is no
+    # vulnerability, only the unmaintained status. Revisit when that path drops it.
     "RUSTSEC-2024-0436",
-    # `ansi_term` is deprecated and unmaintained. It arrives through leanVM's tracing setup
-    # (`utils` -> `tracing-forest` -> `ansi_term`) and only colours log output. There is no
-    # vulnerability and no safe upgrade; the fix has to happen in `tracing-forest`. Revisit
-    # when leanVM's tracing dependency moves.
-    "RUSTSEC-2021-0139",
-    # `atomic-polyfill` is archived and unmaintained. It arrives through leanVM's proof
-    # serialization (`rec_aggregation` -> `postcard` -> `heapless` -> `atomic-polyfill`) and
-    # exists to emulate atomics on targets that lack them, which Verity's do not. There is no
-    # vulnerability and no safe upgrade. Revisit when `heapless` drops it.
-    "RUSTSEC-2023-0089",
     # `crypto-bigint` 0.5 is reached through both current secp256k1 stacks:
     # libp2p-identity and ENR -> k256 0.13 -> elliptic-curve 0.13. The advisory has no fixed
     # 0.5 release (the fix begins at 0.7.6), and neither upstream accepts that breaking major
@@ -48,121 +37,30 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
-# leanSig declares no `license` field in its manifest, so cargo-deny emits a standing
-# `no-license-field` warning for it. The check still passes on the strength of the file scan, which
-# resolves its Apache-2.0 LICENSE above this threshold. That scan is what satisfies the check, so a
-# `[[licenses.clarify]]` entry for leanSig changes nothing — do not add one.
-
-# leanVM is Apache-2.0, stated in a LICENSE file at its repository root. Its crates are
-# workspace members in subdirectories, none of which declares a `license` field or carries a
-# copy of that file, so neither the manifest scan nor the file scan finds anything and every
-# one of them reads as unlicensed. The clarifications below say what the repository says.
-#
-# This is the case the note above leanSig distinguishes: leanSig's package root *is* its
-# repository root, so its LICENSE is found and a clarification would be redundant. These have
-# no such file to find.
-#
-# `license-files` is empty on purpose. A hash entry would pin a file that does not exist in
-# these packages; the claim rests on the repository's LICENSE, not on a per-crate copy.
+# Four crates of leanVM's workspace that `lean-pq` depends on (`keccak256`, `lean_sphincs`,
+# `lean_vrf`, `lean_xmss`) declare no `license` field and carry no licence file of their own.
+# The repository is dual-licensed, `LICENSE-MIT` and `LICENSE-APACHE` at its root at the pinned
+# rev, which is also what `lean-pq`'s own manifest declares. `license-files = []` because
+# there is no file in the crate to hash; re-check these when the rev moves.
 
 [[licenses.clarify]]
-crate = "backend"
-expression = "Apache-2.0"
+crate = "keccak256"
+expression = "MIT OR Apache-2.0"
 license-files = []
 
 [[licenses.clarify]]
-crate = "lean_compiler"
-expression = "Apache-2.0"
+crate = "lean_sphincs"
+expression = "MIT OR Apache-2.0"
 license-files = []
 
 [[licenses.clarify]]
-crate = "lean_prover"
-expression = "Apache-2.0"
+crate = "lean_vrf"
+expression = "MIT OR Apache-2.0"
 license-files = []
 
 [[licenses.clarify]]
-crate = "lean_vm"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "leansig_wrapper"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "mt-air"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "mt-fiat-shamir"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "mt-field"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "mt-koala-bear"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "mt-poly"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "mt-sumcheck"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "mt-symetric"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "mt-utils"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "mt-whir"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "parallel"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "rec_aggregation"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "sub_protocols"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "system-info"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "utils"
-expression = "Apache-2.0"
-license-files = []
-
-[[licenses.clarify]]
-crate = "zk-alloc"
-expression = "Apache-2.0"
+crate = "lean_xmss"
+expression = "MIT OR Apache-2.0"
 license-files = []
 
 [bans]
@@ -172,17 +70,6 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# leanSig is not published to crates.io, so it is consumed as a rev-pinned git dependency.
-# Plonky3 arrives transitively through leanSig and is likewise unpublished. These entries only say
-# the hosts are sources we accept; the revisions are pinned elsewhere — leanSig's in Cargo.toml,
-# Plonky3's in Cargo.lock (see the leanSig comment in Cargo.toml for why it cannot live in either
-# manifest).
-allow-git = [
-    "https://github.com/leanEthereum/leanSig",
-    "https://github.com/leanEthereum/leanVM",
-    "https://github.com/Plonky3/Plonky3.git",
-    # leanVM's `leansig_wrapper` depends on a fast-keygen fork of leanSig that upstream has not
-    # merged. It arrives transitively and is branch-tracked at its source, so its revision is
-    # pinned in Cargo.lock like Plonky3's, not in any manifest we control.
-    "https://github.com/TomWambsgans/leanSig",
-]
+# `lean-pq` is not published to crates.io, so it is consumed as a rev-pinned git dependency
+# (the rev is in Cargo.toml). This entry only says the host is a source we accept.
+allow-git = ["https://github.com/leanEthereum/leanVM"]
