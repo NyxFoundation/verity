@@ -17,8 +17,11 @@
 
 pub mod error;
 pub mod execution_hash;
+pub mod fork_choice;
 pub mod genesis;
+pub mod gossip;
 pub mod state_transition;
+pub mod validator;
 
 pub use error::{Error, Result};
 pub use state_transition::Context;
