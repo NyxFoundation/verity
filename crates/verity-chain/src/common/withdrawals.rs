@@ -1,12 +1,20 @@
-//! Withdrawals.
+//! Withdrawals: PQ changed none of it.
+//!
+//! Every function here reads the same in Heze and in PQ: PQ did not modify it. The file is
+//! compiled once under each fork (`heze::` and `state_transition::`), against that fork's
+//! containers and that fork's versions of the functions PQ did modify.
+#![allow(unused_imports)]
+
+use std::collections::BTreeSet;
 
 use verity_types::{
-    BeaconState, ExecutionAddress, Gwei, ValidatorIndex, Withdrawal, WithdrawalIndex, preset::*,
-    ssz::ByteVector,
+    constants::*,
+    preset::*,
+    ssz::{self, ByteVector, Ssz},
 };
 
-use super::helpers::*;
-use crate::error::{Result, ensure};
+use super::{types::*, *};
+use crate::error::{Error, Result, ensure};
 
 /// `ExpectedWithdrawals`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -18,13 +26,16 @@ pub struct ExpectedWithdrawals {
     pub processed_validators_sweep_count: u64,
 }
 
-fn withdrawal_address(credentials: &verity_types::Bytes32) -> ExecutionAddress {
+pub(crate) fn withdrawal_address(credentials: &verity_types::Bytes32) -> ExecutionAddress {
     let mut address = [0u8; 20];
     address.copy_from_slice(&credentials.0[12..]);
     ByteVector(address)
 }
 
-fn withdrawn(withdrawals: &[&[Withdrawal]], validator_index: ValidatorIndex) -> Result<Gwei> {
+pub(crate) fn withdrawn(
+    withdrawals: &[&[Withdrawal]],
+    validator_index: ValidatorIndex,
+) -> Result<Gwei> {
     sum(withdrawals
         .iter()
         .flat_map(|part| part.iter())

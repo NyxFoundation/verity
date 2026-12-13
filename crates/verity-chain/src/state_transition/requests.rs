@@ -2,14 +2,16 @@
 
 use verity_types::{
     BeaconBlock, BeaconState, Builder, BuilderDepositRequest, BuilderExitRequest,
-    BuilderPendingPayment, BuilderPendingWithdrawal, BuilderPreregistration,
-    BuilderPreregistrationRequest, ConsolidationRequest, DepositRequest, ExecutionAddress,
-    ExecutionRequests, Gwei, PendingConsolidation, PendingDeposit, PendingPartialWithdrawal, Root,
-    Slot, VRFRoot, ValidatorIndex, ValidatorPreregistration, ValidatorPreregistrationRequest,
+    BuilderPendingWithdrawal, BuilderPreregistration, BuilderPreregistrationRequest,
+    ConsolidationRequest, DepositRequest, ExecutionAddress, ExecutionRequests, Gwei,
+    PendingConsolidation, PendingDeposit, PendingPartialWithdrawal, Root, Slot, VRFRoot,
+    ValidatorIndex, ValidatorPreregistration, ValidatorPreregistrationRequest,
     VoluntaryExitRequest, WithdrawalRequest, XMSSPubkey, constants::*, heze, preset::*,
     ssz::ByteVector,
 };
 
+#[allow(unused_imports)]
+use super::*;
 use super::{Context, helpers::*};
 use crate::error::{Result, ensure};
 
@@ -53,16 +55,6 @@ pub fn compute_pre_fork_execution_requests_root(requests: &ExecutionRequests) ->
         validator_pq_registrations: requests.validator_pq_registrations.clone(),
         builder_pq_registrations: requests.builder_pq_registrations.clone(),
     })
-}
-
-pub fn settle_builder_payment(state: &mut BeaconState, payment_index: u64) -> Result<()> {
-    ensure!(payment_index < state.builder_pending_payments.as_slice().len() as u64);
-    let payment = at_mut(state.builder_pending_payments.as_mut_slice(), payment_index)?;
-    let payment = core::mem::take(payment);
-    if payment.withdrawal.amount > 0 {
-        state.builder_pending_withdrawals.push(payment.withdrawal);
-    }
-    Ok(())
 }
 
 pub fn apply_parent_execution_payload(
@@ -310,15 +302,6 @@ pub fn queue_excess_active_balance(state: &mut BeaconState, index: ValidatorInde
     Ok(())
 }
 
-pub fn switch_to_compounding_validator(
-    state: &mut BeaconState,
-    index: ValidatorIndex,
-) -> Result<()> {
-    let validator = at_mut(&mut state.validators, index)?;
-    validator.withdrawal_credentials.0[0] = COMPOUNDING_WITHDRAWAL_PREFIX.0[0];
-    queue_excess_active_balance(state, index)
-}
-
 pub fn initiate_validator_consolidation(
     ctx: Context<'_>,
     state: &mut BeaconState,
@@ -410,15 +393,6 @@ pub fn process_consolidation_request(
         return Ok(());
     }
     initiate_validator_consolidation(ctx, state, source_index, target_index)
-}
-
-pub fn get_index_for_new_builder(state: &BeaconState) -> u64 {
-    let epoch = get_current_epoch(state);
-    state
-        .builders
-        .iter()
-        .position(|builder| builder.withdrawable_epoch <= epoch && builder.balance == 0)
-        .unwrap_or(state.builders.len()) as u64
 }
 
 pub fn add_builder_to_registry(
@@ -601,9 +575,4 @@ pub fn process_voluntary_exit_request(
         return Ok(());
     }
     initiate_validator_exit(ctx, state, index)
-}
-
-/// `BuilderPendingPayment.empty()`.
-pub fn empty_builder_pending_payment() -> BuilderPendingPayment {
-    BuilderPendingPayment::default()
 }

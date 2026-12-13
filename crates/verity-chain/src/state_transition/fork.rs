@@ -10,6 +10,8 @@ use verity_types::{
     ssz::ByteVector,
 };
 
+#[allow(unused_imports)]
+use super::*;
 use super::{Context, epoch::compute_orbit_indices, helpers::*};
 use crate::error::Result;
 
