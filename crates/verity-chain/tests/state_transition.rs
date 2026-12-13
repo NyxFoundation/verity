@@ -340,7 +340,7 @@ fn transition() {
             .meta_u64("blocks_count")
             .ok_or("meta has no blocks_count")?;
         let fork_block = case.meta_u64("fork_block");
-        let mut state = AnyState::Heze(Box::new(case.ssz("pre")?));
+        let mut state = AnyState::Heze(std::sync::Arc::new(case.ssz("pre")?));
         let mut outcome = Ok(());
         for i in 0..count {
             let fork = if fork_block.is_some_and(|fork_block| i <= fork_block) {

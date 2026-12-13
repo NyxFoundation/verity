@@ -19,7 +19,10 @@ use verity_types::{
 };
 
 use crate::{
-    Context, Error, execution_hash::compute_execution_block_hash, fork_choice::store::*,
+    Context, Error,
+    execution_hash::compute_execution_block_hash,
+    fork_choice::store::*,
+    forks::{self, AnyBlock},
     state_transition::*,
 };
 
@@ -262,22 +265,19 @@ pub fn compute_columns_for_custody_group(
 
 pub fn get_head_state(ctx: Context<'_>, store: &mut Store) -> crate::Result<Arc<BeaconState>> {
     let head_root = get_head(ctx, store)?.root;
-    let state = store
-        .block_states
-        .get(&head_root)
-        .cloned()
-        .ok_or(Error::Index)?;
-    if get_current_epoch(&state) < ctx.config.pq_fork_epoch {
+    let state = store.block_states.get(&head_root).ok_or(Error::Index)?;
+    let state_epoch = compute_epoch_at_slot(state.slot());
+    if state_epoch < ctx.config.pq_fork_epoch {
         return get_checkpoint_state(
             ctx,
             store,
             &Checkpoint {
-                epoch: get_current_epoch(&state),
+                epoch: state_epoch,
                 root: head_root,
             },
         );
     }
-    Ok(state)
+    own_state(state).cloned()
 }
 
 pub fn is_within_epoch(
@@ -342,7 +342,7 @@ pub fn should_build_on_full(
         ));
     }
     let _ = ctx;
-    if store.blocks.get(&head.root).ok_or(Error::Index)?.slot + 1 != slot {
+    if store.blocks.get(&head.root).ok_or(Error::Index)?.slot() + 1 != slot {
         return Ok(head.payload_status == PAYLOAD_STATUS_FULL);
     }
     if head.payload_status == PAYLOAD_STATUS_EMPTY {
@@ -369,7 +369,7 @@ pub fn is_valid_dependent_root(
     Ok(store
         .blocks
         .values()
-        .any(|block| block.parent_root == root && block.slot > dependent_slot))
+        .any(|block| block.parent_root() == root && block.slot() > dependent_slot))
 }
 
 pub fn get_builder_bid_limit(
@@ -410,12 +410,12 @@ pub fn is_bid_compatible_with_head(
         .get(&head_node.root)
         .cloned()
         .ok_or(Error::Index)?;
-    let head_bid = &head_block.body.signed_execution_payload_bid.message;
-    let builds_on_parent_block = bid.parent_block_root == head_block.parent_root;
+    let head_bid = head_block.bid();
+    let builds_on_parent_block = bid.parent_block_root == head_block.parent_root();
     let builds_on_parent_payload = bid.parent_block_hash == head_bid.parent_block_hash;
     if builds_on_parent_block && builds_on_parent_payload {
         // A proposer only builds on the head's parent to re-org the head
-        let bid_slot_ok = head_block.slot + 1 == bid.slot;
+        let bid_slot_ok = head_block.slot() + 1 == bid.slot;
         let head_late = is_head_late(store, &head_node.root)?;
         let proposer_equivocation = is_proposer_equivocation(store, &head_node.root)?;
         return Ok(bid_slot_ok && (head_late || proposer_equivocation));
@@ -431,19 +431,36 @@ pub fn is_bid_compatible_with_head(
 }
 
 pub fn get_max_payload_gas_limit(store: &Store, block: &BeaconBlock) -> crate::Result<u64> {
-    let bid = &block.body.signed_execution_payload_bid.message;
-    let mut block = block;
-    while store.blocks.contains_key(&block.parent_root) {
-        if is_parent_node_full(store, block)? {
+    max_payload_gas_limit(
+        store,
+        block.parent_root,
+        &block.body.signed_execution_payload_bid.message,
+    )
+}
+
+/// `get_max_payload_gas_limit` of a block the store holds, of either fork.
+pub fn get_max_payload_gas_limit_of(store: &Store, block: &AnyBlock) -> crate::Result<u64> {
+    max_payload_gas_limit(store, block.parent_root(), block.bid())
+}
+
+fn max_payload_gas_limit(
+    store: &Store,
+    mut parent_root: Root,
+    bid: &ExecutionPayloadBid,
+) -> crate::Result<u64> {
+    // `block` of the specification's loop, as its parent root and its bid
+    let mut block_bid = bid;
+    while let Some(parent) = store.blocks.get(&parent_root) {
+        if parent_payload_status(store, &parent_root, block_bid)? == PAYLOAD_STATUS_FULL {
             let parent_gas_limit = store
                 .payloads
-                .get(&block.parent_root)
+                .get(&parent_root)
                 .ok_or(Error::Index)?
-                .payload
-                .gas_limit;
+                .gas_limit();
             return add(parent_gas_limit, saturating_sub(parent_gas_limit / 1024, 1));
         }
-        block = store.blocks.get(&block.parent_root).ok_or(Error::Index)?;
+        block_bid = parent.bid();
+        parent_root = parent.parent_root();
     }
     Ok(bid.gas_limit)
 }
@@ -456,7 +473,7 @@ pub fn verify_attestation_payload_status(
     let block_root = data.beacon_block_root;
     let block = store.blocks.get(&block_root).ok_or(Error::Index)?;
     // [REJECT] For same-slot attestations, the payload cannot yet be present
-    if block.slot == data.slot && data.index != 0 {
+    if block.slot() == data.slot && data.index != 0 {
         return reject("same-slot attestation must attest with index 0");
     }
     if data.index != 1 {
@@ -545,7 +562,7 @@ pub fn validate_beacon_block_gossip(
         return ignore("parent payload is not verified");
     }
     // [REJECT] The block is from a higher slot than its parent
-    if block.slot <= parent.slot {
+    if block.slot <= parent.slot() {
         return reject("block is not from a higher slot than its parent");
     }
     // [REJECT] The current finalized checkpoint is an ancestor of the block
@@ -565,8 +582,10 @@ pub fn validate_beacon_block_gossip(
         return reject("bid's parent does not equal block's parent");
     }
     // [REJECT] The block is proposed by the expected proposer for the slot
-    let mut parent_state = BeaconState::clone(&parent_state);
-    process_slots(ctx, &mut parent_state, block.slot)?;
+    // The parent may be the last block before the upgrade: `process_slots` crosses it
+    let mut parent_state = parent_state;
+    forks::process_slots(ctx, &mut parent_state, block.slot)?;
+    let parent_state = own_state(&parent_state)?.clone();
     let expected_proposer = get_beacon_proposer_index(&parent_state)?;
     if block.proposer_index != expected_proposer {
         return reject("block proposer_index does not match expected proposer");
@@ -799,18 +818,14 @@ pub fn validate_beacon_attestation_gossip(
         .ok_or(Error::Index)?;
     // [IGNORE] The head state holds the attesting set of the target epoch: the
     // clock disparity admits a target two epochs before the head state's
-    if add(target_epoch, 1)? < get_current_epoch(&state) {
+    let state_epoch = compute_epoch_at_slot(state.slot());
+    if add(target_epoch, 1)? < state_epoch {
         return ignore("attestation epoch is older than the head state's previous epoch");
     }
-    if get_current_epoch(&state) < target_epoch {
-        let mut advanced = BeaconState::clone(&state);
-        process_slots(
-            ctx,
-            &mut advanced,
-            compute_start_slot_at_epoch(target_epoch)?,
-        )?;
-        state = Arc::new(advanced);
+    if state_epoch < target_epoch {
+        forks::process_slots(ctx, &mut state, compute_start_slot_at_epoch(target_epoch)?)?;
     }
+    let state = own_state(&state)?.clone();
     // [REJECT] The committee index is within the expected range
     let committees_per_slot = get_committee_count_per_slot(&state, target_epoch)?;
     if committee_index >= committees_per_slot {
@@ -882,13 +897,13 @@ pub fn validate_execution_payload_envelope_gossip(
     if payload.slot_number < finalized_slot {
         return ignore("envelope is from a slot before the latest finalized slot");
     }
-    let bid = &block.body.signed_execution_payload_bid.message;
+    let bid = block.bid();
     // [REJECT] The block's slot matches the payload's slot number
-    if block.slot != payload.slot_number {
+    if block.slot() != payload.slot_number {
         return reject("block's slot does not match payload's slot number");
     }
     // [REJECT] The envelope's parent beacon block root matches the block's parent root
-    if envelope.parent_beacon_block_root != block.parent_root {
+    if envelope.parent_beacon_block_root != block.parent_root() {
         return reject("envelope's parent beacon block root does not match the block's");
     }
     // [REJECT] The envelope is from the builder committed to by the bid
@@ -912,7 +927,9 @@ pub fn validate_execution_payload_envelope_gossip(
         return reject("envelope's execution requests root does not match the bid's");
     }
     // [REJECT] The number of transactions is within the limit implied by the parent payload's gas limit
-    let max_gas_limit = get_max_payload_gas_limit(store, block)?;
+    let max_gas_limit = get_max_payload_gas_limit_of(store, block)?;
+    // An envelope of this fork is for a block of this fork
+    let state = own_state(state)?;
     let max_payload_transactions = div(max_gas_limit, ctx.config.min_transaction_gas)?;
     if payload.transactions.len() as u64 > max_payload_transactions {
         return reject("too many transactions");
@@ -922,7 +939,7 @@ pub fn validate_execution_payload_envelope_gossip(
         return reject("payload's parent hash does not match the latest block hash");
     }
     // [REJECT] The payload's timestamp is correct with respect to the slot
-    if payload.timestamp != compute_time_at_slot(ctx, state.genesis_time, block.slot)? {
+    if payload.timestamp != compute_time_at_slot(ctx, state.genesis_time, block.slot())? {
         return reject("incorrect execution payload timestamp");
     }
     // [REJECT] The payload contains no empty transactions
@@ -995,7 +1012,7 @@ pub fn validate_payload_attestation_message_gossip(
         return reject("payload attestation's block failed validation");
     }
     // [IGNORE] The payload attestation's block is at the assigned slot
-    if block.slot != data.slot {
+    if block.slot() != data.slot {
         return ignore("payload attestation's block is not at the assigned slot");
     }
     let state = get_head_state(ctx, store)?;
@@ -1081,7 +1098,7 @@ pub fn validate_execution_payload_bid_gossip(
         return ignore("bid's parent block root is not a known beacon block");
     };
     // [REJECT] The bid is for a higher slot than its parent block
-    if bid.slot <= parent.slot {
+    if bid.slot <= parent.slot() {
         return reject("bid's slot is not higher than its parent's slot");
     }
     // [IGNORE] The bid's parent block has been imported
@@ -1089,7 +1106,7 @@ pub fn validate_execution_payload_bid_gossip(
         return ignore("bid's parent block post-state is unavailable");
     };
     // [IGNORE] The bid's slot is within the parent's proposer lookahead
-    if proposal_epoch > add(get_current_epoch(&state), MIN_SEED_LOOKAHEAD)? {
+    if proposal_epoch > add(compute_epoch_at_slot(state.slot()), MIN_SEED_LOOKAHEAD)? {
         return ignore("bid's slot is past the parent's proposer lookahead");
     }
     // [IGNORE] The matching proposer preferences have been seen
@@ -1121,11 +1138,13 @@ pub fn validate_execution_payload_bid_gossip(
         return ignore("bid is not compatible with the current head branch");
     }
     // [REJECT] The bid's previous randao is correct
-    if bid.prev_randao != get_randao_mix(&state, get_current_epoch(&state))? {
+    if bid.prev_randao != state.current_randao_mix()? {
         return reject("bid's previous randao is incorrect");
     }
-    let mut state = BeaconState::clone(&state);
-    process_slots(ctx, &mut state, bid.slot)?;
+    // The parent may be the last block before the upgrade: `process_slots` crosses it
+    let mut state = state;
+    forks::process_slots(ctx, &mut state, bid.slot)?;
+    let state = own_state(&state)?.clone();
     // [REJECT] The builder index is valid
     if bid.builder_index >= state.builders.len() as u64 {
         return reject("builder index out of range");
@@ -1166,6 +1185,10 @@ pub fn validate_execution_payload_bid_gossip(
             .payloads
             .get(&bid.parent_block_root)
             .ok_or(Error::Index)?;
+        // A payload from before the upgrade carries no request of this fork
+        let Ok(envelope) = own_envelope(envelope) else {
+            return ignore("the parent's payload is from before the upgrade");
+        };
         for request in envelope.execution_requests.builder_exits.iter() {
             let mut pubkey = [0u8; 36];
             pubkey.copy_from_slice(&request.pubkey.0[12..]);
@@ -1233,17 +1256,18 @@ pub fn validate_proposer_preferences_gossip(
     };
     // [REJECT] The dependent block's slot is not after the shuffling dependent slot
     let dependent_slot = compute_shuffling_dependent_slot(proposal_epoch)?;
-    if dependent_block.slot > dependent_slot {
+    if dependent_block.slot() > dependent_slot {
         return reject("dependent block is after the shuffling dependent slot");
     }
     // [IGNORE] The dependent block is a possible dependent block for the proposer lookahead
     if !is_valid_dependent_root(ctx, store, preferences.dependent_root, dependent_slot)? {
         return ignore("dependent block is not a possible dependent block");
     }
-    let mut state = BeaconState::clone(&state);
-    if state.slot < lookahead_start_slot {
-        process_slots(ctx, &mut state, lookahead_start_slot)?;
+    let mut state = state;
+    if state.slot() < lookahead_start_slot {
+        forks::process_slots(ctx, &mut state, lookahead_start_slot)?;
     }
+    let state = own_state(&state)?.clone();
     // [REJECT] The validator is the proposer for the given slot in the proposer lookahead
     let lookahead_index = sub(preferences.proposal_slot, lookahead_start_slot)?;
     if *at(state.proposer_lookahead.as_slice(), lookahead_index)? != preferences.validator_index {

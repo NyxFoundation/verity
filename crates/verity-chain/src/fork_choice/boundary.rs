@@ -321,7 +321,7 @@ impl RustForkChoice {
         let block = self.store.blocks.get(&node.root)?;
         Some(FcNode {
             root: node.root.0,
-            slot: block.slot,
+            slot: block.slot(),
             payload_status: u64::from(node.payload_status),
         })
     }
@@ -355,11 +355,13 @@ impl ForkChoice for RustForkChoice {
         self.transact(|ctx, store| {
             let target = single.data.target.clone();
             store::store_target_checkpoint_state(ctx, store, &target)?;
-            let target_state = store
-                .checkpoint_states
-                .get(&(target.epoch, target.root))
-                .ok_or(Error::Index)?
-                .clone();
+            let target_state = store::own_state(
+                store
+                    .checkpoint_states
+                    .get(&(target.epoch, target.root))
+                    .ok_or(Error::Index)?,
+            )?
+            .clone();
             let attestation = crate::validator::compute_attestation_from_group(
                 &target_state,
                 core::slice::from_ref(&single),
@@ -559,7 +561,11 @@ impl ForkChoice for RustForkChoice {
 
     fn block(&self, root: &[u8; 32], out: &mut [u8], len: &mut u64) -> u32 {
         write_ssz(
-            self.store.blocks.get(&Root::from(*root)).map(|b| &**b),
+            self.store
+                .blocks
+                .get(&Root::from(*root))
+                .and_then(|b| b.pq())
+                .map(|b| &**b),
             out,
             len,
         )
@@ -570,6 +576,7 @@ impl ForkChoice for RustForkChoice {
             self.store
                 .block_states
                 .get(&Root::from(*root))
+                .and_then(|s| s.pq())
                 .map(|s| &**s),
             out,
             len,
@@ -578,7 +585,11 @@ impl ForkChoice for RustForkChoice {
 
     fn payload(&self, root: &[u8; 32], out: &mut [u8], len: &mut u64) -> u32 {
         write_ssz(
-            self.store.payloads.get(&Root::from(*root)).map(|p| &**p),
+            self.store
+                .payloads
+                .get(&Root::from(*root))
+                .and_then(|p| p.pq())
+                .map(|p| &**p),
             out,
             len,
         )
@@ -587,7 +598,8 @@ impl ForkChoice for RustForkChoice {
     fn prune(&mut self) -> u32 {
         let store = &mut self.store;
         let finalized = store.finalized_checkpoint.clone();
-        let Some(finalized_slot) = store.blocks.get(&finalized.root).map(|block| block.slot) else {
+        let Some(finalized_slot) = store.blocks.get(&finalized.root).map(|block| block.slot())
+        else {
             return FC_UNKNOWN;
         };
         // Keep the finalized block and every block that descends from it.

@@ -6,6 +6,8 @@
 
 pub mod boundary;
 pub mod store;
+pub mod types;
 
+pub use crate::state_transition::common_fork_choice::*;
 pub use boundary::*;
 pub use store::*;

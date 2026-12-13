@@ -14,12 +14,19 @@ mod requests;
 mod common_block;
 #[path = "../common/epoch.rs"]
 mod common_epoch;
+#[path = "../common/fork_choice.rs"]
+pub(crate) mod common_fork_choice;
 #[path = "../common/helpers.rs"]
 mod common_helpers;
 #[path = "../common/requests.rs"]
 mod common_requests;
 #[path = "../common/withdrawals.rs"]
 mod common_withdrawals;
+
+/// What the fork choice of this fork does differently from Heze's.
+pub(crate) mod fork_choice {
+    pub use crate::fork_choice::store::*;
+}
 
 /// The constants of this fork.
 pub mod constants {
@@ -37,6 +44,7 @@ pub mod types {
 pub use block::*;
 pub use common_block::*;
 pub use common_epoch::*;
+pub use common_fork_choice::*;
 pub use common_helpers::*;
 pub use common_requests::*;
 pub use common_withdrawals::*;

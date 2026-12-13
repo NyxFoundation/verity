@@ -133,7 +133,7 @@ fn gossip(case: &Case) -> Result<(), String> {
         let flag = |key: &str| entry.get(key).is_some_and(|value| value == "true");
         if flag("failed") || flag("pending") {
             // Seen, with no post-state.
-            store.blocks.insert(root, Arc::new(signed.message.clone()));
+            store.blocks.insert(root, signed.message.clone().into());
         } else if i > 0 {
             // As the specification's own harness records a block: the state transition on
             // the parent's post-state, with no tick. The store's time stays at the anchor.
@@ -141,12 +141,13 @@ fn gossip(case: &Case) -> Result<(), String> {
                 store
                     .block_states
                     .get(&signed.message.parent_root)
+                    .and_then(|state| state.pq())
                     .ok_or("unknown parent")?,
             );
             verity_chain::state_transition::state_transition(ctx, &mut state, &signed, true)
                 .map_err(|e| format!("import of {name}: {e}"))?;
-            store.blocks.insert(root, Arc::new(signed.message.clone()));
-            store.block_states.insert(root, Arc::new(state));
+            store.blocks.insert(root, signed.message.clone().into());
+            store.block_states.insert(root, state.into());
             store.block_timeliness.insert(root, [true, true]);
             let size = verity_types::preset::PTC_SIZE_PQ as usize;
             store.payload_timeliness_vote.insert(root, vec![None; size]);
@@ -159,7 +160,7 @@ fn gossip(case: &Case) -> Result<(), String> {
         }
         if let Some(payload) = entry.get("payload") {
             let envelope: SignedExecutionPayloadEnvelope = case.ssz(payload)?;
-            store.payloads.insert(root, Arc::new(envelope.message));
+            store.payloads.insert(root, envelope.message.into());
         }
         match entry.get("payload_status").map(String::as_str) {
             Some("VALID") => drop(statuses.insert(root, PAYLOAD_STATUS_VALID)),
@@ -190,7 +191,9 @@ fn gossip(case: &Case) -> Result<(), String> {
         let checkpoint = Checkpoint { epoch, root };
         store.finalized_checkpoint = checkpoint.clone();
         for state in store.block_states.values_mut() {
-            if state.slot / verity_types::preset::SLOTS_PER_EPOCH > epoch {
+            if state.slot() / verity_types::preset::SLOTS_PER_EPOCH > epoch
+                && let verity_chain::forks::AnyState::Pq(state) = state
+            {
                 Arc::make_mut(state).finalized_checkpoint = checkpoint.clone();
             }
         }
