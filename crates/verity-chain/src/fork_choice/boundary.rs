@@ -312,7 +312,8 @@ fn write_bytes(bytes: Option<Result<Vec<u8>, Error>>, out: &mut [u8], len: &mut 
     }
 }
 
-fn fork_of(code: u32) -> Option<ForkName> {
+/// The fork an `FC_FORK_*` code names.
+pub fn fork_of(code: u32) -> Option<ForkName> {
     match code {
         FC_FORK_HEZE => Some(ForkName::Heze),
         FC_FORK_PQ => Some(ForkName::Pq),

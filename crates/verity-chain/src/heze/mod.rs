@@ -6,15 +6,17 @@
 //! in `common/`, compiled here against the Heze containers, and the files of this directory
 //! hold Heze's own versions of what PQ modified or removed.
 //!
-//! Signatures are BLS, by asm-crypto. Not here: the light client, and the validator's duties
-//! (aggregation, sync committee messages), which a node that only follows does not perform.
+//! Signatures are BLS, by asm-crypto. Not here: the light client, and of the validator's
+//! duties the aggregator's and the sync committee's (see `validator`).
 
 mod block;
 mod epoch;
 pub mod fork_choice;
+pub mod genesis;
 pub mod gossip;
 mod helpers;
 mod requests;
+pub mod validator;
 
 #[path = "../common/block.rs"]
 mod common_block;

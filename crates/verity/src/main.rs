@@ -134,6 +134,10 @@ struct TestnetArgs {
     /// `SLOT_DURATION_MS`, when not the preset's.
     #[arg(long)]
     slot_duration_ms: Option<u64>,
+    /// `PQ_FORK_EPOCH`. Above 0 the network starts in Heze, its validators sign with BLS
+    /// keys until that epoch, and it upgrades as it runs.
+    #[arg(long, default_value_t = 0)]
+    pq_fork_epoch: u64,
     /// Each validator's XMSS key covers leaves `1..=LEAVES`. A validator signs about four
     /// times an epoch.
     #[arg(long, default_value_t = 65_536)]
@@ -178,7 +182,7 @@ fn testnet(args: &TestnetArgs) -> Result<(), String> {
         }
     };
     fs::create_dir(&args.dir).map_err(|error| format!("{}: {error}", args.dir.display()))?;
-    let overrides = testnet::config_overrides(args.slot_duration_ms);
+    let overrides = testnet::config_overrides(args.slot_duration_ms, args.pq_fork_epoch);
     let config = Config::preset()
         .with_yaml(&overrides)
         .map_err(|error| error.to_string())?;
@@ -256,7 +260,7 @@ fn snapshot(status: &NodeStatus, genesis_fork_version: [u8; 4]) -> Snapshot {
     }
 }
 
-const TOPICS: [&str; 8] = [
+const TOPICS: [&str; verity_p2p::boundary::NET_TOPIC_COUNT] = [
     "beacon_block",
     "beacon_attestation",
     "attester_slashing",
@@ -265,6 +269,11 @@ const TOPICS: [&str; 8] = [
     "execution_payload_bid",
     "payload_attestation_message",
     "proposer_preferences",
+    "beacon_aggregate_and_proof",
+    "voluntary_exit",
+    "bls_to_execution_change",
+    "sync_committee_contribution_and_proof",
+    "sync_committee",
 ];
 const VERDICTS: [&str; 3] = ["accept", "ignore", "reject"];
 /// By `NET_PROTOCOL_*`.

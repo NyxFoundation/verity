@@ -6,6 +6,7 @@
 //! its `eth2` fork digest is this network's.
 
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -57,6 +58,27 @@ pub fn enr_fork_id(config: &NetworkConfig) -> [u8; 16] {
     id[4..8].copy_from_slice(&config.next_fork_version);
     id[8..].copy_from_slice(&config.next_fork_epoch.to_le_bytes());
     id
+}
+
+/// `syncnets`, a `Bitvector[SYNC_COMMITTEE_SUBNET_COUNT]`: every subnet before PQ, where
+/// this node subscribes to all four, and none from PQ on.
+#[must_use]
+pub fn syncnets(config: &NetworkConfig) -> u8 {
+    if config.heze {
+        (1 << crate::config::SYNC_COMMITTEE_SUBNET_COUNT) - 1
+    } else {
+        0
+    }
+}
+
+fn attnets(config: &NetworkConfig) -> [u8; ATTESTATION_SUBNET_COUNT / 8] {
+    let mut attnets = [0u8; ATTESTATION_SUBNET_COUNT / 8];
+    for subnet in &config.attestation_subnets {
+        if *subnet < ATTESTATION_SUBNET_COUNT as u64 {
+            attnets[(*subnet / 8) as usize] |= 1 << (*subnet % 8);
+        }
+    }
+    attnets
 }
 
 /// The fork digest of a record's `eth2` field.
@@ -126,12 +148,7 @@ pub fn build_enr(
         .listen_address
         .parse()
         .map_err(|error| format!("listen address: {error}"))?;
-    let mut attnets = [0u8; ATTESTATION_SUBNET_COUNT / 8];
-    for subnet in &config.attestation_subnets {
-        if *subnet < ATTESTATION_SUBNET_COUNT as u64 {
-            attnets[(*subnet / 8) as usize] |= 1 << (*subnet % 8);
-        }
-    }
+    let attnets = attnets(config);
     // `cgc`: big endian with no leading zero bytes; 0 is the empty string.
     let cgc = config.custody_group_count.to_be_bytes();
     let cgc = &cgc[cgc.iter().take_while(|byte| **byte == 0).count()..];
@@ -154,8 +171,12 @@ pub fn build_enr(
         .add_value_rlp("eth2", rlp_string(&enr_fork_id(config)))
         .add_value_rlp("attnets", rlp_string(&attnets))
         .add_value_rlp("cgc", rlp_string(cgc))
-        // No next fork is scheduled: the default value of the type.
-        .add_value_rlp("nfd", rlp_string(&[0u8; 4]));
+        // The digest of the next scheduled fork, or the default value of the type.
+        .add_value_rlp("nfd", rlp_string(&config.next_fork_digest));
+    if config.heze {
+        // "Nodes no longer include the `syncnets` field in their ENR after `PQ_FORK_EPOCH`."
+        builder.add_value_rlp("syncnets", rlp_string(&[syncnets(config)]));
+    }
     let enr = builder
         .build(&key)
         .map_err(|error| format!("ENR: {error}"))?;
@@ -164,7 +185,9 @@ pub fn build_enr(
 
 /// discv5, looking up random nodes and reporting those of this network.
 pub struct Discovery {
-    enr: Enr,
+    discv5: Arc<Discv5>,
+    /// The fork digest a discovered record must name.
+    fork_digest: Arc<Mutex<[u8; 4]>>,
     found: mpsc::Receiver<(PeerId, Vec<Multiaddr>)>,
 }
 
@@ -186,7 +209,7 @@ impl Discovery {
                 port: config.discovery_port,
             },
         };
-        let mut discv5: Discv5 = Discv5::new(enr.clone(), key, ConfigBuilder::new(listen).build())
+        let mut discv5: Discv5 = Discv5::new(enr, key, ConfigBuilder::new(listen).build())
             .map_err(|error| format!("discv5: {error}"))?;
         for bootnode in &config.bootnodes {
             if let Ok(bootnode) = bootnode.parse::<Enr>() {
@@ -201,14 +224,20 @@ impl Discovery {
             .await
             .map_err(|error| format!("discv5: {error}"))?;
         let (sender, found) = mpsc::channel(16);
-        let fork_digest = config.fork_digest;
+        let discv5 = Arc::new(discv5);
+        let fork_digest = Arc::new(Mutex::new(config.fork_digest));
+        let (lookups, wanted) = (discv5.clone(), fork_digest.clone());
         tokio::spawn(async move {
+            let discv5 = lookups;
             let mut interval = tokio::time::interval(LOOKUP_INTERVAL);
             loop {
                 interval.tick().await;
                 let Ok(records) = discv5.find_node(NodeId::random()).await else {
                     continue;
                 };
+                let fork_digest = *wanted
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 for record in records {
                     if enr_fork_digest(&record) != Some(fork_digest) {
                         continue;
@@ -222,13 +251,40 @@ impl Discovery {
                 }
             }
         });
-        Ok(Self { enr, found })
+        Ok(Self {
+            discv5,
+            fork_digest,
+            found,
+        })
     }
 
     /// The node's record, as text.
     #[must_use]
     pub fn local_enr(&self) -> String {
-        self.enr.to_base64()
+        self.discv5.local_enr().to_base64()
+    }
+
+    /// The node entered the fork `config` now describes: the record's `eth2`, `nfd`,
+    /// `attnets` and `syncnets` follow, and so does the digest discovery looks for. The new
+    /// record, as text.
+    pub fn enter_fork(&self, config: &NetworkConfig) -> String {
+        // A field that does not fit leaves the record as it was; these replace values of
+        // their own size.
+        let insert = |key: &str, value: &[u8]| {
+            let _ = self.discv5.enr_insert(key, &Bytes::copy_from_slice(value));
+        };
+        insert("eth2", &enr_fork_id(config));
+        insert("nfd", &config.next_fork_digest);
+        insert("attnets", &attnets(config));
+        // discv5 offers no removal: from PQ on the field stays and is empty.
+        if self.discv5.local_enr().get_raw_rlp("syncnets").is_some() {
+            insert("syncnets", &[syncnets(config)]);
+        }
+        *self
+            .fork_digest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config.fork_digest;
+        self.local_enr()
     }
 
     /// The next discovered node of this network and its addresses.

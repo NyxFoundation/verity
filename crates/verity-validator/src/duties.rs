@@ -8,8 +8,9 @@ use std::fmt;
 
 use verity_chain::{
     Context, Error,
-    fork_choice::boundary::{FC_OK, FcNode, ForkChoice, read_value},
+    fork_choice::boundary::{FC_OK, FcNode, ForkChoice, fork_of, read_value},
     fork_choice::store::get_ptc,
+    forks::{self, AnyEnvelope, AnySignedBlock, AnyState},
     state_transition::*,
     validator::*,
 };
@@ -19,7 +20,7 @@ use verity_types::{
     PayloadAttestationData, PayloadAttestationMessage, SignedBeaconBlock,
     SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SingleAttestation, Slot, XMSSPubkey,
     constants::*,
-    ssz::{ByteVector, decode, hash_tree_root},
+    ssz::{ByteVector, hash_tree_root},
 };
 
 use crate::keys::ValidatorKey;
@@ -105,14 +106,14 @@ pub struct Proposal {
 
 /// The keys of this node's validators and what they are told to build.
 pub struct Duties {
-    keys: Vec<(XMSSPubkey, ValidatorKey)>,
+    pub(crate) keys: Vec<(XMSSPubkey, ValidatorKey)>,
     /// The fee recipient of self-built payloads.
     pub fee_recipient: ExecutionAddress,
     /// The gas limit self-built payloads move towards.
     pub target_gas_limit: u64,
 }
 
-fn head(fork_choice: &mut dyn ForkChoice) -> Result<FcNode, DutyError> {
+pub(crate) fn head(fork_choice: &mut dyn ForkChoice) -> Result<FcNode, DutyError> {
     let mut node = FcNode::default();
     match fork_choice.get_head(&mut node) {
         FC_OK => Ok(node),
@@ -120,11 +121,38 @@ fn head(fork_choice: &mut dyn ForkChoice) -> Result<FcNode, DutyError> {
     }
 }
 
-fn block_state(fork_choice: &dyn ForkChoice, root: &[u8; 32]) -> Result<BeaconState, DutyError> {
-    let bytes = read_value(|out, len, fork| fork_choice.block_state(root, out, len, fork))
-        .map_err(DutyError::ForkChoice)?
-        .0;
-    Ok(decode(&bytes)?)
+/// `store.block_states[root]`, of whichever fork the block is.
+pub(crate) fn block_state(
+    fork_choice: &dyn ForkChoice,
+    root: &[u8; 32],
+) -> Result<AnyState, DutyError> {
+    let (bytes, fork) = read_value(|out, len, fork| fork_choice.block_state(root, out, len, fork))
+        .map_err(DutyError::ForkChoice)?;
+    let fork = fork_of(fork).ok_or(DutyError::ForkChoice(fork))?;
+    Ok(AnyState::decode(fork, &bytes)?)
+}
+
+/// `store.payloads[root]`.
+pub(crate) fn payload(
+    fork_choice: &dyn ForkChoice,
+    root: &[u8; 32],
+) -> Result<AnyEnvelope, DutyError> {
+    let (bytes, fork) = read_value(|out, len, fork| fork_choice.payload(root, out, len, fork))
+        .map_err(DutyError::ForkChoice)?;
+    let fork = fork_of(fork).ok_or(DutyError::ForkChoice(fork))?;
+    Ok(AnyEnvelope::decode(fork, &bytes)?)
+}
+
+/// `compute_new_state_root(parent_state, block)`, where the block may be the first after
+/// the upgrade and its parent's state Heze's.
+pub(crate) fn new_state_root(
+    ctx: Context<'_>,
+    parent_state: &AnyState,
+    signed_block: AnySignedBlock,
+) -> Result<verity_types::Root, Error> {
+    let mut state = parent_state.clone();
+    forks::state_transition(ctx, &mut state, &signed_block, false)?;
+    state.hash_tree_root()
 }
 
 impl Duties {
@@ -160,7 +188,10 @@ impl Duties {
             .map(|(_, key)| key)
     }
 
-    fn leaf(record: &mut dyn SigningRecord, key: &ValidatorKey) -> Result<u64, DutyError> {
+    pub(crate) fn leaf(
+        record: &mut dyn SigningRecord,
+        key: &ValidatorKey,
+    ) -> Result<u64, DutyError> {
         let leaf = record
             .next_leaf(&key.pubkey(), key.first_leaf())
             .ok_or(DutyError::Record)?;
@@ -192,9 +223,14 @@ impl Duties {
         // `parent_state` is the head's post-state; `state` is that state at the block's slot.
         let parent_state = block_state(fork_choice, &head.root)?;
         let mut state = parent_state.clone();
-        process_slots(ctx, &mut state, slot)?;
-        let proposer_index = get_beacon_proposer_index(&state)?;
-        let Some(key) = self.key(&state, proposer_index) else {
+        forks::process_slots(ctx, &mut state, slot)?;
+        // A slot before the upgrade is proposed by the duties of that fork.
+        let Some(state) = state.pq() else {
+            return Ok(None);
+        };
+        let state: &BeaconState = state;
+        let proposer_index = get_beacon_proposer_index(state)?;
+        let Some(key) = self.key(state, proposer_index) else {
             return Ok(None);
         };
 
@@ -210,19 +246,21 @@ impl Duties {
         }
         let build_on_full = build_on_full != 0;
         let parent_execution_requests = if build_on_full {
-            let envelope: ExecutionPayloadEnvelope = decode(
-                &read_value(|out, len, fork| fork_choice.payload(&head.root, out, len, fork))
-                    .map_err(DutyError::ForkChoice)?
-                    .0,
-            )?;
-            envelope.execution_requests
+            match payload(fork_choice, &head.root)? {
+                AnyEnvelope::Pq(envelope) => envelope.execution_requests.clone(),
+                // The parent's payload is from before the upgrade: its requests, in this
+                // fork's container.
+                AnyEnvelope::Heze(envelope) => {
+                    forks::post_fork_execution_requests(&envelope.execution_requests)
+                }
+            }
         } else {
             ExecutionRequests::default()
         };
 
         let (head_block_hash, attributes) = prepare_execution_payload(
             ctx,
-            &state,
+            state,
             build_on_full,
             &parent_execution_requests,
             self.fee_recipient,
@@ -255,7 +293,7 @@ impl Duties {
         // the verdict is `compute_new_state_root` below.
         let mut scratch = state.clone();
         let attestations: Vec<_> =
-            compute_block_attestations(ctx, &state, single_attestations, &[])?
+            compute_block_attestations(ctx, state, single_attestations, &[])?
                 .into_iter()
                 .filter(|attestation| {
                     process_attestation(ctx, &mut scratch, attestation, head.slot).is_ok()
@@ -279,12 +317,18 @@ impl Duties {
             body,
             ..BeaconBlock::default()
         };
-        block.state_root = match compute_new_state_root(ctx, &parent_state, &block) {
+        let unsigned = |block: &BeaconBlock| {
+            AnySignedBlock::from(SignedBeaconBlock {
+                message: block.clone(),
+                ..SignedBeaconBlock::default()
+            })
+        };
+        block.state_root = match new_state_root(ctx, &parent_state, unsigned(&block)) {
             Ok(root) => root,
             // A block without attestations is better than no block.
             Err(_) if !block.body.attestations.is_empty() => {
                 block.body.attestations = Default::default();
-                compute_new_state_root(ctx, &parent_state, &block)?
+                new_state_root(ctx, &parent_state, unsigned(&block))?
             }
             Err(error) => return Err(error.into()),
         };
@@ -293,7 +337,7 @@ impl Duties {
         if !record.advance(&key.pubkey(), KIND_PROPOSAL, slot) {
             return Err(DutyError::Record);
         }
-        let signature = get_block_signature(ctx, &state, &block, key, Self::leaf(record, key)?)?;
+        let signature = get_block_signature(ctx, state, &block, key, Self::leaf(record, key)?)?;
         let envelope = ExecutionPayloadEnvelope {
             payload,
             execution_requests,
@@ -303,7 +347,7 @@ impl Duties {
         };
         let envelope_signature = get_execution_payload_envelope_signature(
             ctx,
-            &state,
+            state,
             &envelope,
             key,
             Self::leaf(record, key)?,
@@ -333,21 +377,25 @@ impl Duties {
         }
         let head = head(fork_choice)?;
         let mut state = block_state(fork_choice, &head.root)?;
-        if state.slot < slot {
-            process_slots(ctx, &mut state, slot)?;
+        if state.slot() < slot {
+            forks::process_slots(ctx, &mut state, slot)?;
         }
+        let Some(state) = state.pq() else {
+            return Ok(Vec::new());
+        };
+        let state: &BeaconState = state;
         let data = get_attestation_data(
-            &state,
+            state,
             ByteVector(head.root),
             head.slot,
             head.payload_status == PAYLOAD_STATUS_FULL,
             slot,
         )?;
         let mut attestations = Vec::new();
-        for committee_index in 0..get_committee_count_per_slot(&state, compute_epoch_at_slot(slot))?
+        for committee_index in 0..get_committee_count_per_slot(state, compute_epoch_at_slot(slot))?
         {
-            for attester_index in get_beacon_committee(&state, slot, committee_index)? {
-                let Some(key) = self.key(&state, attester_index) else {
+            for attester_index in get_beacon_committee(state, slot, committee_index)? {
+                let Some(key) = self.key(state, attester_index) else {
                     continue;
                 };
                 if !record.advance(&key.pubkey(), KIND_ATTESTATION, slot) {
@@ -360,7 +408,7 @@ impl Duties {
                     committee_index,
                     attester_index,
                     data: data.clone(),
-                    signature: get_attestation_signature(ctx, &state, &data, key, leaf)?,
+                    signature: get_attestation_signature(ctx, state, &data, key, leaf)?,
                 });
             }
         }
@@ -385,6 +433,10 @@ impl Duties {
             return Ok(Vec::new());
         }
         let state = block_state(fork_choice, &head.root)?;
+        let Some(state) = state.pq() else {
+            return Ok(Vec::new());
+        };
+        let state: &BeaconState = state;
         let mut verified = 0u32;
         match fork_choice.is_payload_verified(&head.root, &mut verified) {
             FC_OK => {}
@@ -399,8 +451,8 @@ impl Duties {
             blob_data_available: verified != 0,
         };
         let mut messages = Vec::new();
-        for validator_index in get_ptc(ctx, &state, slot)?.iter().copied() {
-            let Some(key) = self.key(&state, validator_index) else {
+        for validator_index in get_ptc(ctx, state, slot)?.iter().copied() {
+            let Some(key) = self.key(state, validator_index) else {
                 continue;
             };
             // A validator can hold several seats of the committee; it votes once.
@@ -413,9 +465,7 @@ impl Duties {
             messages.push(PayloadAttestationMessage {
                 validator_index,
                 data: data.clone(),
-                signature: get_payload_attestation_message_signature(
-                    ctx, &state, &data, key, leaf,
-                )?,
+                signature: get_payload_attestation_message_signature(ctx, state, &data, key, leaf)?,
             });
         }
         Ok(messages)

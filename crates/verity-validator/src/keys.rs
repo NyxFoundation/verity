@@ -1,4 +1,5 @@
-//! A validator's keys: its XMSS signing key and its VRF key.
+//! A validator's keys: its XMSS signing key and its VRF key, and the BLS key it signs with
+//! before the upgrade when its network starts in Heze.
 //!
 //! The specification's keys cover `2^32` leaves and slots, and growing one hashes all of
 //! them, which takes hours. A key file therefore states the range its keys were grown over,
@@ -11,7 +12,9 @@ use std::fmt;
 
 use verity_chain::validator::XmssSign;
 use verity_crypto::{XmssSecretKey, vrf::VrfKey};
-use verity_types::{Bytes36, VRFProof, VRFRoot, XMSSPubkey, XMSSSignature, ssz::ByteVector};
+use verity_types::{
+    BLSPubkey, Bytes36, VRFProof, VRFRoot, XMSSPubkey, XMSSSignature, ssz::ByteVector,
+};
 
 /// What a key file holds: two seeds and the ranges their keys are grown over.
 #[derive(Clone, PartialEq, Eq)]
@@ -24,6 +27,9 @@ pub struct KeyFile {
     pub last_leaf: u32,
     /// The slots the VRF key can reveal: `0..=last_slot`.
     pub last_slot: u32,
+    /// The BLS secret key of the validator before the upgrade, when its network starts in
+    /// Heze.
+    pub bls_secret: Option<[u8; 32]>,
 }
 
 impl fmt::Debug for KeyFile {
@@ -53,14 +59,18 @@ impl KeyFile {
     /// The file's text: one `name: value` per line.
     #[must_use]
     pub fn to_text(&self) -> String {
-        format!(
+        let mut text = format!(
             "xmss_seed: {}\nvrf_seed: {}\nfirst_leaf: {}\nlast_leaf: {}\nlast_slot: {}\n",
             hex::encode(self.xmss_seed),
             hex::encode(self.vrf_seed),
             self.first_leaf,
             self.last_leaf,
             self.last_slot
-        )
+        );
+        if let Some(secret) = self.bls_secret {
+            text.push_str(&format!("bls_secret: {}\n", hex::encode(secret)));
+        }
+        text
     }
 
     pub fn from_text(text: &str) -> Result<Self, KeyError> {
@@ -87,6 +97,10 @@ impl KeyFile {
             first_leaf: number("first_leaf")?,
             last_leaf: number("last_leaf")?,
             last_slot: number("last_slot")?,
+            bls_secret: match field("bls_secret") {
+                Ok(_) => Some(seed("bls_secret")?),
+                Err(_) => None,
+            },
         })
     }
 
@@ -101,11 +115,22 @@ impl KeyFile {
             .map_err(|error| KeyError(error.to_string()))?;
         let vrf = VrfKey::pruned(self.vrf_seed, 0..=self.last_slot)
             .map_err(|error| KeyError(error.to_string()))?;
+        let bls = match self.bls_secret {
+            Some(secret) => Some((
+                secret,
+                ByteVector(
+                    verity_crypto::bls::sk_to_pk(&secret)
+                        .ok_or_else(|| KeyError("`bls_secret` is not a BLS secret key".into()))?,
+                ),
+            )),
+            None => None,
+        };
         Ok(ValidatorKey {
             xmss,
             vrf,
             first_leaf: self.first_leaf,
             last_leaf: self.last_leaf,
+            bls,
         })
     }
 }
@@ -116,9 +141,32 @@ pub struct ValidatorKey {
     vrf: VrfKey,
     first_leaf: u32,
     last_leaf: u32,
+    bls: Option<([u8; 32], BLSPubkey)>,
 }
 
 impl ValidatorKey {
+    /// The validator's BLS public key before the upgrade, when it has one.
+    #[must_use]
+    pub fn bls_pubkey(&self) -> Option<BLSPubkey> {
+        self.bls.map(|(_, pubkey)| pubkey)
+    }
+
+    /// The BLS secret key.
+    #[must_use]
+    pub fn bls_secret(&self) -> Option<&[u8; 32]> {
+        self.bls.as_ref().map(|(secret, _)| secret)
+    }
+
+    /// The 72 bytes a validator registers for the upgrade: its XMSS public key, then its
+    /// VRF root.
+    #[must_use]
+    pub fn pq_data(&self) -> [u8; 72] {
+        let mut data = [0u8; 72];
+        data[..36].copy_from_slice(&self.xmss.pubkey());
+        data[36..].copy_from_slice(&self.vrf.root());
+        data
+    }
+
     #[must_use]
     pub fn pubkey(&self) -> XMSSPubkey {
         ByteVector(self.xmss.pubkey())
@@ -176,6 +224,7 @@ mod tests {
             first_leaf: 1,
             last_leaf: 64,
             last_slot: 255,
+            bls_secret: Some([5; 32]),
         };
         assert_eq!(KeyFile::from_text(&file.to_text()), Ok(file.clone()));
         assert!(!format!("{file:?}").contains("0303"));
@@ -190,6 +239,7 @@ mod tests {
             first_leaf: 1,
             last_leaf: 4,
             last_slot: 7,
+            bls_secret: None,
         }
         .grow()
         .expect("keys");
@@ -213,6 +263,7 @@ mod tests {
             first_leaf: 0,
             last_leaf: 4,
             last_slot: 7,
+            bls_secret: None,
         };
         assert!(zero.grow().is_err());
     }

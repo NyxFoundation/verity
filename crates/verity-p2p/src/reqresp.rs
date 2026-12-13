@@ -29,6 +29,8 @@ pub enum Protocol {
     Goodbye,
     Ping,
     MetaData,
+    /// GetMetaData v3, of the chain before PQ: the MetaData with `syncnets`.
+    MetaDataV3,
     BeaconBlocksByRange,
     BeaconBlocksByRoot,
     BeaconBlocksByHead,
@@ -37,11 +39,12 @@ pub enum Protocol {
 }
 
 /// Every protocol, in the order the behaviours are built.
-pub const PROTOCOLS: [Protocol; 9] = [
+pub const PROTOCOLS: [Protocol; 10] = [
     Protocol::Status,
     Protocol::Goodbye,
     Protocol::Ping,
     Protocol::MetaData,
+    Protocol::MetaDataV3,
     Protocol::BeaconBlocksByRange,
     Protocol::BeaconBlocksByRoot,
     Protocol::BeaconBlocksByHead,
@@ -56,6 +59,7 @@ impl AsRef<str> for Protocol {
             Self::Goodbye => "/eth2/beacon_chain/req/goodbye/1/ssz_snappy",
             Self::Ping => "/eth2/beacon_chain/req/ping/1/ssz_snappy",
             Self::MetaData => "/eth2/beacon_chain/req/metadata/4/ssz_snappy",
+            Self::MetaDataV3 => "/eth2/beacon_chain/req/metadata/3/ssz_snappy",
             Self::BeaconBlocksByRange => {
                 "/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy"
             }
@@ -104,7 +108,7 @@ impl Protocol {
             Self::ExecutionPayloadEnvelopesByRoot => {
                 NET_PROTOCOL_EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT
             }
-            Self::Goodbye | Self::Ping | Self::MetaData => 0,
+            Self::Goodbye | Self::Ping | Self::MetaData | Self::MetaDataV3 => 0,
         }
     }
 
@@ -116,7 +120,7 @@ impl Protocol {
             // earliest_available_slot
             Self::Status => 4 + 32 + 8 + 32 + 8 + 8,
             Self::Goodbye | Self::Ping => 8,
-            Self::MetaData => 0,
+            Self::MetaData | Self::MetaDataV3 => 0,
             // start_slot, count, step
             Self::BeaconBlocksByRange => 24,
             // List[Root, MAX_REQUEST_BLOCKS_DENEB] / List[Root, MAX_REQUEST_PAYLOADS]
@@ -139,6 +143,8 @@ impl Protocol {
             Self::Ping => 8,
             // seq_number, attnets, custody_group_count
             Self::MetaData => 24,
+            // seq_number, attnets, syncnets, custody_group_count
+            Self::MetaDataV3 => 25,
             Self::BeaconBlocksByRange
             | Self::BeaconBlocksByRoot
             | Self::BeaconBlocksByHead
@@ -152,7 +158,7 @@ impl Protocol {
     pub const fn max_chunks(self) -> usize {
         match self {
             Self::Goodbye => 0,
-            Self::Status | Self::Ping | Self::MetaData => 1,
+            Self::Status | Self::Ping | Self::MetaData | Self::MetaDataV3 => 1,
             Self::BeaconBlocksByRange
             | Self::BeaconBlocksByRoot
             | Self::BeaconBlocksByHead

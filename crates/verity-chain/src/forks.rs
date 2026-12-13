@@ -167,6 +167,18 @@ impl From<heze::BeaconBlock> for AnyBlock {
     }
 }
 
+impl From<SignedBeaconBlock> for AnySignedBlock {
+    fn from(block: SignedBeaconBlock) -> Self {
+        Self::Pq(Arc::new(block))
+    }
+}
+
+impl From<heze::SignedBeaconBlock> for AnySignedBlock {
+    fn from(block: heze::SignedBeaconBlock) -> Self {
+        Self::Heze(Arc::new(block))
+    }
+}
+
 impl From<BeaconState> for AnyState {
     fn from(state: BeaconState) -> Self {
         Self::Pq(Arc::new(state))
@@ -463,6 +475,42 @@ pub fn state_transition(
         }
         _ => Err(Error::Assert("the block is of the fork of its slot")),
     }
+}
+
+/// Heze's execution requests in PQ's container, which adds fields to it: what a PQ block
+/// carries as `parent_execution_requests` when its parent's payload is from before the
+/// upgrade.
+pub fn post_fork_execution_requests(
+    requests: &heze::ExecutionRequests,
+) -> verity_types::ExecutionRequests {
+    use verity_types::ExecutionRequests;
+    ExecutionRequests {
+        deposits: requests.deposits.clone(),
+        withdrawals: requests.withdrawals.clone(),
+        consolidations: requests.consolidations.clone(),
+        builder_deposits: requests.builder_deposits.clone(),
+        builder_exits: requests.builder_exits.clone(),
+        validator_pq_registrations: requests.validator_pq_registrations.clone(),
+        builder_pq_registrations: requests.builder_pq_registrations.clone(),
+        ..ExecutionRequests::default()
+    }
+}
+
+/// PQ's execution requests in Heze's container; `None` when they hold a request Heze has
+/// no field for.
+pub fn pre_fork_execution_requests(
+    requests: &verity_types::ExecutionRequests,
+) -> Option<heze::ExecutionRequests> {
+    let pre = heze::ExecutionRequests {
+        deposits: requests.deposits.clone(),
+        withdrawals: requests.withdrawals.clone(),
+        consolidations: requests.consolidations.clone(),
+        builder_deposits: requests.builder_deposits.clone(),
+        builder_exits: requests.builder_exits.clone(),
+        validator_pq_registrations: requests.validator_pq_registrations.clone(),
+        builder_pq_registrations: requests.builder_pq_registrations.clone(),
+    };
+    (post_fork_execution_requests(&pre) == *requests).then_some(pre)
 }
 
 /// A value of the fork's type, for a caller that holds only bytes and a fork.

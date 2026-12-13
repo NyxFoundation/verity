@@ -26,6 +26,13 @@ pub fn topic_string(fork_digest: [u8; 4], topic: u32, subnet: u64) -> Option<Str
         NET_TOPIC_EXECUTION_PAYLOAD_BID => "execution_payload_bid".to_string(),
         NET_TOPIC_PAYLOAD_ATTESTATION_MESSAGE => "payload_attestation_message".to_string(),
         NET_TOPIC_PROPOSER_PREFERENCES => "proposer_preferences".to_string(),
+        NET_TOPIC_BEACON_AGGREGATE_AND_PROOF => "beacon_aggregate_and_proof".to_string(),
+        NET_TOPIC_VOLUNTARY_EXIT => "voluntary_exit".to_string(),
+        NET_TOPIC_BLS_TO_EXECUTION_CHANGE => "bls_to_execution_change".to_string(),
+        NET_TOPIC_SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF => {
+            "sync_committee_contribution_and_proof".to_string()
+        }
+        NET_TOPIC_SYNC_COMMITTEE => format!("sync_committee_{subnet}"),
         _ => return None,
     };
     let digest: String = fork_digest
@@ -56,12 +63,32 @@ pub fn parse_topic(fork_digest: [u8; 4], topic: &str) -> Option<(u32, u64)> {
     {
         return None;
     }
-    if let Some(subnet) = name.strip_prefix("beacon_attestation_") {
-        // Canonical decimal only: one subnet has one topic string.
-        if subnet.is_empty() || (subnet.len() > 1 && subnet.starts_with('0')) {
-            return None;
+    let topic = match name {
+        "beacon_aggregate_and_proof" => Some(NET_TOPIC_BEACON_AGGREGATE_AND_PROOF),
+        "voluntary_exit" => Some(NET_TOPIC_VOLUNTARY_EXIT),
+        "bls_to_execution_change" => Some(NET_TOPIC_BLS_TO_EXECUTION_CHANGE),
+        "sync_committee_contribution_and_proof" => {
+            Some(NET_TOPIC_SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF)
         }
-        return Some((NET_TOPIC_BEACON_ATTESTATION, subnet.parse().ok()?));
+        _ => None,
+    };
+    if let Some(topic) = topic {
+        return Some((topic, 0));
+    }
+    for (prefix, topic) in [
+        ("beacon_attestation_", NET_TOPIC_BEACON_ATTESTATION),
+        ("sync_committee_", NET_TOPIC_SYNC_COMMITTEE),
+    ] {
+        if let Some(subnet) = name.strip_prefix(prefix) {
+            // Canonical decimal only: one subnet has one topic string.
+            if subnet.is_empty()
+                || (subnet.len() > 1 && subnet.starts_with('0'))
+                || !subnet.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            return Some((topic, subnet.parse().ok()?));
+        }
     }
     let topic = match name {
         "beacon_block" => NET_TOPIC_BEACON_BLOCK,
@@ -74,6 +101,41 @@ pub fn parse_topic(fork_digest: [u8; 4], topic: &str) -> Option<(u32, u64)> {
         _ => return None,
     };
     Some((topic, 0))
+}
+
+/// The topics a node subscribes to in fork `fork` (`NET_FORK_*`), with these attestation
+/// subnets. The data column topics are in neither list: with no validation for them, the
+/// network does not subscribe to them. Before PQ every sync committee subnet is listed: they
+/// are four, and a node that validates on them can forward them.
+#[must_use]
+pub fn fork_topics(fork: u32, attestation_subnets: &[u64]) -> Vec<(u32, u64)> {
+    let mut topics: Vec<(u32, u64)> = vec![
+        (NET_TOPIC_BEACON_BLOCK, 0),
+        (NET_TOPIC_ATTESTER_SLASHING, 0),
+        (NET_TOPIC_PROPOSER_SLASHING, 0),
+        (NET_TOPIC_EXECUTION_PAYLOAD, 0),
+        (NET_TOPIC_EXECUTION_PAYLOAD_BID, 0),
+        (NET_TOPIC_PAYLOAD_ATTESTATION_MESSAGE, 0),
+        (NET_TOPIC_PROPOSER_PREFERENCES, 0),
+    ];
+    if fork == NET_FORK_HEZE {
+        topics.extend([
+            (NET_TOPIC_BEACON_AGGREGATE_AND_PROOF, 0),
+            (NET_TOPIC_VOLUNTARY_EXIT, 0),
+            (NET_TOPIC_BLS_TO_EXECUTION_CHANGE, 0),
+            (NET_TOPIC_SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF, 0),
+        ]);
+        topics.extend(
+            (0..crate::config::SYNC_COMMITTEE_SUBNET_COUNT as u64)
+                .map(|subnet| (NET_TOPIC_SYNC_COMMITTEE, subnet)),
+        );
+    }
+    topics.extend(
+        attestation_subnets
+            .iter()
+            .map(|subnet| (NET_TOPIC_BEACON_ATTESTATION, *subnet)),
+    );
+    topics
 }
 
 /// `SHA256(domain + uint_to_bytes(uint64(len(topic))) + topic + data)[:20]`.
@@ -137,10 +199,20 @@ mod tests {
             topic_string(digest, NET_TOPIC_BEACON_BLOCK, 0).as_deref(),
             Some("/eth2/deadbeef/beacon_block/ssz_snappy")
         );
-        for topic in 0..8 {
+        for topic in 0..NET_TOPIC_COUNT as u32 {
             let text = topic_string(digest, topic, 0).expect("a topic");
             assert_eq!(parse_topic(digest, &text), Some((topic, 0)));
         }
+        assert_eq!(
+            parse_topic(digest, "/eth2/deadbeef/sync_committee_3/ssz_snappy"),
+            Some((NET_TOPIC_SYNC_COMMITTEE, 3))
+        );
+        assert_eq!(
+            parse_topic(digest, "/eth2/deadbeef/sync_committee_+3/ssz_snappy"),
+            None
+        );
+        assert!(!fork_topics(NET_FORK_PQ, &[0]).contains(&(NET_TOPIC_VOLUNTARY_EXIT, 0)));
+        assert!(fork_topics(NET_FORK_HEZE, &[5]).contains(&(NET_TOPIC_BEACON_ATTESTATION, 5)));
         assert_eq!(
             parse_topic(digest, "/eth2/deadbeef/beacon_attestation_7/ssz_snappy"),
             Some((NET_TOPIC_BEACON_ATTESTATION, 7))

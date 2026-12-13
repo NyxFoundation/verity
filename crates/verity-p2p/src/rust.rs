@@ -49,6 +49,7 @@ struct Behaviour {
     goodbye: request_response::Behaviour<Codec>,
     ping: request_response::Behaviour<Codec>,
     metadata: request_response::Behaviour<Codec>,
+    metadata_v3: request_response::Behaviour<Codec>,
     blocks_by_range: request_response::Behaviour<Codec>,
     blocks_by_root: request_response::Behaviour<Codec>,
     blocks_by_head: request_response::Behaviour<Codec>,
@@ -63,6 +64,7 @@ impl Behaviour {
             Protocol::Goodbye => &mut self.goodbye,
             Protocol::Ping => &mut self.ping,
             Protocol::MetaData => &mut self.metadata,
+            Protocol::MetaDataV3 => &mut self.metadata_v3,
             Protocol::BeaconBlocksByRange => &mut self.blocks_by_range,
             Protocol::BeaconBlocksByRoot => &mut self.blocks_by_root,
             Protocol::BeaconBlocksByHead => &mut self.blocks_by_head,
@@ -232,7 +234,15 @@ impl Network for RustNetwork {
                 action.a <= NET_RESPONSE_RESOURCE_UNAVAILABLE
                     && payload.len() <= MAX_ERROR_MESSAGE_SIZE
             }
-            NET_ACTION_DISCONNECT => true,
+            NET_ACTION_DISCONNECT | NET_ACTION_UNSUBSCRIBE_FORK => true,
+            NET_ACTION_SUBSCRIBE_FORK => {
+                action.a <= NET_FORK_PQ
+                    && payload.len() <= ATTESTATION_SUBNET_COUNT
+                    && payload
+                        .iter()
+                        .all(|subnet| usize::from(*subnet) < ATTESTATION_SUBNET_COUNT)
+            }
+            NET_ACTION_ENTER_FORK => action.a <= NET_FORK_PQ && payload.len() == 16,
             _ => false,
         };
         if !well_formed {
@@ -277,8 +287,12 @@ struct Service {
     inbound: HashMap<u64, Inbound>,
     outbound: HashMap<(Protocol, OutboundRequestId), u64>,
     leaving: Vec<(PeerId, Instant)>,
-    /// `MetaData.seq_number`. The MetaData never changes while the network runs.
+    /// `MetaData.seq_number`: it grows when the node enters a fork, which changes `attnets`
+    /// and `syncnets`.
     seq_number: u64,
+    /// The forks whose topics the node is subscribed to: the digest, and the attestation
+    /// subnets under it.
+    subscribed: Vec<([u8; 4], Vec<u64>)>,
 }
 
 fn keypair(secret_key: [u8; 32]) -> Result<identity::Keypair, String> {
@@ -314,6 +328,7 @@ impl Service {
                     goodbye: reqresp::build_behaviour(Protocol::Goodbye),
                     ping: reqresp::build_behaviour(Protocol::Ping),
                     metadata: reqresp::build_behaviour(Protocol::MetaData),
+                    metadata_v3: reqresp::build_behaviour(Protocol::MetaDataV3),
                     blocks_by_range: reqresp::build_behaviour(Protocol::BeaconBlocksByRange),
                     blocks_by_root: reqresp::build_behaviour(Protocol::BeaconBlocksByRoot),
                     blocks_by_head: reqresp::build_behaviour(Protocol::BeaconBlocksByHead),
@@ -355,30 +370,6 @@ impl Service {
                 .map_err(|error| format!("listen {address}: {error}"))?;
         }
 
-        let mut topics: Vec<(u32, u64)> = vec![
-            (NET_TOPIC_BEACON_BLOCK, 0),
-            (NET_TOPIC_ATTESTER_SLASHING, 0),
-            (NET_TOPIC_PROPOSER_SLASHING, 0),
-            (NET_TOPIC_EXECUTION_PAYLOAD, 0),
-            (NET_TOPIC_EXECUTION_PAYLOAD_BID, 0),
-            (NET_TOPIC_PAYLOAD_ATTESTATION_MESSAGE, 0),
-            (NET_TOPIC_PROPOSER_PREFERENCES, 0),
-        ];
-        for subnet in &config.attestation_subnets {
-            if *subnet >= ATTESTATION_SUBNET_COUNT as u64 {
-                return Err(format!("attestation subnet {subnet} is out of range"));
-            }
-            topics.push((NET_TOPIC_BEACON_ATTESTATION, *subnet));
-        }
-        for (topic, subnet) in topics {
-            let name = topic_string(config.fork_digest, topic, subnet).expect("a known topic");
-            swarm
-                .behaviour_mut()
-                .gossipsub
-                .subscribe(&IdentTopic::new(name.clone()))
-                .map_err(|error| format!("subscribing to {name}: {error}"))?;
-        }
-
         let discovery = if config.discovery_port == 0 {
             None
         } else {
@@ -400,8 +391,16 @@ impl Service {
             outbound: HashMap::new(),
             leaving: Vec::new(),
             seq_number: 0,
+            subscribed: Vec::new(),
             config,
         };
+        let fork = if service.config.heze {
+            NET_FORK_HEZE
+        } else {
+            NET_FORK_PQ
+        };
+        let subnets = service.config.attestation_subnets.clone();
+        service.subscribe_fork(service.config.fork_digest, fork, &subnets)?;
         // The record is told the way an address is: it is where the node can be found.
         if let Some(enr) = service.discovery.as_ref().map(Discovery::local_enr) {
             service.emit(
@@ -428,16 +427,109 @@ impl Service {
         self.queue.push(event, payload)
     }
 
-    /// `MetaData`: `seq_number`, `attnets`, `custody_group_count`.
-    fn metadata(&self) -> Vec<u8> {
+    /// `MetaData`: `seq_number`, `attnets`, `custody_group_count`, and before them the
+    /// `syncnets` that GetMetaData v3 still carries.
+    fn metadata(&self, v3: bool) -> Vec<u8> {
         let mut attnets = [0u8; ATTESTATION_SUBNET_COUNT / 8];
         for subnet in &self.config.attestation_subnets {
             attnets[(*subnet / 8) as usize] |= 1 << (*subnet % 8);
         }
         let mut metadata = self.seq_number.to_le_bytes().to_vec();
         metadata.extend_from_slice(&attnets);
+        if v3 {
+            metadata.push(discovery::syncnets(&self.config));
+        }
         metadata.extend_from_slice(&self.config.custody_group_count.to_le_bytes());
         metadata
+    }
+
+    /// Subscribe to the topics of `fork` under `digest`.
+    fn subscribe_fork(
+        &mut self,
+        digest: [u8; 4],
+        fork: u32,
+        attestation_subnets: &[u64],
+    ) -> Result<(), String> {
+        if let Some(subnet) = attestation_subnets
+            .iter()
+            .find(|subnet| **subnet >= ATTESTATION_SUBNET_COUNT as u64)
+        {
+            return Err(format!("attestation subnet {subnet} is out of range"));
+        }
+        if self.subscribed.iter().any(|(known, _)| *known == digest) {
+            return Ok(());
+        }
+        for (topic, subnet) in gossip::fork_topics(fork, attestation_subnets) {
+            let name = topic_string(digest, topic, subnet).expect("a known topic");
+            self.swarm
+                .behaviour_mut()
+                .gossipsub
+                .subscribe(&IdentTopic::new(name.clone()))
+                .map_err(|error| format!("subscribing to {name}: {error}"))?;
+        }
+        self.subscribed.push((digest, attestation_subnets.to_vec()));
+        Ok(())
+    }
+
+    fn unsubscribe_fork(&mut self, digest: [u8; 4]) {
+        self.subscribed.retain(|(known, _)| *known != digest);
+        let prefix = format!(
+            "/eth2/{}/",
+            digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        let topics: Vec<_> = self
+            .swarm
+            .behaviour()
+            .gossipsub
+            .topics()
+            .filter(|topic| topic.as_str().starts_with(&prefix))
+            .cloned()
+            .collect();
+        for topic in topics {
+            self.swarm
+                .behaviour_mut()
+                .gossipsub
+                .unsubscribe(&IdentTopic::new(topic.into_string()));
+        }
+    }
+
+    /// The node entered a fork: its digest, the rest of the `ENRForkID`, and the `nfd`.
+    fn enter_fork(&mut self, digest: [u8; 4], fork: u32, payload: &[u8]) {
+        let (Some(version), Some(epoch), Some(next_digest)) = (
+            payload.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()),
+            payload.get(4..12).and_then(|b| <[u8; 8]>::try_from(b).ok()),
+            payload
+                .get(12..16)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok()),
+        ) else {
+            return;
+        };
+        self.config.fork_digest = digest;
+        self.config.heze = fork == NET_FORK_HEZE;
+        self.config.next_fork_version = version;
+        self.config.next_fork_epoch = u64::from_le_bytes(epoch);
+        self.config.next_fork_digest = next_digest;
+        if let Some((_, subnets)) = self.subscribed.iter().find(|(known, _)| *known == digest) {
+            self.config.attestation_subnets = subnets.clone();
+        }
+        // `attnets` and `syncnets` may have changed.
+        self.seq_number += 1;
+        if let Some(enr) = self
+            .discovery
+            .as_ref()
+            .map(|discovery| discovery.enter_fork(&self.config))
+        {
+            self.emit(
+                NetEvent {
+                    kind: NET_EVENT_LISTENING,
+                    ..NetEvent::default()
+                },
+                enr.into_bytes(),
+            );
+        }
     }
 
     /// Whether this node uses the transport of `address`.
@@ -614,18 +706,24 @@ impl Service {
                     && known != Some(seq)
                     && self.peers.contains_key(&peer)
                 {
+                    // The MetaData of the fork this node is in.
+                    let protocol = if self.config.heze {
+                        Protocol::MetaDataV3
+                    } else {
+                        Protocol::MetaData
+                    };
                     let id = self
                         .swarm
                         .behaviour_mut()
-                        .metadata
+                        .reqresp(protocol)
                         .send_request(&peer, Vec::new());
-                    self.own_requests.insert((Protocol::MetaData, id), peer);
+                    self.own_requests.insert((protocol, id), peer);
                 }
             }
-            Protocol::MetaData => {
-                // seq_number, attnets, custody_group_count.
+            Protocol::MetaData | Protocol::MetaDataV3 => {
+                // seq_number, attnets, (syncnets,) custody_group_count.
                 let seq = chunk
-                    .filter(|chunk| chunk.len() == 24)
+                    .filter(|chunk| chunk.len() == protocol.max_chunk_len())
                     .and_then(|chunk| <[u8; 8]>::try_from(&chunk[..8]).ok())
                     .map(u64::from_le_bytes);
                 self.exchange(&peer, NET_PROTOCOL_METADATA, true, seq.is_some());
@@ -644,8 +742,20 @@ impl Service {
                     self.dial(&address);
                 }
             }
+            NET_ACTION_SUBSCRIBE_FORK => {
+                let subnets: Vec<u64> = payload.iter().map(|subnet| u64::from(*subnet)).collect();
+                // The subnets were checked when the action was submitted.
+                let _ = self.subscribe_fork(action.digest, action.a, &subnets);
+            }
+            NET_ACTION_UNSUBSCRIBE_FORK => self.unsubscribe_fork(action.digest),
+            NET_ACTION_ENTER_FORK => self.enter_fork(action.digest, action.a, &payload),
             NET_ACTION_PUBLISH => {
-                let Some(topic) = topic_string(self.config.fork_digest, action.a, action.b) else {
+                let digest = if action.digest == [0; 4] {
+                    self.config.fork_digest
+                } else {
+                    action.digest
+                };
+                let Some(topic) = topic_string(digest, action.a, action.b) else {
                     return;
                 };
                 // A publish with no peer on the topic is not an error of the node's.
@@ -829,6 +939,7 @@ impl Service {
             BehaviourEvent::Goodbye(event) => self.on_reqresp(Protocol::Goodbye, event),
             BehaviourEvent::Ping(event) => self.on_reqresp(Protocol::Ping, event),
             BehaviourEvent::Metadata(event) => self.on_reqresp(Protocol::MetaData, event),
+            BehaviourEvent::MetadataV3(event) => self.on_reqresp(Protocol::MetaDataV3, event),
             BehaviourEvent::BlocksByRange(event) => {
                 self.on_reqresp(Protocol::BeaconBlocksByRange, event);
             }
@@ -855,8 +966,11 @@ impl Service {
                 .gossipsub
                 .report_message_validation_result(&message_id, &source, acceptance);
         };
-        let Some((topic, subnet)) = parse_topic(self.config.fork_digest, message.topic.as_str())
-        else {
+        // A topic of a fork this node is subscribed to; gossipsub delivers no other.
+        let parsed = self.subscribed.iter().find_map(|(digest, _)| {
+            parse_topic(*digest, message.topic.as_str()).map(|topic| (*digest, topic))
+        });
+        let Some((digest, (topic, subnet))) = parsed else {
             return report(self, MessageAcceptance::Reject);
         };
         // A payload that is not snappy, or is over MAX_PAYLOAD_SIZE once decompressed.
@@ -873,6 +987,7 @@ impl Service {
             peer,
             id: handle,
             b: subnet,
+            digest,
             ..NetEvent::default()
         };
         if !self.emit(event, payload) {
@@ -1010,9 +1125,9 @@ impl Service {
                     },
                 );
             }
-            Protocol::MetaData => {
+            Protocol::MetaData | Protocol::MetaDataV3 => {
                 self.exchange(&source, NET_PROTOCOL_METADATA, false, true);
-                let chunk = self.metadata();
+                let chunk = self.metadata(protocol == Protocol::MetaDataV3);
                 respond(
                     self,
                     protocol,
@@ -1075,4 +1190,4 @@ impl Service {
 }
 
 // Every protocol has a behaviour.
-const _: () = assert!(PROTOCOLS.len() == 9);
+const _: () = assert!(PROTOCOLS.len() == 10);

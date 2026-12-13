@@ -22,6 +22,9 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(15);
 /// `ATTESTATION_SUBNET_COUNT`: the length of `attnets`, which PQ keeps.
 pub const ATTESTATION_SUBNET_COUNT: usize = 64;
 
+/// `SYNC_COMMITTEE_SUBNET_COUNT`: the length of `syncnets`.
+pub const SYNC_COMMITTEE_SUBNET_COUNT: usize = 4;
+
 /// The specification's `max_compressed_len(n)`: the most bytes a snappy block of `n`
 /// uncompressed bytes can take.
 #[must_use]
@@ -66,8 +69,14 @@ pub struct NetworkConfig {
     pub quic: bool,
     /// The UDP port discv5 listens on; 0 leaves discovery off.
     pub discovery_port: u16,
-    /// `compute_fork_digest(genesis_validators_root, current_epoch)`.
+    /// `compute_fork_digest(genesis_validators_root, current_epoch)`: the fork the network
+    /// starts in. `NET_ACTION_ENTER_FORK` moves it on.
     pub fork_digest: [u8; 4],
+    /// Whether that fork is before PQ: Heze's topics, and `syncnets` in the MetaData and the
+    /// ENR.
+    pub heze: bool,
+    /// The digest of the next scheduled fork, the ENR's `nfd`; zeros when there is none.
+    pub next_fork_digest: [u8; 4],
     /// `next_fork_version` and `next_fork_epoch` of the `eth2` ENR field.
     pub next_fork_version: [u8; 4],
     pub next_fork_epoch: u64,
@@ -99,6 +108,8 @@ impl NetworkConfig {
             quic: true,
             discovery_port: 0,
             fork_digest,
+            heze: false,
+            next_fork_digest: [0; 4],
             next_fork_version: [0; 4],
             next_fork_epoch: u64::MAX,
             attestation_subnets: vec![0],

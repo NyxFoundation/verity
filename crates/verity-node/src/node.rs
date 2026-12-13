@@ -19,8 +19,10 @@ use std::time::Instant;
 use verity_chain::{
     Context,
     fork_choice::boundary::*,
+    forks::{self, AnyBlock, AnySignedBlock, AnyState, ForkName},
     genesis::create_signed_genesis_block,
     gossip::{compute_fork_digest, compute_subnet_for_attestation},
+    heze,
     state_transition::{
         compute_epoch_at_slot, compute_start_slot_at_epoch, get_committee_count_per_slot,
     },
@@ -29,10 +31,12 @@ use verity_crypto::{LeanXmss, Xmss};
 use verity_db::{Repository, StorageBackend};
 use verity_p2p::{boundary::*, config::NetworkConfig, new_network};
 use verity_types::{
-    BeaconBlock, BeaconState, Config, ExecutionAddress, ExecutionPayload, ExecutionRequests,
-    Hash32, SignedBeaconBlock, SignedExecutionPayloadEnvelope, SingleAttestation, XMSSPubkey,
+    Config, ExecutionAddress, ExecutionPayload, ExecutionRequests, Hash32, Root,
+    SignedExecutionPayloadEnvelope, SingleAttestation, XMSSPubkey,
+    constants::FAR_FUTURE_EPOCH,
+    heze as heze_types,
     preset::SLOTS_PER_EPOCH,
-    ssz::{decode, encode, hash_tree_root},
+    ssz::{decode, encode},
 };
 use verity_validator::{Duties, PayloadBuilder, SigningRecord, ValidatorKey};
 
@@ -107,7 +111,7 @@ pub struct PeerInfo {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
     /// Gossip messages by topic (`NET_TOPIC_*`) and verdict (accept, ignore, reject).
-    pub gossip: [[u64; 3]; 8],
+    pub gossip: [[u64; 3]; NET_TOPIC_COUNT],
     /// Req/resp exchanges by protocol (`NET_PROTOCOL_*`): received and refused, received and
     /// answered, sent and failed, sent and answered.
     pub rpc: [[u64; 4]; 10],
@@ -249,8 +253,9 @@ struct RangeSync {
     peer: u64,
     start: u64,
     count: u64,
-    blocks: Vec<Vec<u8>>,
-    envelopes: Vec<Vec<u8>>,
+    /// Each chunk with the fork digest context it came under.
+    blocks: Vec<([u8; 4], Vec<u8>)>,
+    envelopes: Vec<([u8; 4], Vec<u8>)>,
     /// The bytes held in `blocks` and `envelopes`.
     bytes: usize,
     blocks_done: bool,
@@ -258,11 +263,88 @@ struct RangeSync {
     failed: bool,
 }
 
+/// A single attestation of either fork.
+enum Single {
+    Pq(Box<SingleAttestation>),
+    Heze(Box<heze_types::SingleAttestation>),
+}
+
+impl Single {
+    fn slot(&self) -> u64 {
+        match self {
+            Self::Pq(single) => single.data.slot,
+            Self::Heze(single) => single.data.slot,
+        }
+    }
+
+    fn fork(&self) -> u32 {
+        match self {
+            Self::Pq(_) => FC_FORK_PQ,
+            Self::Heze(_) => FC_FORK_HEZE,
+        }
+    }
+}
+
 struct Pooled {
-    attestation: SingleAttestation,
+    attestation: Single,
     bytes: Vec<u8>,
     /// Whether fork choice has been given it. It can take it only once its slot is over.
     applied: bool,
+}
+
+/// A signed payload envelope of either fork.
+enum SignedEnvelope {
+    Pq(Box<SignedExecutionPayloadEnvelope>),
+    Heze(Box<heze_types::SignedExecutionPayloadEnvelope>),
+}
+
+impl SignedEnvelope {
+    /// The envelope in `bytes`. The two forks' encodings cannot be taken for each other:
+    /// the signature's length sets the first offset.
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        decode(bytes)
+            .map(|signed| Self::Pq(Box::new(signed)))
+            .or_else(|_| decode(bytes).map(|signed| Self::Heze(Box::new(signed))))
+            .ok()
+    }
+
+    fn fork(&self) -> ForkName {
+        match self {
+            Self::Pq(_) => ForkName::Pq,
+            Self::Heze(_) => ForkName::Heze,
+        }
+    }
+
+    fn beacon_block_root(&self) -> [u8; 32] {
+        match self {
+            Self::Pq(signed) => signed.message.beacon_block_root.0,
+            Self::Heze(signed) => signed.message.beacon_block_root.0,
+        }
+    }
+
+    fn parent_beacon_block_root(&self) -> Root {
+        match self {
+            Self::Pq(signed) => signed.message.parent_beacon_block_root,
+            Self::Heze(signed) => signed.message.parent_beacon_block_root,
+        }
+    }
+
+    fn payload(&self) -> &ExecutionPayload {
+        match self {
+            Self::Pq(signed) => &signed.message.payload,
+            Self::Heze(signed) => &signed.message.payload,
+        }
+    }
+
+    /// The execution requests, in the container the execution engine is spoken to with.
+    fn execution_requests(&self) -> ExecutionRequests {
+        match self {
+            Self::Pq(signed) => signed.message.execution_requests.clone(),
+            Self::Heze(signed) => {
+                forks::post_fork_execution_requests(&signed.message.execution_requests)
+            }
+        }
+    }
 }
 
 struct Record<'a, B>(&'a mut Repository<B>);
@@ -314,6 +396,12 @@ pub struct Node<B> {
     /// The peers dialed at start, dialed again whenever the node has no peer at all.
     bootnodes: Vec<String>,
     interop_fork_digest: Option<[u8; 4]>,
+    /// The attestation subnets a node without validators was configured with.
+    configured_subnets: Vec<u64>,
+    /// The fork the network was last told the node is in.
+    entered: ForkName,
+    /// The fork digests whose topics the node is subscribed to, and the fork of each.
+    subscriptions: Vec<([u8; 4], ForkName)>,
     status: NodeStatus,
     shared: Arc<Mutex<NodeStatus>>,
     closed: bool,
@@ -321,6 +409,61 @@ pub struct Node<B> {
 
 fn text(error: impl core::fmt::Display) -> String {
     error.to_string()
+}
+
+/// The signed block in `bytes`: a block is of the fork of its slot, so it is the Heze block
+/// these bytes decode to if that block's slot is before the upgrade, and else the PQ block.
+fn decode_block(ctx: Context<'_>, bytes: &[u8]) -> Option<AnySignedBlock> {
+    [ForkName::Heze, ForkName::Pq].into_iter().find_map(|fork| {
+        AnySignedBlock::decode(fork, bytes)
+            .ok()
+            .filter(|block| forks::fork_at_slot(ctx, block.slot()) == fork)
+    })
+}
+
+/// The attestation subnets of a node in `fork`. A validator attests on the subnet of
+/// whatever committee it lands in, and before the upgrade its node also gathers the
+/// attestations its proposals carry: a node with validators listens on every subnet instead
+/// of following its duties from subnet to subnet. Another node keeps those it was
+/// configured with.
+fn attestation_subnets(
+    config: &Config,
+    fork: ForkName,
+    validating: bool,
+    configured: &[u64],
+) -> Vec<u64> {
+    let count = match fork {
+        ForkName::Heze => verity_p2p::config::ATTESTATION_SUBNET_COUNT as u64,
+        ForkName::Pq => config.attestation_subnet_count,
+    };
+    if validating {
+        (0..count).collect()
+    } else {
+        configured
+            .iter()
+            .copied()
+            .filter(|subnet| *subnet < count)
+            .collect()
+    }
+}
+
+/// The `next_fork_version` and `next_fork_epoch` of the `ENRForkID` and the `nfd` of a node
+/// in `fork`: the upgrade when it is scheduled and ahead, and otherwise "the current fork
+/// version", `FAR_FUTURE_EPOCH` and the default digest.
+fn next_fork(
+    config: &Config,
+    fork: ForkName,
+    digest_at: impl Fn(u64) -> Result<[u8; 4], String>,
+) -> Result<([u8; 4], u64, [u8; 4]), String> {
+    Ok(match fork {
+        ForkName::Heze if config.pq_fork_epoch != FAR_FUTURE_EPOCH => (
+            config.pq_fork_version.0,
+            config.pq_fork_epoch,
+            digest_at(config.pq_fork_epoch)?,
+        ),
+        ForkName::Heze => (config.heze_fork_version.0, FAR_FUTURE_EPOCH, [0; 4]),
+        ForkName::Pq => (config.pq_fork_version.0, FAR_FUTURE_EPOCH, [0; 4]),
+    })
 }
 
 impl<B: StorageBackend> Node<B> {
@@ -334,20 +477,29 @@ impl<B: StorageBackend> Node<B> {
     ) -> Result<Self, String> {
         let config = options.config;
         let xmss = Arc::new(TimedXmss::default());
-        let genesis: BeaconState =
-            decode(genesis_state).map_err(|e| format!("genesis state: {e}"))?;
-        let genesis_validators_root = genesis.genesis_validators_root.0;
-        let genesis_state_root = hash_tree_root(&genesis).map_err(text)?;
+        let ctx = Context::new(&config, &*xmss);
+        // The genesis state is of the fork of epoch 0.
+        let genesis_fork = forks::fork_at_epoch(ctx, 0);
+        let genesis = AnyState::decode(genesis_fork, genesis_state)
+            .map_err(|e| format!("genesis state: {e}"))?;
+        let genesis_validators_root = genesis.genesis_validators_root().0;
+        let genesis_state_root = genesis.hash_tree_root().map_err(text)?.0;
+        let genesis_time = genesis.genesis_time();
         let mut store = Repository::open(backend, &genesis_validators_root).map_err(text)?;
         if store.anchor().map_err(text)?.is_none() {
-            let block = create_signed_genesis_block(&genesis).map_err(text)?;
-            let root = hash_tree_root(&block.message).map_err(text)?;
+            let block: AnySignedBlock = match &genesis {
+                AnyState::Pq(genesis) => create_signed_genesis_block(genesis).map_err(text)?.into(),
+                AnyState::Heze(genesis) => heze::genesis::create_signed_genesis_block(genesis)
+                    .map_err(text)?
+                    .into(),
+            };
+            let root = block.root().map_err(text)?.0;
             store
                 .set_anchor(
                     &root,
-                    block.message.slot,
+                    block.slot(),
                     genesis_state.to_vec(),
-                    encode(&block).map_err(text)?,
+                    block.encode().map_err(text)?,
                 )
                 .map_err(text)?;
         }
@@ -355,30 +507,38 @@ impl<B: StorageBackend> Node<B> {
             .anchor()
             .map_err(text)?
             .ok_or("the store has no anchor")?;
-        let anchor_block: SignedBeaconBlock =
-            decode(&anchor_block).map_err(|e| format!("anchor block: {e}"))?;
+        let anchor_block =
+            decode_block(ctx, &anchor_block).ok_or("anchor block: not a block of its slot")?;
+        let anchor_fork = anchor_block.fork();
         let mut fork_choice = new_fork_choice(
             options.fork_choice,
             config.clone(),
             xmss.clone() as Arc<dyn Xmss>,
             &anchor_state,
-            &encode(&anchor_block.message).map_err(text)?,
-            FC_FORK_PQ,
+            &anchor_block.message().encode().map_err(text)?,
+            fork_code(anchor_fork),
         )
         .map_err(text)?;
 
-        let anchor: BeaconState =
-            decode(&anchor_state).map_err(|e| format!("anchor state: {e}"))?;
+        // The anchor's state is its block's post-state: of the same fork.
+        let anchor = AnyState::decode(anchor_fork, &anchor_state)
+            .map_err(|e| format!("anchor state: {e}"))?;
+        let (latest_block_hash, gas_limit) = match &anchor {
+            AnyState::Pq(state) => (
+                state.latest_block_hash,
+                state.latest_execution_payload_bid.gas_limit,
+            ),
+            AnyState::Heze(state) => (
+                state.latest_block_hash,
+                state.latest_execution_payload_bid.gas_limit,
+            ),
+        };
         let engine: Box<dyn ExecutionEngine> = match options.engine {
-            EngineChoice::Dev => Box::new(DevEngine::new(
-                anchor.latest_block_hash,
-                anchor.latest_execution_payload_bid.gas_limit,
-                0,
-            )),
+            EngineChoice::Dev => Box::new(DevEngine::new(latest_block_hash, gas_limit, 0)),
             EngineChoice::Api { url, jwt_secret } => Box::new(EngineApi::new(url, jwt_secret)?),
         };
         let clock = SlotClock {
-            genesis_time_ms: anchor.genesis_time.saturating_mul(1000),
+            genesis_time_ms: genesis_time.saturating_mul(1000),
             slot_duration_ms: config.slot_duration_ms,
             attestation_due_bps: config.attestation_due_bps_gloas,
             payload_attestation_due_bps: config.payload_attestation_due_bps,
@@ -387,36 +547,52 @@ impl<B: StorageBackend> Node<B> {
             fork_choice.on_tick(now_ms);
         }
 
-        let current_epoch = compute_epoch_at_slot(clock.slot_at(now_ms).unwrap_or(0));
+        // The network starts in the fork of the clock.
+        let current_slot = clock.slot_at(now_ms).unwrap_or(0);
+        let entered = forks::fork_at_slot(ctx, current_slot);
+        let digest_at = |epoch: u64| {
+            options.interop_fork_digest.map_or_else(
+                || {
+                    compute_fork_digest(
+                        ctx,
+                        verity_types::ssz::ByteVector(genesis_validators_root),
+                        epoch,
+                    )
+                    .map_err(text)
+                },
+                Ok,
+            )
+        };
         let mut network_config = options.network_config;
-        network_config.fork_digest = compute_fork_digest(
-            Context::new(&config, &*xmss),
-            verity_types::ssz::ByteVector(genesis_validators_root),
-            current_epoch,
-        )
-        .map_err(text)?;
+        let configured_subnets = network_config.attestation_subnets.clone();
+        network_config.fork_digest = digest_at(compute_epoch_at_slot(current_slot))?;
+        network_config.heze = entered == ForkName::Heze;
+        network_config.attestation_subnets = attestation_subnets(
+            &config,
+            entered,
+            !options.keys.is_empty(),
+            &configured_subnets,
+        );
+        let (version, epoch, digest) = next_fork(&config, entered, digest_at)?;
+        network_config.next_fork_version = version;
+        network_config.next_fork_epoch = epoch;
+        network_config.next_fork_digest = digest;
         if let Some(digest) = options.interop_fork_digest {
             tracing::warn!(
-                own = %hex::encode(network_config.fork_digest),
                 spoken = %hex::encode(digest),
                 "interop: speaking under another network's fork digest"
             );
-            network_config.fork_digest = digest;
         }
         let fork_digest = network_config.fork_digest;
         tracing::info!(
-            genesis_time = genesis.genesis_time,
+            genesis_time,
             genesis_validators_root = %hex::encode(genesis_validators_root),
             genesis_state_root = %hex::encode(genesis_state_root),
             fork_digest = %hex::encode(fork_digest),
+            fork = ?entered,
             "genesis"
         );
         network_config.seen_ttl_ms = config.slot_duration_ms * SLOTS_PER_EPOCH * 2;
-        if !options.keys.is_empty() {
-            // A validator attests on the subnet of whatever committee it lands in. This node
-            // listens on all of them instead of following its duties from subnet to subnet.
-            network_config.attestation_subnets = (0..config.attestation_subnet_count).collect();
-        }
         let bootnodes = network_config.bootnodes.clone();
         let network = new_network(options.network, network_config)?;
 
@@ -436,7 +612,7 @@ impl<B: StorageBackend> Node<B> {
             genesis_validators_root,
             head: FcNode {
                 root: anchor_root,
-                slot: anchor_block.message.slot,
+                slot: anchor_block.slot(),
                 payload_status: 0,
             },
             fc_status: FcStatus::default(),
@@ -449,8 +625,12 @@ impl<B: StorageBackend> Node<B> {
             next_duty: clock.next_at(now_ms),
             bootnodes,
             interop_fork_digest: options.interop_fork_digest,
+            configured_subnets,
+            entered,
+            subscriptions: vec![(fork_digest, entered)],
             status: NodeStatus {
-                genesis_time: genesis.genesis_time,
+                current_slot,
+                genesis_time,
                 genesis_validators_root,
                 genesis_state_root,
                 fork_digest,
@@ -461,6 +641,7 @@ impl<B: StorageBackend> Node<B> {
         };
         node.replay()?;
         node.update_head();
+        node.follow_fork(current_slot);
         Ok(node)
     }
 
@@ -499,7 +680,7 @@ impl<B: StorageBackend> Node<B> {
             };
             // It was accepted once; it is refused now only if it no longer descends from the
             // anchor.
-            let Ok(signed) = decode::<SignedBeaconBlock>(&block) else {
+            let Some(signed) = decode_block(self.ctx(), &block) else {
                 continue;
             };
             if !self.apply_block(&signed, &block) {
@@ -581,10 +762,104 @@ impl<B: StorageBackend> Node<B> {
         if self.peers.is_empty() && !self.bootnodes.is_empty() {
             return;
         }
-        match phase {
-            Phase::Propose => self.propose(slot),
-            Phase::Attest => self.attest(slot),
-            Phase::AttestPayload => self.attest_payload(slot),
+        match (self.fork_at(slot), phase) {
+            (ForkName::Pq, Phase::Propose) => self.propose(slot),
+            (ForkName::Pq, Phase::Attest) => self.attest(slot),
+            (ForkName::Pq, Phase::AttestPayload) => self.attest_payload(slot),
+            (ForkName::Heze, Phase::Propose) => self.heze_propose(slot),
+            (ForkName::Heze, Phase::Attest) => self.heze_attest(slot),
+            (ForkName::Heze, Phase::AttestPayload) => self.heze_attest_payload(slot),
+        }
+    }
+
+    fn fork_at(&self, slot: u64) -> ForkName {
+        forks::fork_at_slot(self.ctx(), slot)
+    }
+
+    /// The upgrade on the wire, by the clock (Altair networking, "transitioning the
+    /// gossip"): two epochs ahead of it the node subscribes to the topics after it, at its
+    /// first slot the node enters it, and two epochs past it the node leaves the topics from
+    /// before it.
+    fn follow_fork(&mut self, slot: u64) {
+        let fork_epoch = self.config.pq_fork_epoch;
+        if fork_epoch == FAR_FUTURE_EPOCH || fork_epoch == 0 {
+            return;
+        }
+        let fork_slot = fork_epoch.saturating_mul(SLOTS_PER_EPOCH);
+        let margin = 2 * SLOTS_PER_EPOCH;
+        let pq_digest = self.fork_digest(fork_slot);
+        let validating = !self.duties.is_empty();
+        if slot.saturating_add(margin) >= fork_slot
+            && slot < fork_slot.saturating_add(margin)
+            && !self
+                .subscriptions
+                .iter()
+                .any(|(_, fork)| *fork == ForkName::Pq)
+        {
+            let subnets: Vec<u8> = attestation_subnets(
+                &self.config,
+                ForkName::Pq,
+                validating,
+                &self.configured_subnets,
+            )
+            .into_iter()
+            .map(|subnet| subnet as u8)
+            .collect();
+            let action = NetAction {
+                kind: NET_ACTION_SUBSCRIBE_FORK,
+                a: NET_FORK_PQ,
+                digest: pq_digest,
+                ..NetAction::default()
+            };
+            if self.network.submit(&action, &subnets) == NET_OK {
+                self.subscriptions.push((pq_digest, ForkName::Pq));
+                tracing::info!(digest = %hex::encode(pq_digest), "subscribed to the topics after the upgrade");
+            }
+        }
+        if slot >= fork_slot && self.entered == ForkName::Heze {
+            let digest_at =
+                |epoch: u64| Ok(self.fork_digest(epoch.saturating_mul(SLOTS_PER_EPOCH)));
+            let Ok((version, epoch, next_digest)) =
+                next_fork(&self.config, ForkName::Pq, digest_at)
+            else {
+                return;
+            };
+            let mut payload = version.to_vec();
+            payload.extend_from_slice(&epoch.to_le_bytes());
+            payload.extend_from_slice(&next_digest);
+            let action = NetAction {
+                kind: NET_ACTION_ENTER_FORK,
+                a: NET_FORK_PQ,
+                digest: pq_digest,
+                ..NetAction::default()
+            };
+            if self.network.submit(&action, &payload) == NET_OK {
+                self.entered = ForkName::Pq;
+                self.status.fork_digest = pq_digest;
+                // What was gathered for the chain before the upgrade has no block to go into.
+                self.pool
+                    .retain(|pooled| matches!(pooled.attestation, Single::Pq(_)));
+                tracing::info!(slot, digest = %hex::encode(pq_digest), "entered PQ");
+            }
+        }
+        if slot >= fork_slot.saturating_add(margin) {
+            let left: Vec<[u8; 4]> = self
+                .subscriptions
+                .iter()
+                .filter(|(_, fork)| *fork == ForkName::Heze)
+                .map(|(digest, _)| *digest)
+                .collect();
+            for digest in left {
+                let action = NetAction {
+                    kind: NET_ACTION_UNSUBSCRIBE_FORK,
+                    digest,
+                    ..NetAction::default()
+                };
+                if self.network.submit(&action, &[]) == NET_OK {
+                    self.subscriptions.retain(|(known, _)| *known != digest);
+                    tracing::info!(digest = %hex::encode(digest), "left the topics from before the upgrade");
+                }
+            }
         }
     }
 
@@ -592,17 +867,18 @@ impl<B: StorageBackend> Node<B> {
     /// read again, and peers are asked where they stand.
     fn on_slot(&mut self, slot: u64) {
         self.status.current_slot = slot;
+        self.follow_fork(slot);
         for pooled in &mut self.pool {
-            if !pooled.applied && pooled.attestation.data.slot < slot {
+            if !pooled.applied && pooled.attestation.slot() < slot {
                 pooled.applied = true;
                 self.fork_choice
-                    .on_single_attestation(&pooled.bytes, FC_FORK_PQ);
+                    .on_single_attestation(&pooled.bytes, pooled.attestation.fork());
             }
         }
         // An attestation can be included while its target is the current or the previous
         // epoch.
         self.pool
-            .retain(|pooled| pooled.attestation.data.slot + 2 * SLOTS_PER_EPOCH > slot);
+            .retain(|pooled| pooled.attestation.slot() + 2 * SLOTS_PER_EPOCH > slot);
         self.update_head();
 
         if self.peers.is_empty() {
@@ -635,11 +911,13 @@ impl<B: StorageBackend> Node<B> {
         );
     }
 
-    fn publish(&mut self, topic: u32, subnet: u64, payload: &[u8]) {
+    /// Publish a message of `slot` under the fork digest of that slot.
+    fn publish(&mut self, topic: u32, subnet: u64, slot: u64, payload: &[u8]) {
         let action = NetAction {
             kind: NET_ACTION_PUBLISH,
             a: topic,
             b: subnet,
+            digest: self.fork_digest(slot),
             ..NetAction::default()
         };
         let code = self.network.submit(&action, payload);
@@ -652,7 +930,10 @@ impl<B: StorageBackend> Node<B> {
         let attestations: Vec<SingleAttestation> = self
             .pool
             .iter()
-            .map(|pooled| pooled.attestation.clone())
+            .filter_map(|pooled| match &pooled.attestation {
+                Single::Pq(single) => Some((**single).clone()),
+                Single::Heze(_) => None,
+            })
             .collect();
         let proposal = self.duties.propose(
             Context::new(&self.config, &*self.xmss),
@@ -681,20 +962,38 @@ impl<B: StorageBackend> Node<B> {
             tracing::warn!(slot, "fork choice refused the node's own block");
             return;
         }
+        self.published(
+            slot,
+            &block,
+            &envelope,
+            attestations.len(),
+            proposal.signed_block.message.body.attestations.len(),
+        );
+    }
+
+    /// The node's own block was imported: publish it, then import and reveal its payload.
+    fn published(
+        &mut self,
+        slot: u64,
+        block: &[u8],
+        envelope: &[u8],
+        pooled: usize,
+        attestations: usize,
+    ) {
         self.status.blocks_proposed += 1;
-        self.publish(NET_TOPIC_BEACON_BLOCK, 0, &block);
+        self.publish(NET_TOPIC_BEACON_BLOCK, 0, slot, block);
         let now = crate::clock::now_ms();
         tracing::info!(
             slot,
             unix_ms = now,
             delay_ms = now.saturating_sub(self.clock.time_of(slot, Phase::Propose)),
-            pooled = attestations.len(),
-            attestations = proposal.signed_block.message.body.attestations.len(),
+            pooled,
+            attestations,
             bytes = block.len(),
             "block published"
         );
-        if self.import_envelope(&envelope, true) {
-            self.publish(NET_TOPIC_EXECUTION_PAYLOAD, 0, &envelope);
+        if self.import_envelope(envelope, true) {
+            self.publish(NET_TOPIC_EXECUTION_PAYLOAD, 0, slot, envelope);
         } else {
             tracing::warn!(
                 slot,
@@ -702,6 +1001,113 @@ impl<B: StorageBackend> Node<B> {
             );
         }
         self.update_head();
+    }
+
+    /// The duties before the upgrade, with BLS: see [`verity_validator::heze`].
+    fn heze_propose(&mut self, slot: u64) {
+        let attestations: Vec<heze_types::SingleAttestation> = self
+            .pool
+            .iter()
+            .filter_map(|pooled| match &pooled.attestation {
+                Single::Heze(single) => Some((**single).clone()),
+                Single::Pq(_) => None,
+            })
+            .collect();
+        let proposal = self.duties.heze_propose(
+            Context::new(&self.config, &*self.xmss),
+            &mut *self.fork_choice,
+            &mut Record(&mut self.store),
+            &mut Builder(&mut *self.engine),
+            slot,
+            &attestations,
+        );
+        let proposal = match proposal {
+            Ok(Some(proposal)) => proposal,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(slot, %error, "no block proposed");
+                return;
+            }
+        };
+        let (Ok(block), Ok(envelope)) = (
+            encode(&proposal.signed_block),
+            encode(&proposal.signed_envelope),
+        ) else {
+            return;
+        };
+        if self.import_block(&block).is_none() {
+            tracing::warn!(slot, "fork choice refused the node's own block");
+            return;
+        }
+        self.published(
+            slot,
+            &block,
+            &envelope,
+            attestations.len(),
+            proposal.signed_block.message.body.attestations.len(),
+        );
+    }
+
+    fn heze_attest(&mut self, slot: u64) {
+        let attestations = match self.duties.heze_attest(
+            Context::new(&self.config, &*self.xmss),
+            &mut *self.fork_choice,
+            &mut Record(&mut self.store),
+            slot,
+        ) {
+            Ok(attestations) => attestations,
+            Err(error) => {
+                tracing::warn!(slot, %error, "no attestation");
+                return;
+            }
+        };
+        if attestations.is_empty() {
+            return;
+        }
+        tracing::debug!(slot, count = attestations.len(), "attesting");
+        let committees = self.committees_per_slot(slot);
+        for attestation in attestations {
+            let Ok(bytes) = encode(&attestation) else {
+                continue;
+            };
+            let subnet = committees.and_then(|committees| {
+                heze::gossip::compute_subnet_for_attestation(
+                    self.ctx(),
+                    committees,
+                    slot,
+                    attestation.committee_index,
+                )
+                .ok()
+            });
+            if let Some(subnet) = subnet {
+                self.publish(NET_TOPIC_BEACON_ATTESTATION, subnet, slot, &bytes);
+            }
+            self.status.attestations_made += 1;
+            self.pool_attestation(Single::Heze(Box::new(attestation)), bytes);
+        }
+    }
+
+    fn heze_attest_payload(&mut self, slot: u64) {
+        let messages = match self.duties.heze_attest_payload(
+            Context::new(&self.config, &*self.xmss),
+            &mut *self.fork_choice,
+            &mut Record(&mut self.store),
+            slot,
+        ) {
+            Ok(messages) => messages,
+            Err(error) => {
+                tracing::warn!(slot, %error, "no payload attestation");
+                return;
+            }
+        };
+        for message in messages {
+            let Ok(bytes) = encode(&message) else {
+                continue;
+            };
+            self.fork_choice
+                .on_payload_attestation_message(&bytes, FC_FORK_HEZE);
+            self.publish(NET_TOPIC_PAYLOAD_ATTESTATION_MESSAGE, 0, slot, &bytes);
+        }
     }
 
     fn attest(&mut self, slot: u64) {
@@ -736,10 +1142,10 @@ impl<B: StorageBackend> Node<B> {
                 .ok()
             });
             if let Some(subnet) = subnet {
-                self.publish(NET_TOPIC_BEACON_ATTESTATION, subnet, &bytes);
+                self.publish(NET_TOPIC_BEACON_ATTESTATION, subnet, slot, &bytes);
             }
             self.status.attestations_made += 1;
-            self.pool_attestation(attestation, bytes);
+            self.pool_attestation(Single::Pq(Box::new(attestation)), bytes);
         }
     }
 
@@ -762,23 +1168,33 @@ impl<B: StorageBackend> Node<B> {
             };
             self.fork_choice
                 .on_payload_attestation_message(&bytes, FC_FORK_PQ);
-            self.publish(NET_TOPIC_PAYLOAD_ATTESTATION_MESSAGE, 0, &bytes);
+            self.publish(NET_TOPIC_PAYLOAD_ATTESTATION_MESSAGE, 0, slot, &bytes);
         }
     }
 
-    /// `get_committee_count_per_slot` in the head's state.
-    fn committees_per_slot(&self, slot: u64) -> Option<u64> {
-        let root = self.head.root;
-        let state: BeaconState = decode(
-            &read_value(|out, len, fork| self.fork_choice.block_state(&root, out, len, fork))
-                .ok()?
-                .0,
-        )
-        .ok()?;
-        get_committee_count_per_slot(&state, compute_epoch_at_slot(slot)).ok()
+    /// `store.block_states[root]`.
+    fn fork_state(&self, root: &[u8; 32]) -> Option<AnyState> {
+        let (bytes, fork) =
+            read_value(|out, len, fork| self.fork_choice.block_state(root, out, len, fork)).ok()?;
+        AnyState::decode(fork_of(fork)?, &bytes).ok()
     }
 
-    fn pool_attestation(&mut self, attestation: SingleAttestation, bytes: Vec<u8>) {
+    /// `get_committee_count_per_slot` at `slot`, in the head's state. A head from before the
+    /// upgrade is first taken across it when `slot` is past it: the committees after the
+    /// upgrade are counted in the upgraded state.
+    fn committees_per_slot(&self, slot: u64) -> Option<u64> {
+        let mut state = self.fork_state(&self.head.root)?;
+        if state.fork() != self.fork_at(slot) {
+            forks::process_slots(self.ctx(), &mut state, slot).ok()?;
+        }
+        let epoch = compute_epoch_at_slot(slot);
+        match &state {
+            AnyState::Pq(state) => get_committee_count_per_slot(state, epoch).ok(),
+            AnyState::Heze(state) => heze::get_committee_count_per_slot(state, epoch).ok(),
+        }
+    }
+
+    fn pool_attestation(&mut self, attestation: Single, bytes: Vec<u8>) {
         if self.pool.len() >= ATTESTATION_POOL_LIMIT {
             self.pool.pop_front();
         }
@@ -798,29 +1214,23 @@ impl<B: StorageBackend> Node<B> {
         )
     }
 
-    fn fork_block(&self, root: &[u8; 32]) -> Option<BeaconBlock> {
-        decode(
-            &read_value(|out, len, fork| self.fork_choice.block(root, out, len, fork))
-                .ok()?
-                .0,
-        )
-        .ok()
+    fn fork_block(&self, root: &[u8; 32]) -> Option<AnyBlock> {
+        let (bytes, fork) =
+            read_value(|out, len, fork| self.fork_choice.block(root, out, len, fork)).ok()?;
+        AnyBlock::decode(fork_of(fork)?, &bytes).ok()
     }
 
     /// Give fork choice a block and store it. The root of a block fork choice holds.
     fn import_block(&mut self, bytes: &[u8]) -> Option<[u8; 32]> {
-        let signed: SignedBeaconBlock = decode(bytes).ok()?;
-        let root = hash_tree_root(&signed.message).ok()?;
+        let signed = decode_block(self.ctx(), bytes)?;
+        let root = signed.root().ok()?.0;
         if self.knows(&root) {
             return Some(root);
         }
         if !self.apply_block(&signed, bytes) {
             return None;
         }
-        if let Err(error) = self
-            .store
-            .put_block(&root, signed.message.slot, bytes.to_vec())
-        {
+        if let Err(error) = self.store.put_block(&root, signed.slot(), bytes.to_vec()) {
             // A block that cannot be stored cannot be served or replayed: stop rather than
             // run on a chain the disk does not hold.
             tracing::error!(%error, "the store refused a block");
@@ -829,33 +1239,63 @@ impl<B: StorageBackend> Node<B> {
         }
         self.status.blocks_imported += 1;
         // What the block carries no longer waits for a proposal.
-        for included in signed.message.body.attestations.iter() {
-            self.pool.retain(|pooled| {
-                pooled.attestation.data != included.data
-                    || !included
-                        .committee_bits
-                        .get(pooled.attestation.committee_index as usize)
-            });
+        match &signed {
+            AnySignedBlock::Pq(signed) => {
+                for included in signed.message.body.attestations.iter() {
+                    self.pool.retain(|pooled| match &pooled.attestation {
+                        Single::Pq(single) => {
+                            single.data != included.data
+                                || !included.committee_bits.get(single.committee_index as usize)
+                        }
+                        Single::Heze(_) => true,
+                    });
+                }
+            }
+            AnySignedBlock::Heze(signed) => {
+                for included in signed.message.body.attestations.iter() {
+                    self.pool.retain(|pooled| match &pooled.attestation {
+                        Single::Heze(single) => {
+                            single.data != included.data
+                                || !included.committee_bits.get(single.committee_index as usize)
+                        }
+                        Single::Pq(_) => true,
+                    });
+                }
+            }
         }
         Some(root)
     }
 
     /// `on_block`, then the block's own fork choice messages: its attestations and its
     /// slashings. Without them the store would lack the checkpoint state of a checkpoint
-    /// that only blocks justified, and could not weigh its tree.
-    fn apply_block(&mut self, signed: &SignedBeaconBlock, bytes: &[u8]) -> bool {
-        if self.fork_choice.on_block(bytes, FC_FORK_PQ) != FC_OK {
+    /// that only blocks justified, and could not weigh its tree. Past the upgrade fork
+    /// choice refuses those of a block from before it, as the specification has it.
+    fn apply_block(&mut self, signed: &AnySignedBlock, bytes: &[u8]) -> bool {
+        let fork = fork_code(signed.fork());
+        if self.fork_choice.on_block(bytes, fork) != FC_OK {
             return false;
         }
-        for slashing in signed.message.body.attester_slashings.iter() {
-            if let Ok(bytes) = encode(slashing) {
-                self.fork_choice.on_attester_slashing(&bytes, FC_FORK_PQ);
+        let (slashings, attestations): (Vec<_>, Vec<_>) = match signed {
+            AnySignedBlock::Pq(signed) => {
+                let body = &signed.message.body;
+                (
+                    body.attester_slashings.iter().map(encode).collect(),
+                    body.attestations.iter().map(encode).collect(),
+                )
             }
+            AnySignedBlock::Heze(signed) => {
+                let body = &signed.message.body;
+                (
+                    body.attester_slashings.iter().map(encode).collect(),
+                    body.attestations.iter().map(encode).collect(),
+                )
+            }
+        };
+        for bytes in slashings.into_iter().flatten() {
+            self.fork_choice.on_attester_slashing(&bytes, fork);
         }
-        for attestation in signed.message.body.attestations.iter() {
-            if let Ok(bytes) = encode(attestation) {
-                self.fork_choice.on_attestation(&bytes, 1, FC_FORK_PQ);
-            }
+        for bytes in attestations.into_iter().flatten() {
+            self.fork_choice.on_attestation(&bytes, 1, fork);
         }
         true
     }
@@ -863,11 +1303,10 @@ impl<B: StorageBackend> Node<B> {
     /// Give fork choice a payload envelope, if the execution engine calls its payload valid,
     /// and store it. `true` when fork choice holds the payload afterwards.
     fn import_envelope(&mut self, bytes: &[u8], count: bool) -> bool {
-        let Ok(signed) = decode::<SignedExecutionPayloadEnvelope>(bytes) else {
+        let Some(signed) = SignedEnvelope::decode(bytes) else {
             return false;
         };
-        let envelope = &signed.message;
-        let root = envelope.beacon_block_root.0;
+        let root = signed.beacon_block_root();
         let mut verified = 0u32;
         if self.fork_choice.is_payload_verified(&root, &mut verified) == FC_OK && verified != 0 {
             return true;
@@ -875,33 +1314,33 @@ impl<B: StorageBackend> Node<B> {
         let Some(block) = self.fork_block(&root) else {
             return false;
         };
-        if !block
-            .body
-            .signed_execution_payload_bid
-            .message
-            .blob_kzg_commitments
-            .is_empty()
-        {
+        // An envelope is of the fork of its block.
+        if block.fork() != signed.fork() {
+            return false;
+        }
+        if !block.bid().blob_kzg_commitments.is_empty() {
             // Its data columns would have to be fetched and checked. This node does neither,
             // so it cannot say the data is available.
-            tracing::warn!(slot = block.slot, "a payload with blobs is not imported");
+            tracing::warn!(slot = block.slot(), "a payload with blobs is not imported");
             return false;
         }
         let verdict = self.engine.notify_new_payload(
-            &envelope.payload,
+            signed.payload(),
             &[],
-            &envelope.parent_beacon_block_root,
-            &envelope.execution_requests,
+            &signed.parent_beacon_block_root(),
+            &signed.execution_requests(),
         );
         if verdict != PayloadVerdict::Valid {
-            tracing::debug!(slot = block.slot, ?verdict, "payload not imported");
+            tracing::debug!(slot = block.slot(), ?verdict, "payload not imported");
             return false;
         }
         let flags = FC_PAYLOAD_EXECUTION_VALID | FC_PAYLOAD_COLUMNS_RETRIEVED;
-        if self
-            .fork_choice
-            .on_execution_payload_envelope(bytes, &[], flags, FC_FORK_PQ)
-            != FC_OK
+        if self.fork_choice.on_execution_payload_envelope(
+            bytes,
+            &[],
+            flags,
+            fork_code(signed.fork()),
+        ) != FC_OK
         {
             return false;
         }
@@ -967,12 +1406,12 @@ impl<B: StorageBackend> Node<B> {
             let Some(block) = self.fork_block(&root) else {
                 break;
             };
-            let Some(parent) = self.fork_block(&block.parent_root.0) else {
+            let Some(parent) = self.fork_block(&block.parent_root().0) else {
                 break;
             };
-            empty.extend(parent.slot + 1..slot);
-            root = block.parent_root.0;
-            slot = parent.slot;
+            empty.extend(parent.slot() + 1..slot);
+            root = block.parent_root().0;
+            slot = parent.slot();
         }
         if let Err(error) = self.store.set_canonical(&blocks, &empty) {
             tracing::error!(%error, "the store refused the canonical index");
@@ -983,11 +1422,8 @@ impl<B: StorageBackend> Node<B> {
     /// The execution block hash the chain stands on at `root`: the block's own payload when
     /// `full`, else the payload it was built on.
     fn execution_hash(&self, root: &[u8; 32], full: bool) -> Option<Hash32> {
-        let bid = self
-            .fork_block(root)?
-            .body
-            .signed_execution_payload_bid
-            .message;
+        let block = self.fork_block(root)?;
+        let bid = block.bid();
         Some(if full && bid.block_hash != Hash32::default() {
             bid.block_hash
         } else {
@@ -1023,7 +1459,7 @@ impl<B: StorageBackend> Node<B> {
         else {
             return;
         };
-        match self.store.set_anchor(&root, block.slot, state, signed) {
+        match self.store.set_anchor(&root, block.slot(), state, signed) {
             Ok(()) => {
                 self.anchor_root = root;
                 self.fork_choice.prune();
@@ -1138,7 +1574,7 @@ impl<B: StorageBackend> Node<B> {
         // shares that much.
         let start = self
             .fork_block(&self.fc_status.finalized_root)
-            .map_or(0, |block| block.slot)
+            .map_or(0, |block| block.slot())
             .saturating_add(1);
         self.request_range(peer, start);
     }
@@ -1193,10 +1629,14 @@ impl<B: StorageBackend> Node<B> {
             self.forget_claim(sync.peer);
             return;
         }
+        // A chunk's context is the fork digest of its slot (`ForkDigest`-context): one under
+        // another context is not what was asked for.
         let mut envelopes: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
-        for bytes in sync.envelopes {
-            if let Ok(signed) = decode::<SignedExecutionPayloadEnvelope>(&bytes) {
-                envelopes.insert(signed.message.beacon_block_root.0, bytes);
+        for (digest, bytes) in sync.envelopes {
+            if let Some(signed) = SignedEnvelope::decode(&bytes)
+                && digest == self.fork_digest(signed.payload().slot_number)
+            {
+                envelopes.insert(signed.beacon_block_root(), bytes);
             }
         }
         let before = self.status.blocks_imported;
@@ -1204,8 +1644,10 @@ impl<B: StorageBackend> Node<B> {
         if let Some(envelope) = envelopes.get(&self.fc_status.finalized_root) {
             self.import_envelope(envelope, true);
         }
-        for block in &sync.blocks {
-            let Some(root) = self.import_block(block) else {
+        for (digest, block) in &sync.blocks {
+            let in_context = decode_block(self.ctx(), block)
+                .is_some_and(|signed| *digest == self.fork_digest(signed.slot()));
+            let Some(root) = in_context.then(|| self.import_block(block)).flatten() else {
                 tracing::debug!("range sync: a block was refused");
                 // A block of this range that fork choice refuses: the peer is on a chain this
                 // node cannot follow, or is lying.
@@ -1318,9 +1760,19 @@ impl<B: StorageBackend> Node<B> {
             self.xmss.micros.load(Ordering::Relaxed),
         );
         let started = Instant::now();
-        let mut verdict = self
-            .fork_choice
-            .validate_gossip(topic, payload, now, header.b, FC_FORK_PQ);
+        // The topic's fork digest names the fork of the message.
+        let fork = self
+            .subscriptions
+            .iter()
+            .find(|(digest, _)| *digest == header.digest)
+            .map(|(_, fork)| *fork);
+        let fork_code = fork.map_or(u32::MAX, fork_code);
+        let mut verdict = match fork {
+            Some(_) => self
+                .fork_choice
+                .validate_gossip(topic, payload, now, header.b, fork_code),
+            None => FC_GOSSIP_IGNORE,
+        };
         let validated = started.elapsed();
         if verdict == FC_GOSSIP_ACCEPT {
             match topic {
@@ -1334,8 +1786,26 @@ impl<B: StorageBackend> Node<B> {
                     }
                 }
                 NET_TOPIC_BEACON_ATTESTATION => {
-                    if let Ok(attestation) = decode::<SingleAttestation>(payload) {
-                        self.pool_attestation(attestation, payload.to_vec());
+                    let single = match fork {
+                        Some(ForkName::Pq) => decode(payload)
+                            .ok()
+                            .map(|single| Single::Pq(Box::new(single))),
+                        Some(ForkName::Heze) => decode(payload)
+                            .ok()
+                            .map(|single| Single::Heze(Box::new(single))),
+                        None => None,
+                    };
+                    if let Some(single) = single {
+                        self.pool_attestation(single, payload.to_vec());
+                    }
+                }
+                NET_TOPIC_BEACON_AGGREGATE_AND_PROOF => {
+                    // Another client's aggregate: its attestation, for fork choice. Fork
+                    // choice takes it only once its slot is over.
+                    if let Ok(aggregate) = decode::<heze_types::SignedAggregateAndProof>(payload)
+                        && let Ok(bytes) = encode(&aggregate.message.aggregate)
+                    {
+                        self.fork_choice.on_attestation(&bytes, 0, fork_code);
                     }
                 }
                 NET_TOPIC_EXECUTION_PAYLOAD => {
@@ -1345,18 +1815,18 @@ impl<B: StorageBackend> Node<B> {
                 }
                 NET_TOPIC_PAYLOAD_ATTESTATION_MESSAGE => {
                     self.fork_choice
-                        .on_payload_attestation_message(payload, FC_FORK_PQ);
+                        .on_payload_attestation_message(payload, fork_code);
                 }
                 NET_TOPIC_ATTESTER_SLASHING => {
-                    self.fork_choice.on_attester_slashing(payload, FC_FORK_PQ);
+                    self.fork_choice.on_attester_slashing(payload, fork_code);
                 }
                 _ => {}
             }
         } else if topic == NET_TOPIC_BEACON_BLOCK
             && verdict == FC_GOSSIP_IGNORE
-            && let Ok(signed) = decode::<SignedBeaconBlock>(payload)
-            && signed.message.slot > self.head.slot
-            && !self.knows(&signed.message.parent_root.0)
+            && let Some(signed) = decode_block(self.ctx(), payload)
+            && signed.slot() > self.head.slot
+            && !self.knows(&signed.parent_root().0)
         {
             // A block whose parent this node lacks: its sender has a chain to fetch.
             if let Some(peer) = self.peers.get_mut(&header.peer) {
@@ -1368,7 +1838,7 @@ impl<B: StorageBackend> Node<B> {
                     head_slot: 0,
                     earliest_available_slot: 0,
                 });
-                status.head_slot = status.head_slot.max(signed.message.slot);
+                status.head_slot = status.head_slot.max(signed.slot());
             }
             self.start_sync();
         }
@@ -1407,10 +1877,14 @@ impl<B: StorageBackend> Node<B> {
         whole: std::time::Duration,
         xmss_before: (u64, u64),
     ) {
-        let Ok(signed) = decode::<SignedBeaconBlock>(block) else {
+        let Some(signed) = decode_block(self.ctx(), block) else {
             return;
         };
-        let slot = signed.message.slot;
+        let slot = signed.slot();
+        let attestations = match &signed {
+            AnySignedBlock::Pq(signed) => signed.message.body.attestations.len(),
+            AnySignedBlock::Heze(signed) => signed.message.body.attestations.len(),
+        };
         let delay_ms = arrived_ms.saturating_sub(self.clock.time_of(slot, Phase::Propose));
         let verifications = self.xmss.verifications.load(Ordering::Relaxed) - xmss_before.0;
         let xmss_micros = self.xmss.micros.load(Ordering::Relaxed) - xmss_before.1;
@@ -1431,7 +1905,7 @@ impl<B: StorageBackend> Node<B> {
             transition_micros,
             xmss_micros,
             xmss_verifications = verifications,
-            attestations = signed.message.body.attestations.len(),
+            attestations,
             bytes = block.len(),
             "block received"
         );
@@ -1520,12 +1994,12 @@ impl<B: StorageBackend> Node<B> {
                             continue;
                         };
                         let slot = if blocks {
-                            decode::<SignedBeaconBlock>(&bytes).map(|signed| signed.message.slot)
+                            decode_block(self.ctx(), &bytes).map(|signed| signed.slot())
                         } else {
-                            decode::<SignedExecutionPayloadEnvelope>(&bytes)
-                                .map(|signed| signed.message.payload.slot_number)
+                            SignedEnvelope::decode(&bytes)
+                                .map(|signed| signed.payload().slot_number)
                         };
-                        if let Ok(slot) = slot
+                        if let Some(slot) = slot
                             && !self.respond_chunk(id, self.fork_digest(slot), &bytes)
                         {
                             break;
@@ -1541,17 +2015,13 @@ impl<B: StorageBackend> Node<B> {
                             let Ok(Some(bytes)) = self.store.block(&root) else {
                                 break;
                             };
-                            let Ok(signed) = decode::<SignedBeaconBlock>(&bytes) else {
+                            let Some(signed) = decode_block(self.ctx(), &bytes) else {
                                 break;
                             };
-                            if !self.respond_chunk(
-                                id,
-                                self.fork_digest(signed.message.slot),
-                                &bytes,
-                            ) {
+                            if !self.respond_chunk(id, self.fork_digest(signed.slot()), &bytes) {
                                 break;
                             }
-                            root = signed.message.parent_root.0;
+                            root = signed.parent_root().0;
                         }
                         Some(())
                     }
@@ -1593,7 +2063,7 @@ impl<B: StorageBackend> Node<B> {
                     self.disconnect(peer, GOODBYE_FAULT);
                     return;
                 }
-                list.push(payload.to_vec());
+                list.push((header.digest, payload.to_vec()));
                 sync.bytes += payload.len();
                 if sync.bytes > MAX_SYNC_BATCH_BYTES {
                     sync.failed = true;
@@ -1638,7 +2108,7 @@ impl<B: StorageBackend> Node<B> {
     /// The slot a known block root is at, for tests and the API.
     #[must_use]
     pub fn block_slot(&self, root: &[u8; 32]) -> Option<u64> {
-        self.fork_block(root).map(|block| block.slot)
+        self.fork_block(root).map(|block| block.slot())
     }
 
     /// `compute_start_slot_at_epoch` of the finalized epoch.

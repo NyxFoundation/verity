@@ -35,9 +35,9 @@ pub const NET_EVENT_LISTENING: u32 = 1;
 pub const NET_EVENT_PEER_CONNECTED: u32 = 2;
 /// The last connection to `peer` closed.
 pub const NET_EVENT_PEER_DISCONNECTED: u32 = 3;
-/// A gossip message from `peer`: `a` is the topic, `b` the subnet, `id` the handle its
-/// verdict is returned with, and the payload its uncompressed SSZ. Nothing is forwarded
-/// before the verdict.
+/// A gossip message from `peer`: `a` is the topic, `b` the subnet, `digest` the fork digest
+/// of the topic it arrived on, `id` the handle its verdict is returned with, and the payload
+/// its uncompressed SSZ. Nothing is forwarded before the verdict.
 pub const NET_EVENT_GOSSIP: u32 = 4;
 /// A request from `peer`: `a` is the protocol, `id` the handle the response is submitted
 /// with, and the payload the request's SSZ.
@@ -61,7 +61,8 @@ pub const NET_EXCHANGE_OK: u64 = 2;
 
 /// Dial the address in the payload: multiaddr text, or an `enr:` record.
 pub const NET_ACTION_DIAL: u32 = 1;
-/// Publish the payload, uncompressed SSZ, on topic `a`, subnet `b`.
+/// Publish the payload, uncompressed SSZ, on topic `a`, subnet `b`, under the fork digest
+/// `digest`; a zero digest means the one the network last entered.
 pub const NET_ACTION_PUBLISH: u32 = 2;
 /// The verdict `a` (`NET_VERDICT_*`) on gossip message `id`.
 pub const NET_ACTION_GOSSIP_VERDICT: u32 = 3;
@@ -76,6 +77,24 @@ pub const NET_ACTION_RESPONSE_CHUNK: u32 = 5;
 pub const NET_ACTION_RESPONSE_END: u32 = 6;
 /// Send `peer` a Goodbye with reason `b` and disconnect.
 pub const NET_ACTION_DISCONNECT: u32 = 7;
+
+/// Subscribe to the topics of fork `a` (`NET_FORK_*`) under `digest`; the payload lists the
+/// attestation subnets, one byte each. "In advance of the fork, a node SHOULD subscribe to
+/// the post-fork variants of the topics" (Altair networking, transitioning the gossip).
+pub const NET_ACTION_SUBSCRIBE_FORK: u32 = 8;
+/// Unsubscribe from every topic under `digest`.
+pub const NET_ACTION_UNSUBSCRIBE_FORK: u32 = 9;
+/// The node entered fork `a` (`NET_FORK_*`), whose digest is `digest`: publishes go out
+/// under it, the ENR's `eth2` names it and discovery looks for it, and the MetaData and the
+/// ENR carry `syncnets` only before PQ. The payload is the rest of the `ENRForkID` and the
+/// `nfd`: `next_fork_version` (4 bytes), `next_fork_epoch` (8, little endian) and the next
+/// fork's digest (4), zeros when none is scheduled.
+pub const NET_ACTION_ENTER_FORK: u32 = 10;
+
+/// The chain before `PQ_FORK_EPOCH`: Heze's topics.
+pub const NET_FORK_HEZE: u32 = 0;
+/// PQ's topics.
+pub const NET_FORK_PQ: u32 = 1;
 
 /// Accept: forward.
 pub const NET_VERDICT_ACCEPT: u32 = 0;
@@ -106,6 +125,15 @@ pub const NET_TOPIC_EXECUTION_PAYLOAD: u32 = 4;
 pub const NET_TOPIC_EXECUTION_PAYLOAD_BID: u32 = 5;
 pub const NET_TOPIC_PAYLOAD_ATTESTATION_MESSAGE: u32 = 6;
 pub const NET_TOPIC_PROPOSER_PREFERENCES: u32 = 7;
+/// Heze only: PQ removes aggregation, sync committees, and these two operations' topics.
+pub const NET_TOPIC_BEACON_AGGREGATE_AND_PROOF: u32 = 8;
+pub const NET_TOPIC_VOLUNTARY_EXIT: u32 = 9;
+pub const NET_TOPIC_BLS_TO_EXECUTION_CHANGE: u32 = 10;
+pub const NET_TOPIC_SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF: u32 = 11;
+/// `sync_committee_{subnet_id}`.
+pub const NET_TOPIC_SYNC_COMMITTEE: u32 = 12;
+/// One more than the last topic number.
+pub const NET_TOPIC_COUNT: usize = 13;
 
 /// Req/resp protocols the node sees. Ping and GetMetaData are answered inside the network,
 /// which owns the MetaData.
