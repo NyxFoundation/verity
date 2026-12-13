@@ -60,7 +60,17 @@ type Spawned = (
 );
 
 fn spawn(options: NodeOptions, genesis: Vec<u8>, stop: Arc<AtomicBool>) -> Spawned {
+    spawn_with(options, genesis, stop, |_| {})
+}
+
+fn spawn_with(
+    options: NodeOptions,
+    genesis: Vec<u8>,
+    stop: Arc<AtomicBool>,
+    prepare: impl FnOnce(&mut Node<MemoryBackend>),
+) -> Spawned {
     let mut node = Node::open(options, MemoryBackend::new(), &genesis, now_ms()).expect("node");
+    prepare(&mut node);
     let status = node.status_handle();
     let loss = node.gossip_block_loss();
     let handle = thread::spawn(move || {
@@ -183,11 +193,14 @@ fn a_local_network_finalizes() {
     );
 
     // A node without validators joins late, from genesis: it fetches the chain by range and
-    // then follows gossip.
+    // then follows gossip. Its range batches may hold 64 KiB only: a batch of 128 slots
+    // outgrows that, and is asked again with fewer slots until it fits.
     let mut late = options(&config, 0, vec![address]);
     late.keys = Vec::new();
     late.network_config.secret_key = [9; 32];
-    let (third, third_thread, third_loss) = spawn(late, genesis, stop.clone());
+    let (third, third_thread, third_loss) = spawn_with(late, genesis, stop.clone(), |node| {
+        node.set_sync_batch_bytes(64 * 1024);
+    });
     let (a, _) = wait_for("the late node did not catch up", &|a, _| {
         let c = read(&third);
         if std::env::var("VERITY_LOG").is_ok() {
@@ -206,6 +219,14 @@ fn a_local_network_finalizes() {
     assert!(
         c.blocks_imported >= a.head_slot / 2,
         "the late node imported the chain"
+    );
+    println!(
+        "late node: range batches halved {}",
+        c.counters.range_batches_halved
+    );
+    assert!(
+        c.counters.range_batches_halved > 0,
+        "a batch outgrew its byte limit and was asked again"
     );
     assert_eq!(
         c.blocks_proposed + c.attestations_made,

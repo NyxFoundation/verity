@@ -131,6 +131,9 @@ pub struct Counters {
     /// Every XMSS verification the node made, for whatever message.
     pub xmss_verifications: u64,
     pub xmss_micros: u64,
+    /// Range sync batches asked again, half as long, because their answers outgrew the
+    /// batch byte limit.
+    pub range_batches_halved: u64,
 }
 
 /// leanXMSS, counting its verifications and the time they take.
@@ -271,6 +274,8 @@ struct RangeSync {
     blocks_done: bool,
     envelopes_done: bool,
     failed: bool,
+    /// The answers outgrew `MAX_SYNC_BATCH_BYTES`: the range is asked again, half as long.
+    overflow: bool,
 }
 
 /// Fetching the ancestry of a gossip block whose parent this node lacks: the parent by
@@ -435,6 +440,8 @@ pub struct Node<B> {
     shared: Arc<Mutex<NodeStatus>>,
     /// Gossip blocks still to be lost on purpose: see [`Node::gossip_block_loss`].
     lose_blocks: Arc<AtomicU64>,
+    /// The most bytes one range sync batch may hold: `MAX_SYNC_BATCH_BYTES` but in tests.
+    sync_batch_bytes: usize,
     closed: bool,
 }
 
@@ -670,6 +677,7 @@ impl<B: StorageBackend> Node<B> {
             },
             shared: Arc::new(Mutex::new(NodeStatus::default())),
             lose_blocks: Arc::new(AtomicU64::new(0)),
+            sync_batch_bytes: MAX_SYNC_BATCH_BYTES,
             closed: false,
         };
         node.replay()?;
@@ -694,6 +702,12 @@ impl<B: StorageBackend> Node<B> {
     #[must_use]
     pub fn gossip_block_loss(&self) -> Arc<AtomicU64> {
         self.lose_blocks.clone()
+    }
+
+    /// For tests: the most bytes a range sync batch may hold, so that a test can make
+    /// batches overflow without blocks of mainnet size.
+    pub fn set_sync_batch_bytes(&mut self, bytes: usize) {
+        self.sync_batch_bytes = bytes;
     }
 
     /// The node's status now.
@@ -1617,11 +1631,14 @@ impl<B: StorageBackend> Node<B> {
             .fork_block(&self.fc_status.finalized_root)
             .map_or(0, |block| block.slot())
             .saturating_add(1);
-        self.request_range(peer, start);
+        self.request_range(peer, start, MAX_REQUEST_BLOCKS);
     }
 
-    fn request_range(&mut self, peer: u64, start: u64) {
-        let count = MAX_REQUEST_BLOCKS;
+    /// Ask `peer` for `count` slots of blocks and payloads from `start`. A batch whose answers
+    /// outgrow `MAX_SYNC_BATCH_BYTES` is asked again with half the count: at the mainnet
+    /// preset a block can be 3.7 MiB and a payload envelope 10 MiB, so 128 slots of them do
+    /// not fit, and a batch that always overflowed would never finish.
+    fn request_range(&mut self, peer: u64, start: u64, count: u64) {
         let mut blocks = start.to_le_bytes().to_vec();
         blocks.extend_from_slice(&count.to_le_bytes());
         let envelopes = blocks.clone();
@@ -1651,6 +1668,7 @@ impl<B: StorageBackend> Node<B> {
             blocks_done: false,
             envelopes_done: false,
             failed: false,
+            overflow: false,
         });
     }
 
@@ -1666,7 +1684,17 @@ impl<B: StorageBackend> Node<B> {
             failed = sync.failed,
             "range sync: answered"
         );
-        if sync.failed {
+        if sync.overflow && !sync.failed && sync.count > 1 {
+            tracing::info!(
+                start = sync.start,
+                count = sync.count / 2,
+                "range sync: the batch outgrew its byte limit; asking for fewer slots"
+            );
+            self.status.counters.range_batches_halved += 1;
+            self.request_range(sync.peer, sync.start, sync.count / 2);
+            return;
+        }
+        if sync.failed || sync.overflow {
             self.forget_claim(sync.peer);
             return;
         }
@@ -1710,7 +1738,12 @@ impl<B: StorageBackend> Node<B> {
             // Nothing new although the peer said it was ahead.
             self.forget_claim(sync.peer);
         } else if peer_head >= next {
-            self.request_range(sync.peer, next);
+            // A batch that fit: the next may be as long again, up to the protocol's limit.
+            self.request_range(
+                sync.peer,
+                next,
+                sync.count.saturating_mul(2).min(MAX_REQUEST_BLOCKS),
+            );
         }
         if self.sync.is_none() {
             self.start_sync();
@@ -2293,7 +2326,7 @@ impl<B: StorageBackend> Node<B> {
                 let Some(sync) = self.sync.as_mut() else {
                     return;
                 };
-                if sync.failed {
+                if sync.failed || sync.overflow {
                     return;
                 }
                 let list = if kind == Pending::Blocks {
@@ -2310,8 +2343,9 @@ impl<B: StorageBackend> Node<B> {
                 }
                 list.push((header.digest, payload.to_vec()));
                 sync.bytes += payload.len();
-                if sync.bytes > MAX_SYNC_BATCH_BYTES {
-                    sync.failed = true;
+                if sync.bytes > self.sync_batch_bytes {
+                    // Not the peer's fault: the batch was too long for blocks this large.
+                    sync.overflow = true;
                     sync.blocks = Vec::new();
                     sync.envelopes = Vec::new();
                 }
