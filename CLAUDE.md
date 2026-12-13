@@ -113,6 +113,13 @@ lean-spec history. `Dockerfile` / `docker.yml` have not been built since the por
   443, epoch_processing 175, sanity 82, rewards 46, fork 38, finality 5, fork_choice 99
   (6 not run: they begin in Heze), networking 236 (19 not run: data columns), 0 failed. The
   `transition` and `fast_confirmation` runners have no runner here.
+  **At the mainnet preset** (2026-12-14; generate with `make test reftests=true fork=pq
+  preset=mainnet k="not fast_confirmation"` in the checkout, about 50 min for PQ and 90 for
+  Heze; the generator's own suite fails 5 tests at mainnet, whose vectors are simply not
+  written): pq fork_choice 63, operations 391, epoch_processing 165, sanity 66, rewards 46,
+  fork 36, transition 7, finality 5, networking 236; heze fork_choice 55, operations 470,
+  epoch_processing 160, sanity 93, rewards 46, random 16, finality 5, networking 322;
+  ssz_static 403; 0 failed.
 - **The local network test is opt-in**:
   `cargo test -p verity-node --features minimal --release --test local_network -- --ignored`
   runs two validating nodes and a late joiner on the wall clock for about two minutes; a debug
@@ -137,6 +144,11 @@ lean-spec history. `Dockerfile` / `docker.yml` have not been built since the por
     genesis. Only discovery, Status, Ping and Goodbye can be exchanged, and only with
     `--interop-fork-digest` (hidden, off by default: it changes the fork digest the node names
     and nothing it validates). Remove the switch when Prysm reads the specification's genesis.
+  - **A Status can fail on the losing half of a concurrent dial.** A node dialing a peer's
+    QUIC and TCP addresses at once keeps one connection; the peer may already have sent its
+    Status on the other, and logs `request failed ... connection lost`. Harmless: the Status
+    is asked again on the connection that stays. That is two of the three failed exchanges
+    `run.py`'s V2 reports; the network's own Ping and MetaData failures carry no reason.
   - The network pings each peer every 15 s and asks for its MetaData when the sequence number
     is new; `/eth/v1/node/identity`, `/eth/v1/node/peers`, `/eth/v1/beacon/genesis` and the
     `verity_rpc_total` / `verity_gossip_messages_total` metrics exist for these tests.
