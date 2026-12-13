@@ -15,11 +15,15 @@
 //! - **A pure sub-expression the Python re-evaluates inside a loop is evaluated once.** The
 //!   result is the same; the cost is not.
 
+// `common/` is compiled once under each fork, against that fork's containers: on purpose.
+#![allow(clippy::duplicate_mod)]
+
 pub mod error;
 pub mod execution_hash;
 pub mod fork_choice;
 pub mod genesis;
 pub mod gossip;
+pub mod heze;
 pub mod state_transition;
 pub mod validator;
 

@@ -3,17 +3,17 @@
 //! Every function here reads the same in Heze and in PQ: PQ did not modify it. The file is
 //! compiled once under each fork (`heze::` and `state_transition::`), against that fork's
 //! containers and that fork's versions of the functions PQ did modify.
-#![allow(unused_imports)]
+// A value one fork copies is one the other must clone.
+#![allow(unused_imports, clippy::clone_on_copy)]
 
 use std::collections::BTreeSet;
 
 use verity_types::{
-    constants::*,
     preset::*,
     ssz::{self, ByteVector, Ssz},
 };
 
-use super::{types::*, *};
+use super::{constants::*, types::*, *};
 use crate::error::{Error, Result, ensure};
 
 // ------------------------------------------------------------------------------- arithmetic
@@ -413,8 +413,7 @@ pub fn get_seed(state: &BeaconState, epoch: Epoch, domain_type: DomainType) -> R
 }
 
 pub fn get_committee_count_per_slot(state: &BeaconState, epoch: Epoch) -> Result<u64> {
-    let active = get_attesting_set(state, epoch)?;
-    let count = (active.core.len() + active.orbit.len()) as u64;
+    let count = active_validator_count(state, epoch)?;
     Ok(1.max(MAX_COMMITTEES_PER_SLOT.min(count / SLOTS_PER_EPOCH / TARGET_COMMITTEE_SIZE)))
 }
 
@@ -477,7 +476,7 @@ pub fn get_domain(
 
 pub fn get_indexed_attestation(
     state: &BeaconState,
-    attestation: &verity_types::Attestation,
+    attestation: &Attestation,
 ) -> Result<IndexedAttestation> {
     let attesting_indices = get_attesting_indices(state, attestation)?;
     Ok(IndexedAttestation {
@@ -489,7 +488,7 @@ pub fn get_indexed_attestation(
 
 pub fn get_attesting_indices(
     state: &BeaconState,
-    attestation: &verity_types::Attestation,
+    attestation: &Attestation,
 ) -> Result<BTreeSet<ValidatorIndex>> {
     let mut output = BTreeSet::new();
     let committee_indices = get_committee_indices(&attestation.committee_bits);
@@ -663,7 +662,7 @@ pub fn get_builder_payment_quorum_threshold(state: &BeaconState) -> Result<Gwei>
 }
 
 /// The index of the validator with `pubkey`: `validator_pubkeys.index(pubkey)`.
-pub fn validator_index_of(state: &BeaconState, pubkey: &XMSSPubkey) -> Option<ValidatorIndex> {
+pub fn validator_index_of(state: &BeaconState, pubkey: &ValidatorPubkey) -> Option<ValidatorIndex> {
     state
         .validators
         .iter()
@@ -672,7 +671,7 @@ pub fn validator_index_of(state: &BeaconState, pubkey: &XMSSPubkey) -> Option<Va
 }
 
 /// The index of the builder with `pubkey`: `builder_pubkeys.index(pubkey)`.
-pub fn builder_index_of(state: &BeaconState, pubkey: &XMSSPubkey) -> Option<u64> {
+pub fn builder_index_of(state: &BeaconState, pubkey: &ValidatorPubkey) -> Option<u64> {
     state
         .builders
         .iter()

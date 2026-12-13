@@ -408,3 +408,9 @@ pub fn initiate_validator_exit(
     )?;
     Ok(())
 }
+
+/// `len(get_active_validator_indices(state, epoch))`, without building the list.
+pub fn active_validator_count(state: &BeaconState, epoch: Epoch) -> Result<u64> {
+    let attesting_set = get_attesting_set(state, epoch)?;
+    Ok((attesting_set.core.len() + attesting_set.orbit.len()) as u64)
+}

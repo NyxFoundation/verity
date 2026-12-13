@@ -21,9 +21,17 @@ mod common_requests;
 #[path = "../common/withdrawals.rs"]
 mod common_withdrawals;
 
+/// The constants of this fork.
+pub mod constants {
+    pub use verity_types::constants::*;
+}
+
 /// The containers of this fork, under the names the shared functions use.
 pub mod types {
     pub use verity_types::containers::*;
+
+    /// The key a validator or builder is known by.
+    pub type ValidatorPubkey = XMSSPubkey;
 }
 
 pub use block::*;
@@ -37,7 +45,7 @@ pub use fork::*;
 pub use helpers::*;
 pub use requests::*;
 
-use verity_crypto::Xmss;
+use verity_crypto::{AsmBls, Bls, Xmss};
 use verity_types::Config;
 
 /// What the specification reads from outside its arguments: the network's configuration and
@@ -48,10 +56,21 @@ pub struct Context<'a> {
     pub config: &'a Config,
     /// The specification's `xmss`.
     pub xmss: &'a dyn Xmss,
+    /// The specification's `bls`, which only the chain before the fork reads.
+    pub bls: &'a dyn Bls,
 }
 
 impl<'a> Context<'a> {
     pub fn new(config: &'a Config, xmss: &'a dyn Xmss) -> Self {
-        Self { config, xmss }
+        Self {
+            config,
+            xmss,
+            bls: &AsmBls,
+        }
+    }
+
+    /// The same with another `bls`: the reference tests that are generated without signatures.
+    pub fn with_bls(self, bls: &'a dyn Bls) -> Self {
+        Self { bls, ..self }
     }
 }

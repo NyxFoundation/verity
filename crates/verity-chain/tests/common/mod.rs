@@ -1,7 +1,7 @@
 //! What the reference test runners share: finding the cases, and reading their files.
 //!
 //! Set `VERITY_PQ_REFTESTS` to a reference test tree, the directory that holds
-//! `<preset>/pq/<runner>/`; without it every runner passes without checking anything. The
+//! `<preset>/<fork>/<runner>/`; without it every runner passes without checking anything. The
 //! preset is the one this build was compiled with.
 
 #![allow(dead_code)]
@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use verity_crypto::{LeanXmss, StubXmss, Xmss};
+use verity_crypto::{AsmBls, Bls, LeanXmss, StubBls, StubXmss, Xmss};
 use verity_types::{
     Config,
     preset::PRESET_BASE,
@@ -94,6 +94,15 @@ impl Case {
             &LeanXmss
         }
     }
+
+    /// `bls` for the case, by the same `bls_setting`.
+    pub fn bls(&self) -> &'static dyn Bls {
+        if self.meta_u64("bls_setting") == Some(2) {
+            &StubBls
+        } else {
+            &AsmBls
+        }
+    }
 }
 
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
@@ -118,11 +127,16 @@ fn file_name(path: &Path) -> String {
 
 /// Every case of `runner`, or `None` when no reference tests are configured.
 pub fn cases(runner: &str) -> Option<Vec<Case>> {
+    cases_of("pq", runner)
+}
+
+/// Every case of `runner` of `fork`, or `None` when no reference tests are configured.
+pub fn cases_of(fork: &str, runner: &str) -> Option<Vec<Case>> {
     let root = PathBuf::from(env::var_os("VERITY_PQ_REFTESTS")?);
-    let runner_dir = root.join(PRESET_BASE).join("pq").join(runner);
+    let runner_dir = root.join(PRESET_BASE).join(fork).join(runner);
     assert!(
         runner_dir.is_dir(),
-        "{} has no {PRESET_BASE}/pq/{runner}",
+        "{} has no {PRESET_BASE}/{fork}/{runner}",
         root.display()
     );
     let only = env::var("VERITY_REFTEST_CASE").ok();
@@ -154,9 +168,15 @@ pub fn cases(runner: &str) -> Option<Vec<Case>> {
 }
 
 /// Run `check` over every case of `runner` and fail with the list of cases it refused.
-pub fn run(runner: &str, mut check: impl FnMut(&Case) -> Result<(), String>) {
-    let Some(cases) = cases(runner) else {
-        eprintln!("VERITY_PQ_REFTESTS is not set: {runner} reference tests skipped");
+pub fn run(runner: &str, check: impl FnMut(&Case) -> Result<(), String>) {
+    run_of("pq", runner, check)
+}
+
+/// The same for the runner of another fork.
+pub fn run_of(fork: &str, runner: &str, mut check: impl FnMut(&Case) -> Result<(), String>) {
+    let label = format!("{fork}/{runner}");
+    let Some(cases) = cases_of(fork, runner) else {
+        eprintln!("VERITY_PQ_REFTESTS is not set: {label} reference tests skipped");
         return;
     };
     let mut failures = Vec::new();
@@ -183,7 +203,7 @@ pub fn run(runner: &str, mut check: impl FnMut(&Case) -> Result<(), String>) {
         }
     }
     eprintln!(
-        "{runner}: {} cases, {} without data, {} not run, {} failed",
+        "{label}: {} cases, {} without data, {} not run, {} failed",
         cases.len(),
         empty,
         skipped.len(),
@@ -194,13 +214,13 @@ pub fn run(runner: &str, mut check: impl FnMut(&Case) -> Result<(), String>) {
     }
     assert!(
         failures.is_empty(),
-        "{runner}: {} of {} cases failed:\n{}",
+        "{label}: {} of {} cases failed:\n{}",
         failures.len(),
         cases.len(),
         failures.join("\n")
     );
     assert!(
         !cases.is_empty() || env::var_os("VERITY_REFTEST_CASE").is_some(),
-        "{runner}: no cases found"
+        "{label}: no cases found"
     );
 }

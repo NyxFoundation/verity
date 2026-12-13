@@ -3,17 +3,17 @@
 //! Every function here reads the same in Heze and in PQ: PQ did not modify it. The file is
 //! compiled once under each fork (`heze::` and `state_transition::`), against that fork's
 //! containers and that fork's versions of the functions PQ did modify.
-#![allow(unused_imports)]
+// A value one fork copies is one the other must clone.
+#![allow(unused_imports, clippy::clone_on_copy)]
 
 use std::collections::BTreeSet;
 
 use verity_types::{
-    constants::*,
     preset::*,
     ssz::{self, ByteVector, Ssz},
 };
 
-use super::{types::*, *};
+use super::{constants::*, types::*, *};
 use crate::error::{Error, Result, ensure};
 
 pub fn settle_builder_payment(state: &mut BeaconState, payment_index: u64) -> Result<()> {
