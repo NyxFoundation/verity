@@ -4,6 +4,7 @@ resolver = "3"
 # What is still lean-spec is outside the workspace: `docs/`, `Dockerfile`, docker.yml.
 members = [
     "crates/verity-crypto",
+    "crates/verity-ssz",
 ]
 
 [workspace.package]

@@ -242,6 +242,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "verity-ssz"
+version = "0.0.0"
+dependencies = [
+ "cc",
+ "verity-crypto",
+]
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
