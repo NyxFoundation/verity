@@ -1,6 +1,6 @@
 ---
 title: Sync Pipeline
-last_updated: 2026-09-07
+last_updated: 2026-12-14
 tags:
   - sync
   - networking
@@ -8,6 +8,9 @@ tags:
 ---
 
 # Sync Pipeline
+
+> **History.** This record describes the lean-spec client, before the move to pq-orbit
+> (2026-12-13); see [the index](README.md).
 
 > Status: implemented in `crates/verity-node/src/sync/`. Decisions ratified 2026-08-16;
 > three of them were corrected against the code and the surveyed clients on 2026-09-07 and

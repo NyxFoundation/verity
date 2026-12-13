@@ -1,12 +1,20 @@
 ---
 title: Design Documents
-last_updated: 2026-08-26
+last_updated: 2026-12-14
 tags:
   - design
   - index
 ---
 
 # Design Documents
+
+> **These records describe the lean-spec client.** Each was read against a leanSpec revision,
+> before Verity moved to the pq-orbit fork of the consensus specifications (2026-12-13). Their
+> reasoning about zones, single ownership, crash-safe key use and verification tooling still
+> applies; their concrete content — leanSpec's containers, 3SF-mini, aggregate proofs and
+> their retention, leanSig, the `/lean/v0` API — no longer describes the code. What runs today
+> is in [`docs/src/reference/architecture.md`](../src/reference/architecture.md), and the
+> repository's `CLAUDE.md` holds the pq-orbit facts.
 
 Internal design records: the decisions behind Verity's implementation, the evidence
 they rest on, and the leanSpec revision each was read against. They are not part of the

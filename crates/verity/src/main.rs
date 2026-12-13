@@ -1,6 +1,6 @@
 //! The `verity` executable.
 //!
-//! `verity run` starts a beacon node of the PQ fork. `verity testnet` writes what a local
+//! `verity run` starts a beacon node of Heze and the PQ fork after it. `verity testnet` writes what a local
 //! network of this client starts from: a configuration, a genesis state and each node's
 //! keys.
 

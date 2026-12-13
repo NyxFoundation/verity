@@ -1,6 +1,6 @@
 ---
 title: Validator Key Management — XMSS Signing State
-last_updated: 2026-08-30
+last_updated: 2026-12-14
 tags:
   - xmss
   - key-management
@@ -8,6 +8,9 @@ tags:
 ---
 
 # Validator Key Management — XMSS Signing State
+
+> **History.** This record describes the lean-spec client, before the move to pq-orbit
+> (2026-12-13); see [the index](README.md).
 
 > Status: pre-implementation. Decisions ratified 2026-08-16; Decision 1 re-decided 2026-08-30.
 > This document settles how Verity manages its validators' XMSS keys: the no-reuse guarantee,
