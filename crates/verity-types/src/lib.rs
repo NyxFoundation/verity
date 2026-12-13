@@ -1,44 +1,32 @@
-//! Consensus container definitions and chain constants for Verity.
+//! Consensus container definitions, constants, presets and configuration for Verity.
 //!
 //! # What belongs here
 //!
-//! Container **shapes** and their SSZ serialization, and nothing else. Field order is
+//! Container **shapes** and the specification's values, and nothing else. Field order is
 //! consensus-critical — it determines `hash_tree_root`, hence the state and block roots — so
-//! every container below transcribes leanSpec field for field, in leanSpec's order.
+//! nothing here is written by hand: [`containers`], [`heze`], [`constants`], [`preset`] and [`config`]
+//! are generated from the specification's own Python modules by `tools/pq-orbit/`, and every
+//! type keeps the name the specification gives it.
 //!
-//! Consensus *behavior* is deliberately absent. leanSpec defines predicates such as
-//! `Slot.is_justifiable_after` and `Checkpoint.advance_to` as methods on these containers;
-//! Verity places them behind the capability that owns them instead. The reason is migration
-//! cost: those predicates are the leading candidates to move into the Verified Core, and
-//! binding them here would make every crate that merely uses a type link the FFI boundary.
-//! See `docs/src/reference/architecture.md`, "Capability contracts".
+//! Consensus *behavior* is deliberately absent; it lives in `verity-chain`.
 //!
 //! # Source
 //!
-//! Transcribed from leanSpec `src/lean_spec/spec/forks/lstar/`, read at commit
-//! `0588c2d215a955a516378677a92db2a5666802f3`. leanSpec is the only authority for these
-//! shapes; where a Verity design document disagrees, leanSpec wins.
+//! `ethereum/consensus-specs`, branch `pq-orbit`, commit
+//! `db79612ac83480ac57630f7dd2828418689a12c7`: `specs/_features/pq/` on top of `specs/phase0`
+//! to `specs/heze`. The specification is the only authority for these shapes.
+//!
+//! # Presets
+//!
+//! The `mainnet` preset by default, `minimal` under the `minimal` feature. See [`preset`].
 
-pub mod aggregation;
-pub mod attestation;
-pub mod block;
-pub mod checkpoint;
 pub mod config;
-pub mod primitives;
-pub mod state;
-pub mod validator;
+pub mod config_yaml;
+pub mod constants;
+pub mod containers;
+pub mod heze;
+pub mod preset;
 
-pub use aggregation::{
-    AggregationBits, ByteList512KiB, MultiMessageAggregate, SingleMessageAggregate,
-};
-pub use attestation::{
-    AggregatedAttestation, AggregatedAttestations, Attestation, SignedAggregatedAttestation,
-};
-pub use block::{Block, BlockBody, BlockHeader, SignedBlock};
-pub use checkpoint::{AttestationData, Checkpoint};
-pub use primitives::{Bytes32, Bytes52, Interval, Slot, SubnetId, ValidatorIndex, ZERO_HASH};
-pub use state::{
-    GenesisConfig, HistoricalBlockHashes, JustificationRoots, JustificationValidators,
-    JustifiedSlots, State,
-};
-pub use validator::{Validator, Validators};
+pub use config::Config;
+pub use containers::*;
+pub use verity_ssz as ssz;

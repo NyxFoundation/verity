@@ -5,6 +5,7 @@ resolver = "3"
 members = [
     "crates/verity-crypto",
     "crates/verity-ssz",
+    "crates/verity-types",
 ]
 
 [workspace.package]

@@ -1,6 +1,6 @@
 [package]
 name = "verity-types"
-description = "Consensus container definitions and chain constants, matching the leanSpec reference implementation."
+description = "Consensus container definitions, constants, presets and configuration of the PQ fork (consensus-specs, branch pq-orbit)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,19 +9,21 @@ repository.workspace = true
 authors.workspace = true
 publish = false
 
-# This crate holds container *shapes* and their serialization, nothing else. It is the
-# foundation every other crate depends on, so it deliberately carries no dependency beyond
-# SSZ: no networking, no storage, no cryptography, and no FFI.
+# This crate holds container *shapes* and the specification's values, nothing else. It is the
+# foundation every other crate depends on, so it carries no dependency beyond SSZ: no
+# networking, no storage, no cryptography.
 [dependencies]
-libssz.workspace = true
-libssz-derive.workspace = true
-libssz-merkle.workspace = true
-libssz-types.workspace = true
+verity-ssz.workspace = true
+
+[features]
+# Build with the `minimal` preset instead of `mainnet`. Container shapes depend on the preset,
+# so this is a compile-time switch and one build serves one preset. It is not additive: never
+# enable it through `--all-features` for a build that is meant to run on a mainnet-preset
+# network.
+minimal = []
 
 [dev-dependencies]
-proptest.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+snap.workspace = true
 
 [lints]
 workspace = true
