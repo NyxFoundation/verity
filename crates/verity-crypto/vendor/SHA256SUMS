@@ -1,0 +1,13 @@
+a6b1a488278ee4065c526884a9cb8a85bdb65c740d8fbe4d9fbf71cabc625120  ./asm-crypto/LICENSE
+cf711a29bf2a1d1dc61fd609a7e44f2730e940911d86583f3117eb4d075566d8  ./asm-crypto/asm/core/arm64/bls12381.s
+07f6325be3744746beaa7de442fc2b1c90c98a6b7a51ade65f293a0d43258da7  ./asm-crypto/asm/core/arm64/keccak.s
+cbef44a4832c798aff56baeb307934358e34169bdd289795fb279b5f1bdb8554  ./asm-crypto/asm/core/arm64/sha256.s
+cb4602adf66a147ed1a64e544396ebbc6d2ebcf19132555aedfc9a5e0b76d783  ./asm-crypto/asm/core/x86_64/bls12381.s
+21faca8d82fca5c1e303297a36f7b16219b0a7a260339503dbe69eecc0298ed3  ./asm-crypto/asm/core/x86_64/keccak.s
+0d3b253683fb352b84786cc1760befa42b37ac13491d5ce4f0d939a95ffe78e7  ./asm-crypto/asm/core/x86_64/sha256.s
+4b83929ce2151b9ac2f1444e9311ddd33a5387b98a35c556729e7f7bfb5d3cd2  ./asm-crypto/include/bls12381.inc
+8d07f98f4471ff69fd9432aa3e2fec67193c0d0facfe8fce26a275223e64d12c  ./asm-crypto/include/crypto.inc
+ceb96b64747155baec852721dd50c0ec7e5a0ca288d2219a83d0977f83bd9743  ./asm-crypto/include/keccak.inc
+0e5f6cd44de1a7e27cf73be013221432d7242af7c005a8f25a5e2312fa2f8ddb  ./asm-crypto/include/kzg.inc
+39096ba5d656071fd72dc5a00f92a48e5ab27e87e61140dee79dd806d5cbc5c3  ./asm-crypto/platform/linux/platform.inc
+bdab65bf0ace62dbf0c6b4f37d287d87bf160488820d88e7268187928074ff2e  ./asm-crypto/platform/macos/platform.inc
