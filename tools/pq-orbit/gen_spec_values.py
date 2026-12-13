@@ -85,6 +85,26 @@ for k, v in consts["mainnet"].items():
     lines.append(f"pub const {k}: {t} = {e};")
 open(f"{out_dir}/constants.rs", "w").write("\n".join(lines) + "\n")
 
+# ---------------------------------------------------------------- heze_constants.rs
+# What Heze reads differently: the chain before the fork is processed with these.
+heze_mods = {p: importlib.import_module(f"eth_consensus_specs.heze.{p}") for p in ("mainnet", "minimal")}
+heze_consts = {p: module_consts(m) for p, m in heze_mods.items()}
+lines = [HEADER, """//! Heze's constants: PQ's, but for the values PQ modified.
+//!
+//! `verity-chain` compiles the functions PQ left alone once for each fork; under Heze they
+//! read their constants here.\n""",
+         "pub use crate::constants::*;\n"]
+for k, v in heze_consts["mainnet"].items():
+    assert k in consts["mainnet"], f"{k}: a Heze value PQ does not have"
+    assert rust(v) == rust(heze_consts["minimal"][k]) or k in preset_names, k
+    if rust(v) != rust(consts["mainnet"][k]):
+        assert k not in preset_names, f"{k}: a preset value that differs between the forks"
+        t, e = rust(v)
+        lines.append(f"pub const {k}: {t} = {e};")
+for k, v in heze_consts["minimal"].items():
+    assert rust(v) == rust(consts["minimal"][k]) or k not in preset_names, k
+open(f"{out_dir}/heze_constants.rs", "w").write("\n".join(lines) + "\n")
+
 # ---------------------------------------------------------------- preset.rs
 lines = [HEADER, """//! Presets: compile-time values, `mainnet` by default and `minimal` under the crate's
 //! `minimal` feature. Container shapes depend on them, so they cannot be chosen at run time.

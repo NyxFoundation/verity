@@ -7,27 +7,31 @@
 use verity_ssz::{Bitvector, List, ProgressiveList, UNBOUNDED, Vector, container};
 
 pub use crate::containers::{
-    AggregationBits, AttestationData, AttestingIndices, BLSPubkey, BLSSignature, Balances,
-    BeaconBlockHeader, BlobKZGCommitments, BlockAccessList, BlockRoots, Boolean,
-    BuilderDepositRequest, BuilderDepositRequests, BuilderExitRequest, BuilderExitRequests,
-    BuilderIndex, BuilderPQRegistrationRequest, BuilderPQRegistrationRequests,
-    BuilderPendingPayment, BuilderPendingPayments, BuilderPendingWithdrawal,
-    BuilderPendingWithdrawals, Byte, Bytes32, Bytes36, Bytes72, Cell, CellsBitList, Checkpoint,
-    ColumnIndex, CommitteeBits, CommitteeIndex, ConsolidationRequest, ConsolidationRequests,
-    DataColumn, DataColumnIndices, DataColumnSidecar, DataColumnsByRootIdentifier, Deposit,
-    DepositData, DepositMessage, DepositProof, DepositRequest, DepositRequests, Domain, Epoch,
-    EpochParticipation, Eth1Block, Eth1Data, ExecutionAddress, ExecutionPayload,
-    ExecutionPayloadAvailability, ExecutionPayloadBid, ExtraData, Fork, ForkData, Gwei, Hash32,
-    HistoricalRoots, HistoricalSummaries, HistoricalSummary, InactivityScores, JustificationBits,
-    KZGCommitment, KZGProof, KZGProofs, LogsBloom, MatrixEntry, PartialDataColumnGroupID,
-    PartialDataColumnPartsMetadata, PartialDataColumnSidecar, ParticipationFlags,
-    PayloadAttestationData, PendingConsolidation, PendingConsolidations, PendingDeposit,
-    PendingDeposits, PendingPartialWithdrawal, PendingPartialWithdrawals, PowBlock,
+    AggregationBits, AttestationData, AttestingIndices, Attnets, BLSPubkey, BLSSignature, Balances,
+    BeaconBlockHeader, BeaconBlockRoots, Blob, BlobIndex, BlobKZGCommitments, Blobs,
+    BlockAccessList, BlockRoots, Boolean, BuilderDepositRequest, BuilderDepositRequests,
+    BuilderExitRequest, BuilderExitRequests, BuilderIndex, BuilderPQRegistrationRequest,
+    BuilderPQRegistrationRequests, BuilderPendingPayment, BuilderPendingPayments,
+    BuilderPendingWithdrawal, BuilderPendingWithdrawals, Byte, Bytes1, Bytes4, Bytes8, Bytes20,
+    Bytes24, Bytes32, Bytes36, Bytes48, Bytes72, Bytes96, Cell, CellIndex, CellKZGProofs, Cells,
+    CellsBitList, Checkpoint, ColumnIndex, CommitteeBits, CommitteeIndex, ConsolidationRequest,
+    ConsolidationRequests, CustodyColumnBits, CustodyIndex, DataColumn, DataColumnIndices,
+    DataColumnSidecar, DataColumnsByRootIdentifier, DataColumnsByRootIdentifiers, Deposit,
+    DepositData, DepositDataList, DepositMessage, DepositProof, DepositRequest, DepositRequests,
+    Deposits, Domain, DomainType, Epoch, EpochParticipation, ErrorMessage, Eth1Block, Eth1Data,
+    Eth1DataVotes, Ether, ExecutionAddress, ExecutionPayload, ExecutionPayloadAvailability,
+    ExecutionPayloadBid, ExecutionPayloadEnvelopeRoots, ExtraData, Fork, ForkData, ForkDigest,
+    Gwei, Hash32, HistoricalRoots, HistoricalSummaries, HistoricalSummary, InactivityScores,
+    JustificationBits, KZGCommitment, KZGProof, KZGProofs, LogsBloom, MatrixEntry, NodeID,
+    PartialDataColumnGroupID, PartialDataColumnPartsMetadata, PartialDataColumnSidecar,
+    ParticipationFlags, PayloadAttestationData, PayloadId, PayloadStatus, PayloadValidationStatus,
+    PendingConsolidation, PendingConsolidations, PendingDeposit, PendingDeposits,
+    PendingPartialWithdrawal, PendingPartialWithdrawals, PowBlock, Proofs, ProposerIndices,
     ProposerLookahead, ProposerPreferences, RandaoMixes, Root, RowIndex, SigningData, Slashings,
-    Slot, StateRoots, Transaction, Transactions, Uint8, Uint64, Uint256, ValidatorIndex,
-    ValidatorPQRegistrationRequest, ValidatorPQRegistrationRequests, Version, VersionedHash,
-    VersionedHashes, Withdrawal, WithdrawalIndex, WithdrawalRequest, WithdrawalRequests,
-    Withdrawals,
+    Slot, StateRoots, SubnetID, Transaction, Transactions, Uint8, Uint32, Uint64, Uint256,
+    ValidatorIndex, ValidatorPQRegistrationRequest, ValidatorPQRegistrationRequests, Version,
+    VersionedHash, VersionedHashes, Withdrawal, WithdrawalIndex, WithdrawalRequest,
+    WithdrawalRequests, Withdrawals,
 };
 
 pub type Attestations = ProgressiveList<Attestation, 8>;
@@ -39,6 +43,14 @@ pub type BLSToExecutionChanges = ProgressiveList<SignedBLSToExecutionChange, 16>
 pub type BuilderPQRegistrations = ProgressiveList<BuilderPQRegistration, UNBOUNDED>;
 
 pub type Builders = ProgressiveList<Builder, UNBOUNDED>;
+
+pub type CurrentSyncCommitteeBranch = Vector<Bytes32, 11>;
+
+pub type ExecutionBranch = Vector<Bytes32, 11>;
+
+pub type FinalityBranch = Vector<Bytes32, 9>;
+
+pub type NextSyncCommitteeBranch = Vector<Bytes32, 11>;
 
 pub type PayloadAttestations = ProgressiveList<PayloadAttestation, 4>;
 
@@ -64,6 +76,10 @@ pub type PayloadTimelinessCommitteeWindow = Vector<PayloadTimelinessCommittee, 2
 
 pub type ProposerSlashings = ProgressiveList<ProposerSlashing, 16>;
 
+pub type SignedBeaconBlocks = List<SignedBeaconBlock, 128>;
+
+pub type SignedExecutionPayloadEnvelopes = List<SignedExecutionPayloadEnvelope, 128>;
+
 #[cfg(not(feature = "minimal"))]
 pub type SyncCommitteeBits = Bitvector<512>;
 #[cfg(feature = "minimal")]
@@ -78,6 +94,8 @@ pub type SyncCommitteePubkeys = Vector<BLSPubkey, 32>;
 pub type SyncSubcommitteeBits = Bitvector<128>;
 #[cfg(feature = "minimal")]
 pub type SyncSubcommitteeBits = Bitvector<8>;
+
+pub type Syncnets = Bitvector<4>;
 
 pub type ValidatorPQRegistrations = ProgressiveList<ValidatorPQRegistration, UNBOUNDED>;
 
@@ -400,5 +418,15 @@ container! {
     pub struct VoluntaryExit {
         pub epoch: Epoch,
         pub validator_index: ValidatorIndex,
+    }
+
+    #[active_fields(width = 5, gaps = [])]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct GloasExecutionRequests {
+        pub deposits: DepositRequests,
+        pub withdrawals: WithdrawalRequests,
+        pub consolidations: ConsolidationRequests,
+        pub builder_deposits: BuilderDepositRequests,
+        pub builder_exits: BuilderExitRequests,
     }
 }

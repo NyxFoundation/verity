@@ -25,6 +25,7 @@ pub mod config_yaml;
 pub mod constants;
 pub mod containers;
 pub mod heze;
+pub mod heze_constants;
 pub mod preset;
 
 pub use config::Config;
