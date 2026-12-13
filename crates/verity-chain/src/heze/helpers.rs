@@ -148,28 +148,6 @@ pub fn compute_ptc(state: &BeaconState, slot: Slot) -> Result<PayloadTimelinessC
     Ok(PayloadTimelinessCommittee::try_from(selected)?)
 }
 
-/// The payload timeliness committee of `slot`, read from the window the state keeps.
-pub fn get_ptc(
-    ctx: Context<'_>,
-    state: &BeaconState,
-    slot: Slot,
-) -> Result<PayloadTimelinessCommittee> {
-    let epoch = compute_epoch_at_slot(slot);
-    ensure!(epoch >= ctx.config.gloas_fork_epoch);
-    let state_epoch = get_current_epoch(state);
-    if epoch < state_epoch {
-        ensure!(add(epoch, 1)? == state_epoch);
-        return Ok(at(state.ptc_window.as_slice(), slot % SLOTS_PER_EPOCH)?.clone());
-    }
-    ensure!(epoch <= add(state_epoch, MIN_SEED_LOOKAHEAD)?);
-    let offset = mul(add(sub(epoch, state_epoch)?, 1)?, SLOTS_PER_EPOCH)?;
-    Ok(at(
-        state.ptc_window.as_slice(),
-        add(offset, slot % SLOTS_PER_EPOCH)?,
-    )?
-    .clone())
-}
-
 /// The active validator indices at `epoch`.
 pub fn get_active_validator_indices(
     state: &BeaconState,

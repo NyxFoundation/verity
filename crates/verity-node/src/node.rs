@@ -363,6 +363,7 @@ impl<B: StorageBackend> Node<B> {
             xmss.clone() as Arc<dyn Xmss>,
             &anchor_state,
             &encode(&anchor_block.message).map_err(text)?,
+            FC_FORK_PQ,
         )
         .map_err(text)?;
 
@@ -594,7 +595,8 @@ impl<B: StorageBackend> Node<B> {
         for pooled in &mut self.pool {
             if !pooled.applied && pooled.attestation.data.slot < slot {
                 pooled.applied = true;
-                self.fork_choice.on_single_attestation(&pooled.bytes);
+                self.fork_choice
+                    .on_single_attestation(&pooled.bytes, FC_FORK_PQ);
             }
         }
         // An attestation can be included while its target is the current or the previous
@@ -758,7 +760,8 @@ impl<B: StorageBackend> Node<B> {
             let Ok(bytes) = encode(&message) else {
                 continue;
             };
-            self.fork_choice.on_payload_attestation_message(&bytes);
+            self.fork_choice
+                .on_payload_attestation_message(&bytes, FC_FORK_PQ);
             self.publish(NET_TOPIC_PAYLOAD_ATTESTATION_MESSAGE, 0, &bytes);
         }
     }
@@ -766,9 +769,12 @@ impl<B: StorageBackend> Node<B> {
     /// `get_committee_count_per_slot` in the head's state.
     fn committees_per_slot(&self, slot: u64) -> Option<u64> {
         let root = self.head.root;
-        let state: BeaconState =
-            decode(&read_value(|out, len| self.fork_choice.block_state(&root, out, len)).ok()?)
-                .ok()?;
+        let state: BeaconState = decode(
+            &read_value(|out, len, fork| self.fork_choice.block_state(&root, out, len, fork))
+                .ok()?
+                .0,
+        )
+        .ok()?;
         get_committee_count_per_slot(&state, compute_epoch_at_slot(slot)).ok()
     }
 
@@ -787,13 +793,18 @@ impl<B: StorageBackend> Node<B> {
     fn knows(&self, root: &[u8; 32]) -> bool {
         let mut len = 0u64;
         matches!(
-            self.fork_choice.block(root, &mut [], &mut len),
+            self.fork_choice.block(root, &mut [], &mut len, &mut 0),
             FC_OK | FC_BUFFER_TOO_SMALL
         )
     }
 
     fn fork_block(&self, root: &[u8; 32]) -> Option<BeaconBlock> {
-        decode(&read_value(|out, len| self.fork_choice.block(root, out, len)).ok()?).ok()
+        decode(
+            &read_value(|out, len, fork| self.fork_choice.block(root, out, len, fork))
+                .ok()?
+                .0,
+        )
+        .ok()
     }
 
     /// Give fork choice a block and store it. The root of a block fork choice holds.
@@ -833,17 +844,17 @@ impl<B: StorageBackend> Node<B> {
     /// slashings. Without them the store would lack the checkpoint state of a checkpoint
     /// that only blocks justified, and could not weigh its tree.
     fn apply_block(&mut self, signed: &SignedBeaconBlock, bytes: &[u8]) -> bool {
-        if self.fork_choice.on_block(bytes) != FC_OK {
+        if self.fork_choice.on_block(bytes, FC_FORK_PQ) != FC_OK {
             return false;
         }
         for slashing in signed.message.body.attester_slashings.iter() {
             if let Ok(bytes) = encode(slashing) {
-                self.fork_choice.on_attester_slashing(&bytes);
+                self.fork_choice.on_attester_slashing(&bytes, FC_FORK_PQ);
             }
         }
         for attestation in signed.message.body.attestations.iter() {
             if let Ok(bytes) = encode(attestation) {
-                self.fork_choice.on_attestation(&bytes, 1);
+                self.fork_choice.on_attestation(&bytes, 1, FC_FORK_PQ);
             }
         }
         true
@@ -889,7 +900,7 @@ impl<B: StorageBackend> Node<B> {
         let flags = FC_PAYLOAD_EXECUTION_VALID | FC_PAYLOAD_COLUMNS_RETRIEVED;
         if self
             .fork_choice
-            .on_execution_payload_envelope(bytes, &[], flags)
+            .on_execution_payload_envelope(bytes, &[], flags, FC_FORK_PQ)
             != FC_OK
         {
             return false;
@@ -1003,7 +1014,9 @@ impl<B: StorageBackend> Node<B> {
     /// left behind.
     fn advance_anchor(&mut self) {
         let root = self.fc_status.finalized_root;
-        let Ok(state) = read_value(|out, len| self.fork_choice.block_state(&root, out, len)) else {
+        let Ok((state, _)) =
+            read_value(|out, len, fork| self.fork_choice.block_state(&root, out, len, fork))
+        else {
             return;
         };
         let (Some(block), Ok(Some(signed))) = (self.fork_block(&root), self.store.block(&root))
@@ -1307,7 +1320,7 @@ impl<B: StorageBackend> Node<B> {
         let started = Instant::now();
         let mut verdict = self
             .fork_choice
-            .validate_gossip(topic, payload, now, header.b);
+            .validate_gossip(topic, payload, now, header.b, FC_FORK_PQ);
         let validated = started.elapsed();
         if verdict == FC_GOSSIP_ACCEPT {
             match topic {
@@ -1331,10 +1344,11 @@ impl<B: StorageBackend> Node<B> {
                     }
                 }
                 NET_TOPIC_PAYLOAD_ATTESTATION_MESSAGE => {
-                    self.fork_choice.on_payload_attestation_message(payload);
+                    self.fork_choice
+                        .on_payload_attestation_message(payload, FC_FORK_PQ);
                 }
                 NET_TOPIC_ATTESTER_SLASHING => {
-                    self.fork_choice.on_attester_slashing(payload);
+                    self.fork_choice.on_attester_slashing(payload, FC_FORK_PQ);
                 }
                 _ => {}
             }

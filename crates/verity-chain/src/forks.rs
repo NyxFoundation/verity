@@ -125,6 +125,21 @@ impl AnyBlock {
         }
     }
 
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        Ok(match self {
+            Self::Heze(block) => ssz::encode(&**block)?,
+            Self::Pq(block) => ssz::encode(&**block)?,
+        })
+    }
+
+    /// Decode a block of `fork`.
+    pub fn decode(fork: ForkName, bytes: &[u8]) -> Result<Self> {
+        Ok(match fork {
+            ForkName::Heze => Self::Heze(Arc::new(ssz::decode(bytes)?)),
+            ForkName::Pq => Self::Pq(Arc::new(ssz::decode(bytes)?)),
+        })
+    }
+
     pub fn pq(&self) -> Option<&Arc<BeaconBlock>> {
         match self {
             Self::Pq(block) => Some(block),
@@ -177,6 +192,27 @@ impl From<heze::ExecutionPayloadEnvelope> for AnyEnvelope {
 }
 
 impl AnyEnvelope {
+    pub fn fork(&self) -> ForkName {
+        match self {
+            Self::Heze(_) => ForkName::Heze,
+            Self::Pq(_) => ForkName::Pq,
+        }
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        Ok(match self {
+            Self::Heze(envelope) => ssz::encode(&**envelope)?,
+            Self::Pq(envelope) => ssz::encode(&**envelope)?,
+        })
+    }
+
+    /// Decode an envelope of `fork`.
+    pub fn decode(fork: ForkName, bytes: &[u8]) -> Result<Self> {
+        Ok(match fork {
+            ForkName::Heze => Self::Heze(Arc::new(ssz::decode(bytes)?)),
+            ForkName::Pq => Self::Pq(Arc::new(ssz::decode(bytes)?)),
+        })
+    }
     /// `envelope.payload.gas_limit`.
     pub fn gas_limit(&self) -> u64 {
         match self {
@@ -232,8 +268,7 @@ impl AnyState {
         }
     }
 
-    /// The state's SSZ encoding. The fork is not in it: [`AnyState::decode`] takes it from
-    /// the slot the caller knows.
+    /// The state's SSZ encoding. The fork is not in it.
     pub fn encode(&self) -> Result<Vec<u8>> {
         Ok(match self {
             Self::Heze(state) => ssz::encode(&**state)?,
@@ -241,9 +276,9 @@ impl AnyState {
         })
     }
 
-    /// Decode a state that is at `slot`.
-    pub fn decode(ctx: Context<'_>, slot: Slot, bytes: &[u8]) -> Result<Self> {
-        Ok(match fork_at_slot(ctx, slot) {
+    /// Decode a state of `fork`.
+    pub fn decode(fork: ForkName, bytes: &[u8]) -> Result<Self> {
+        Ok(match fork {
             ForkName::Heze => Self::Heze(Arc::new(ssz::decode(bytes)?)),
             ForkName::Pq => Self::Pq(Arc::new(ssz::decode(bytes)?)),
         })

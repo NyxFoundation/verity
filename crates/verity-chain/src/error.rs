@@ -45,3 +45,31 @@ macro_rules! ensure {
     };
 }
 pub(crate) use ensure;
+
+/// Why a gossip message is not accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GossipError {
+    /// `GossipIgnore`: do not forward, do not penalize.
+    Ignore(&'static str),
+    /// `GossipReject`: do not forward, and the sender is at fault.
+    Reject(&'static str),
+}
+
+/// A specification function raised something that is neither `GossipIgnore` nor
+/// `GossipReject` (an overflow, a missing entry). The message is not accepted; since the
+/// fault may be this node's missing data, the sender is not penalized.
+impl From<Error> for GossipError {
+    fn from(_: Error) -> Self {
+        Self::Ignore("the specification's function raised")
+    }
+}
+
+pub type GossipResult = core::result::Result<(), GossipError>;
+
+pub(crate) fn ignore<T>(reason: &'static str) -> core::result::Result<T, GossipError> {
+    Err(GossipError::Ignore(reason))
+}
+
+pub(crate) fn reject<T>(reason: &'static str) -> core::result::Result<T, GossipError> {
+    Err(GossipError::Reject(reason))
+}

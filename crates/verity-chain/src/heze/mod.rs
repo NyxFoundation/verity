@@ -11,6 +11,8 @@
 
 mod block;
 mod epoch;
+pub mod fork_choice;
+pub mod gossip;
 mod helpers;
 mod requests;
 
@@ -18,6 +20,8 @@ mod requests;
 mod common_block;
 #[path = "../common/epoch.rs"]
 mod common_epoch;
+#[path = "../common/fork_choice.rs"]
+pub(crate) mod common_fork_choice;
 #[path = "../common/helpers.rs"]
 mod common_helpers;
 #[path = "../common/requests.rs"]
@@ -41,10 +45,12 @@ pub mod types {
 pub use block::*;
 pub use common_block::*;
 pub use common_epoch::*;
+pub use common_fork_choice::*;
 pub use common_helpers::*;
 pub use common_requests::*;
 pub use common_withdrawals::*;
 pub use epoch::*;
+pub use fork_choice::*;
 pub use helpers::*;
 pub use requests::*;
 

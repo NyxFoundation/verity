@@ -4,6 +4,7 @@
 use verity_types::{
     ExecutionPayload, ExecutionRequests, Hash32, Root,
     constants::*,
+    heze,
     ssz::{ByteVector, Ssz, encode},
 };
 
@@ -220,10 +221,77 @@ pub fn get_execution_requests_list(execution_requests: &ExecutionRequests) -> Re
     Ok(requests.into_iter().flatten().collect())
 }
 
+/// `get_execution_requests_list` as Heze has it: the requests of the chain before the
+/// upgrade.
+pub fn get_execution_requests_list_heze(
+    execution_requests: &heze::ExecutionRequests,
+) -> Result<Vec<Vec<u8>>> {
+    let r = execution_requests;
+    let requests = [
+        request(DEPOSIT_REQUEST_TYPE, &r.deposits, r.deposits.is_empty())?,
+        request(
+            WITHDRAWAL_REQUEST_TYPE,
+            &r.withdrawals,
+            r.withdrawals.is_empty(),
+        )?,
+        request(
+            CONSOLIDATION_REQUEST_TYPE,
+            &r.consolidations,
+            r.consolidations.is_empty(),
+        )?,
+        request(
+            BUILDER_DEPOSIT_REQUEST_TYPE,
+            &r.builder_deposits,
+            r.builder_deposits.is_empty(),
+        )?,
+        request(
+            BUILDER_EXIT_REQUEST_TYPE,
+            &r.builder_exits,
+            r.builder_exits.is_empty(),
+        )?,
+        request(
+            VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE,
+            &r.validator_pq_registrations,
+            r.validator_pq_registrations.is_empty(),
+        )?,
+        request(
+            BUILDER_PQ_REGISTRATION_REQUEST_TYPE,
+            &r.builder_pq_registrations,
+            r.builder_pq_registrations.is_empty(),
+        )?,
+    ];
+    Ok(requests.into_iter().flatten().collect())
+}
+
 pub fn compute_execution_block_hash(
     payload: &ExecutionPayload,
     parent_beacon_block_root: Root,
     execution_requests: &ExecutionRequests,
+) -> Result<Hash32> {
+    execution_block_hash(
+        payload,
+        parent_beacon_block_root,
+        &get_execution_requests_list(execution_requests)?,
+    )
+}
+
+/// `compute_execution_block_hash` over Heze's execution requests.
+pub fn compute_execution_block_hash_heze(
+    payload: &ExecutionPayload,
+    parent_beacon_block_root: Root,
+    execution_requests: &heze::ExecutionRequests,
+) -> Result<Hash32> {
+    execution_block_hash(
+        payload,
+        parent_beacon_block_root,
+        &get_execution_requests_list_heze(execution_requests)?,
+    )
+}
+
+fn execution_block_hash(
+    payload: &ExecutionPayload,
+    parent_beacon_block_root: Root,
+    requests_list: &[Vec<u8>],
 ) -> Result<Hash32> {
     let ommers_hash = keccak256(&rlp_list(&[]));
     let transactions: Vec<Vec<u8>> = payload
@@ -246,8 +314,8 @@ pub fn compute_execution_block_hash(
         .collect();
     let withdrawals_root = compute_ordered_trie_root(&withdrawals);
     let mut request_hashes = Vec::new();
-    for request in get_execution_requests_list(execution_requests)? {
-        request_hashes.extend_from_slice(&sha256(&request).0);
+    for request in requests_list {
+        request_hashes.extend_from_slice(&sha256(request).0);
     }
     let requests_hash = sha256(&request_hashes);
     let block_access_list_hash = keccak256(&payload.block_access_list.0);

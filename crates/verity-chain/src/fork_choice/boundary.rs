@@ -19,14 +19,19 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use verity_crypto::Xmss;
+use verity_crypto::{AsmBls, Bls, Xmss};
 use verity_types::{
-    BeaconBlock, BeaconState, Config, DataColumnSidecar, Root,
-    ssz::{List, Ssz, decode, encode},
+    BeaconBlock, BeaconState, Config, DataColumnSidecar, Root, heze as heze_types,
+    ssz::{List, decode},
 };
 
 use super::store::{self, ForkChoiceNode, PayloadInputs, Store};
-use crate::{Context, Error, gossip::*};
+use crate::{
+    Context, Error,
+    forks::{self, AnyBlock, AnyEnvelope, AnySignedBlock, AnyState, ForkName},
+    gossip::*,
+    heze::{self, gossip as heze_gossip},
+};
 
 /// The call was carried out.
 pub const FC_OK: u32 = 0;
@@ -39,6 +44,13 @@ pub const FC_MALFORMED: u32 = 2;
 pub const FC_BUFFER_TOO_SMALL: u32 = 3;
 /// The root names nothing in the store.
 pub const FC_UNKNOWN: u32 = 4;
+
+/// A fork: Heze, the chain before `PQ_FORK_EPOCH`. Every consensus object that crosses the
+/// boundary is the SSZ encoding of its fork's type, and the two forks share no encoding, so
+/// each method that takes or gives one names the fork beside it.
+pub const FC_FORK_HEZE: u32 = 0;
+/// A fork: PQ.
+pub const FC_FORK_PQ: u32 = 1;
 
 /// `on_execution_payload_envelope` flag: the execution engine accepted the payload.
 pub const FC_PAYLOAD_EXECUTION_VALID: u32 = 1;
@@ -64,6 +76,12 @@ pub const FC_TOPIC_EXECUTION_PAYLOAD: u32 = 4;
 pub const FC_TOPIC_EXECUTION_PAYLOAD_BID: u32 = 5;
 pub const FC_TOPIC_PAYLOAD_ATTESTATION_MESSAGE: u32 = 6;
 pub const FC_TOPIC_PROPOSER_PREFERENCES: u32 = 7;
+/// Heze only.
+pub const FC_TOPIC_BEACON_AGGREGATE_AND_PROOF: u32 = 8;
+pub const FC_TOPIC_VOLUNTARY_EXIT: u32 = 9;
+pub const FC_TOPIC_BLS_TO_EXECUTION_CHANGE: u32 = 10;
+pub const FC_TOPIC_SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF: u32 = 11;
+pub const FC_TOPIC_SYNC_COMMITTEE_MESSAGE: u32 = 12;
 
 /// A fork choice node: `ForkChoiceNode` and the slot of its block.
 #[repr(C)]
@@ -98,40 +116,44 @@ pub type ColumnSidecars = List<DataColumnSidecar, 128>;
 pub trait ForkChoice: Send {
     /// `on_tick(store, time_ms)`.
     fn on_tick(&mut self, time_ms: u64) -> u32;
-    /// `on_block(store, signed_block)`; `signed_block` is an SSZ `SignedBeaconBlock`.
-    fn on_block(&mut self, signed_block: &[u8]) -> u32;
-    /// `on_attestation(store, attestation, is_from_block)`; an SSZ `Attestation`.
-    fn on_attestation(&mut self, attestation: &[u8], is_from_block: u32) -> u32;
-    /// `on_attestation` for an SSZ `SingleAttestation` from the attestation subnet: the
-    /// attestation it makes up alone (`compute_attestation_from_group` in its target's
-    /// checkpoint state), not from a block.
-    fn on_single_attestation(&mut self, single_attestation: &[u8]) -> u32;
-    /// `on_attester_slashing(store, attester_slashing)`; an SSZ `AttesterSlashing`.
-    fn on_attester_slashing(&mut self, attester_slashing: &[u8]) -> u32;
+    /// `on_block(store, signed_block)`; `signed_block` is an SSZ `SignedBeaconBlock` of
+    /// `fork` (`FC_FORK_*`).
+    fn on_block(&mut self, signed_block: &[u8], fork: u32) -> u32;
+    /// `on_attestation(store, attestation, is_from_block)`; an SSZ `Attestation` of `fork`.
+    fn on_attestation(&mut self, attestation: &[u8], is_from_block: u32, fork: u32) -> u32;
+    /// `on_attestation` for an SSZ `SingleAttestation` of `fork` from the attestation subnet:
+    /// the attestation it makes up alone, in its target's checkpoint state, not from a block.
+    fn on_single_attestation(&mut self, single_attestation: &[u8], fork: u32) -> u32;
+    /// `on_attester_slashing(store, attester_slashing)`; an SSZ `AttesterSlashing` of `fork`.
+    fn on_attester_slashing(&mut self, attester_slashing: &[u8], fork: u32) -> u32;
     /// `on_execution_payload_envelope(store, signed_envelope)`; an SSZ
-    /// `SignedExecutionPayloadEnvelope`, an SSZ `List[DataColumnSidecar, NUMBER_OF_COLUMNS]`
-    /// and the `FC_PAYLOAD_*` flags.
+    /// `SignedExecutionPayloadEnvelope` of `fork`, an SSZ
+    /// `List[DataColumnSidecar, NUMBER_OF_COLUMNS]` and the `FC_PAYLOAD_*` flags.
     fn on_execution_payload_envelope(
         &mut self,
         signed_envelope: &[u8],
         column_sidecars: &[u8],
         flags: u32,
+        fork: u32,
     ) -> u32;
     /// `on_payload_attestation_message(store, ptc_message)`; an SSZ
-    /// `PayloadAttestationMessage`.
-    fn on_payload_attestation_message(&mut self, ptc_message: &[u8]) -> u32;
+    /// `PayloadAttestationMessage` of `fork`.
+    fn on_payload_attestation_message(&mut self, ptc_message: &[u8], fork: u32) -> u32;
 
-    /// The specification's `validate_<topic>_gossip` over this store and its `Seen`: one of
-    /// the `FC_GOSSIP_*` results for the SSZ `message` of `topic` (`FC_TOPIC_*`), received at
-    /// `current_time_ms`. `subnet_id` is read for `beacon_attestation` only. Gossip
-    /// validation reads the store throughout, which is why it sits on this side of the
-    /// boundary. An accepted message is recorded as seen; it is not applied to the store.
+    /// The specification's `validate_<topic>_gossip` of `fork` over this store and its
+    /// `Seen`: one of the `FC_GOSSIP_*` results for the SSZ `message` of `topic`
+    /// (`FC_TOPIC_*`), received at `current_time_ms`. `subnet_id` is read for
+    /// `beacon_attestation` and `sync_committee_message` only. Gossip validation reads the
+    /// store throughout, which is why it sits on this side of the boundary. An accepted
+    /// message is recorded as seen; it is not applied to the store. A message of a fork the
+    /// store's clock is not in is ignored.
     fn validate_gossip(
         &mut self,
         topic: u32,
         message: &[u8],
         current_time_ms: u64,
         subnet_id: u64,
+        fork: u32,
     ) -> u32;
 
     /// `get_head(store)`.
@@ -151,12 +173,13 @@ pub trait ForkChoice: Send {
     fn status(&self, out: &mut FcStatus) -> u32;
     /// `1` in `out` when `store.payloads` holds the payload of `root`, `0` otherwise.
     fn is_payload_verified(&self, root: &[u8; 32], out: &mut u32) -> u32;
-    /// `store.blocks[root]` as an SSZ `BeaconBlock`: its length in `len`, its bytes in `out`.
-    fn block(&self, root: &[u8; 32], out: &mut [u8], len: &mut u64) -> u32;
+    /// `store.blocks[root]` as an SSZ `BeaconBlock`: its length in `len`, its bytes in `out`,
+    /// its fork in `fork`.
+    fn block(&self, root: &[u8; 32], out: &mut [u8], len: &mut u64, fork: &mut u32) -> u32;
     /// `store.block_states[root]` as an SSZ `BeaconState`.
-    fn block_state(&self, root: &[u8; 32], out: &mut [u8], len: &mut u64) -> u32;
+    fn block_state(&self, root: &[u8; 32], out: &mut [u8], len: &mut u64, fork: &mut u32) -> u32;
     /// `store.payloads[root]` as an SSZ `ExecutionPayloadEnvelope`.
-    fn payload(&self, root: &[u8; 32], out: &mut [u8], len: &mut u64) -> u32;
+    fn payload(&self, root: &[u8; 32], out: &mut [u8], len: &mut u64, fork: &mut u32) -> u32;
 
     /// Forget what the finalized checkpoint has made unreachable: every block that does not
     /// descend from the finalized block, and what the store keeps for it. The specification
@@ -164,17 +187,19 @@ pub trait ForkChoice: Send {
     fn prune(&mut self) -> u32;
 }
 
-/// Read one of the boundary's byte values (`block`, `block_state`, `payload`) into a vector:
-/// ask for the length, then for the bytes.
-pub fn read_value(mut read: impl FnMut(&mut [u8], &mut u64) -> u32) -> Result<Vec<u8>, u32> {
-    let mut len = 0u64;
-    match read(&mut [], &mut len) {
+/// Read one of the boundary's byte values (`block`, `block_state`, `payload`) into a vector,
+/// with its fork: ask for the length, then for the bytes.
+pub fn read_value(
+    mut read: impl FnMut(&mut [u8], &mut u64, &mut u32) -> u32,
+) -> Result<(Vec<u8>, u32), u32> {
+    let (mut len, mut fork) = (0u64, 0u32);
+    match read(&mut [], &mut len, &mut fork) {
         FC_OK | FC_BUFFER_TOO_SMALL => {}
         code => return Err(code),
     }
     let mut out = vec![0u8; len as usize];
-    match read(&mut out, &mut len) {
-        FC_OK => Ok(out),
+    match read(&mut out, &mut len, &mut fork) {
+        FC_OK => Ok((out, fork)),
         code => Err(code),
     }
 }
@@ -227,13 +252,14 @@ impl core::fmt::Display for NewForkChoiceError {
 impl std::error::Error for NewForkChoiceError {}
 
 /// Build the fork choice `kind` from an anchor: an SSZ `BeaconState` and the SSZ
-/// `BeaconBlock` it is the post-state of.
+/// `BeaconBlock` it is the post-state of, both of `fork`.
 pub fn new_fork_choice(
     kind: ForkChoiceKind,
     config: Config,
     xmss: Arc<dyn Xmss>,
     anchor_state: &[u8],
     anchor_block: &[u8],
+    fork: u32,
 ) -> Result<Box<dyn ForkChoice>, NewForkChoiceError> {
     match kind {
         ForkChoiceKind::Rust => Ok(Box::new(RustForkChoice::new(
@@ -241,6 +267,7 @@ pub fn new_fork_choice(
             xmss,
             anchor_state,
             anchor_block,
+            fork,
         )?)),
         ForkChoiceKind::GoldilocksAsm => Err(NewForkChoiceError::Unavailable(kind)),
     }
@@ -250,8 +277,12 @@ pub fn new_fork_choice(
 pub struct RustForkChoice {
     config: Config,
     xmss: Arc<dyn Xmss>,
+    /// The specification's `bls`.
+    bls: &'static dyn Bls,
     store: Store,
     seen: Seen,
+    /// `Seen` of the chain before the upgrade.
+    heze_seen: heze_gossip::Seen,
     /// `block_payload_statuses`: the execution engine's verdict on each payload this store
     /// took in.
     payload_statuses: BTreeMap<Root, u8>,
@@ -264,11 +295,11 @@ fn status_of(result: Result<(), Error>) -> u32 {
     }
 }
 
-fn write_ssz<T: Ssz>(value: Option<&T>, out: &mut [u8], len: &mut u64) -> u32 {
-    let Some(value) = value else {
+fn write_bytes(bytes: Option<Result<Vec<u8>, Error>>, out: &mut [u8], len: &mut u64) -> u32 {
+    let Some(bytes) = bytes else {
         return FC_UNKNOWN;
     };
-    let Ok(bytes) = encode(value) else {
+    let Ok(bytes) = bytes else {
         return FC_REJECTED;
     };
     *len = bytes.len() as u64;
@@ -281,24 +312,67 @@ fn write_ssz<T: Ssz>(value: Option<&T>, out: &mut [u8], len: &mut u64) -> u32 {
     }
 }
 
+fn fork_of(code: u32) -> Option<ForkName> {
+    match code {
+        FC_FORK_HEZE => Some(ForkName::Heze),
+        FC_FORK_PQ => Some(ForkName::Pq),
+        _ => None,
+    }
+}
+
+/// The `FC_FORK_*` code of `fork`.
+pub fn fork_code(fork: ForkName) -> u32 {
+    match fork {
+        ForkName::Heze => FC_FORK_HEZE,
+        ForkName::Pq => FC_FORK_PQ,
+    }
+}
+
+/// The message is of a fork the store's clock is not in.
+const OTHER_FORK: Error = Error::Assert("the message is of the fork of the store's clock");
+
 impl RustForkChoice {
     pub fn new(
         config: Config,
         xmss: Arc<dyn Xmss>,
         anchor_state: &[u8],
         anchor_block: &[u8],
+        fork: u32,
     ) -> Result<Self, NewForkChoiceError> {
-        let state: BeaconState = decode(anchor_state).map_err(|_| NewForkChoiceError::Malformed)?;
-        let block: BeaconBlock = decode(anchor_block).map_err(|_| NewForkChoiceError::Malformed)?;
-        let store = store::get_forkchoice_store(Context::new(&config, &*xmss), &state, &block)
-            .map_err(NewForkChoiceError::Anchor)?;
+        let ctx = Context::new(&config, &*xmss);
+        let store = match fork_of(fork).ok_or(NewForkChoiceError::Malformed)? {
+            ForkName::Pq => {
+                let state: BeaconState =
+                    decode(anchor_state).map_err(|_| NewForkChoiceError::Malformed)?;
+                let block: BeaconBlock =
+                    decode(anchor_block).map_err(|_| NewForkChoiceError::Malformed)?;
+                store::get_forkchoice_store(ctx, &state, &block)
+            }
+            ForkName::Heze => {
+                let state: heze_types::BeaconState =
+                    decode(anchor_state).map_err(|_| NewForkChoiceError::Malformed)?;
+                let block: heze_types::BeaconBlock =
+                    decode(anchor_block).map_err(|_| NewForkChoiceError::Malformed)?;
+                heze::get_forkchoice_store(ctx, &state, &block)
+            }
+        }
+        .map_err(NewForkChoiceError::Anchor)?;
         Ok(Self {
             config,
             xmss,
+            bls: &AsmBls,
             store,
             seen: Seen::default(),
+            heze_seen: heze_gossip::Seen::default(),
             payload_statuses: BTreeMap::new(),
         })
+    }
+
+    /// The same with another `bls`: the reference tests that are generated without
+    /// signatures.
+    pub fn with_bls(mut self, bls: &'static dyn Bls) -> Self {
+        self.bls = bls;
+        self
     }
 
     /// The store, for what the boundary does not carry: tests read votes and weights here.
@@ -306,15 +380,39 @@ impl RustForkChoice {
         &self.store
     }
 
+    fn ctx(&self) -> Context<'_> {
+        Context::new(&self.config, &*self.xmss).with_bls(self.bls)
+    }
+
+    /// The fork of the store's clock: the specification's functions the store is run with.
+    /// A node runs Heze's until its clock reaches `PQ_FORK_EPOCH` and PQ's from then on.
+    fn mode(&self) -> ForkName {
+        let ctx = self.ctx();
+        match store::get_current_slot(ctx, &self.store) {
+            Ok(slot) => forks::fork_at_slot(ctx, slot),
+            Err(_) => ForkName::Pq,
+        }
+    }
+
     /// Run `f` on a copy of the store and keep the copy only if `f` accepts, so that a
     /// refused input leaves no trace. The store's large values are shared, not copied.
     fn transact(&mut self, f: impl FnOnce(Context<'_>, &mut Store) -> Result<(), Error>) -> u32 {
         let mut next = self.store.clone();
-        let result = f(Context::new(&self.config, &*self.xmss), &mut next);
+        let result = f(self.ctx(), &mut next);
         if result.is_ok() {
             self.store = next;
         }
         status_of(result)
+    }
+
+    /// `get_head(store)`, by the functions of the fork of the store's clock.
+    fn head(&mut self) -> Result<ForkChoiceNode, Error> {
+        let mode = self.mode();
+        let ctx = Context::new(&self.config, &*self.xmss).with_bls(self.bls);
+        match mode {
+            ForkName::Heze => heze::get_head(ctx, &mut self.store),
+            ForkName::Pq => store::get_head(ctx, &mut self.store),
+        }
     }
 
     fn node(&self, node: ForkChoiceNode) -> Option<FcNode> {
@@ -332,42 +430,105 @@ impl ForkChoice for RustForkChoice {
         self.transact(|ctx, store| store::on_tick(ctx, store, time_ms))
     }
 
-    fn on_block(&mut self, signed_block: &[u8]) -> u32 {
-        let Ok(signed_block) = decode(signed_block) else {
+    fn on_block(&mut self, signed_block: &[u8], fork: u32) -> u32 {
+        let Some(fork) = fork_of(fork) else {
             return FC_MALFORMED;
         };
-        self.transact(|ctx, store| store::on_block(ctx, store, &signed_block))
-    }
-
-    fn on_attestation(&mut self, attestation: &[u8], is_from_block: u32) -> u32 {
-        let Ok(attestation) = decode(attestation) else {
+        let Ok(signed_block) = AnySignedBlock::decode(fork, signed_block) else {
             return FC_MALFORMED;
         };
-        self.transact(|ctx, store| {
-            store::on_attestation(ctx, store, &attestation, is_from_block != 0)
+        let mode = self.mode();
+        self.transact(|ctx, store| match (mode, &signed_block) {
+            (ForkName::Heze, AnySignedBlock::Heze(signed_block)) => {
+                heze::on_block(ctx, store, signed_block)
+            }
+            (ForkName::Heze, AnySignedBlock::Pq(_)) => Err(OTHER_FORK),
+            // Past the upgrade the blocks from before it are still imported: a late block,
+            // or the chain of a node that is syncing.
+            (ForkName::Pq, _) => store::on_block_of(ctx, store, &signed_block),
         })
     }
 
-    fn on_single_attestation(&mut self, single_attestation: &[u8]) -> u32 {
-        let Ok(single) = decode::<verity_types::SingleAttestation>(single_attestation) else {
-            return FC_MALFORMED;
-        };
-        self.transact(|ctx, store| {
-            let target = single.data.target.clone();
-            store::store_target_checkpoint_state(ctx, store, &target)?;
-            let target_state = store::own_state(
-                store
-                    .checkpoint_states
-                    .get(&(target.epoch, target.root))
-                    .ok_or(Error::Index)?,
-            )?
-            .clone();
-            let attestation = crate::validator::compute_attestation_from_group(
-                &target_state,
-                core::slice::from_ref(&single),
-            )?;
-            store::on_attestation(ctx, store, &attestation, false)
-        })
+    fn on_attestation(&mut self, attestation: &[u8], is_from_block: u32, fork: u32) -> u32 {
+        match (fork_of(fork), self.mode()) {
+            (Some(ForkName::Pq), mode) => {
+                let Ok(attestation) = decode(attestation) else {
+                    return FC_MALFORMED;
+                };
+                if mode != ForkName::Pq {
+                    return FC_REJECTED;
+                }
+                self.transact(|ctx, store| {
+                    store::on_attestation(ctx, store, &attestation, is_from_block != 0)
+                })
+            }
+            (Some(ForkName::Heze), mode) => {
+                let Ok(attestation) = decode::<heze_types::Attestation>(attestation) else {
+                    return FC_MALFORMED;
+                };
+                // Past the upgrade, "attestations with a target before the upgrade are not
+                // considered", and Heze's have no other.
+                if mode != ForkName::Heze {
+                    return FC_REJECTED;
+                }
+                self.transact(|ctx, store| {
+                    heze::on_attestation(ctx, store, &attestation, is_from_block != 0)
+                })
+            }
+            (None, _) => FC_MALFORMED,
+        }
+    }
+
+    fn on_single_attestation(&mut self, single_attestation: &[u8], fork: u32) -> u32 {
+        match (fork_of(fork), self.mode()) {
+            (Some(ForkName::Pq), mode) => {
+                let Ok(single) = decode::<verity_types::SingleAttestation>(single_attestation)
+                else {
+                    return FC_MALFORMED;
+                };
+                if mode != ForkName::Pq {
+                    return FC_REJECTED;
+                }
+                self.transact(|ctx, store| {
+                    let target = single.data.target.clone();
+                    store::store_target_checkpoint_state(ctx, store, &target)?;
+                    let target_state = store::own_state(
+                        store
+                            .checkpoint_states
+                            .get(&(target.epoch, target.root))
+                            .ok_or(Error::Index)?,
+                    )?
+                    .clone();
+                    let attestation = crate::validator::compute_attestation_from_group(
+                        &target_state,
+                        core::slice::from_ref(&single),
+                    )?;
+                    store::on_attestation(ctx, store, &attestation, false)
+                })
+            }
+            (Some(ForkName::Heze), mode) => {
+                let Ok(single) = decode::<heze_types::SingleAttestation>(single_attestation) else {
+                    return FC_MALFORMED;
+                };
+                if mode != ForkName::Heze {
+                    return FC_REJECTED;
+                }
+                self.transact(|ctx, store| {
+                    let target = single.data.target.clone();
+                    heze::store_target_checkpoint_state(ctx, store, &target)?;
+                    let target_state = heze::own_state(
+                        store
+                            .checkpoint_states
+                            .get(&(target.epoch, target.root))
+                            .ok_or(Error::Index)?,
+                    )?
+                    .clone();
+                    let attestation = heze::attestation_from_single(&target_state, &single)?;
+                    heze::on_attestation(ctx, store, &attestation, false)
+                })
+            }
+            (None, _) => FC_MALFORMED,
+        }
     }
 
     fn should_build_on_full(
@@ -384,12 +545,12 @@ impl ForkChoice for RustForkChoice {
             root: verity_types::ssz::ByteVector(*root),
             payload_status,
         };
-        match should_build_on_full(
-            Context::new(&self.config, &*self.xmss),
-            &self.store,
-            head,
-            slot,
-        ) {
+        let ctx = self.ctx();
+        let full = match self.mode() {
+            ForkName::Heze => heze_gossip::should_build_on_full(ctx, &self.store, head, slot),
+            ForkName::Pq => should_build_on_full(ctx, &self.store, head, slot),
+        };
+        match full {
             Ok(full) => {
                 *out = u32::from(full);
                 FC_OK
@@ -398,11 +559,34 @@ impl ForkChoice for RustForkChoice {
         }
     }
 
-    fn on_attester_slashing(&mut self, attester_slashing: &[u8]) -> u32 {
-        let Ok(attester_slashing) = decode(attester_slashing) else {
-            return FC_MALFORMED;
-        };
-        self.transact(|ctx, store| store::on_attester_slashing(ctx, store, &attester_slashing))
+    fn on_attester_slashing(&mut self, attester_slashing: &[u8], fork: u32) -> u32 {
+        match (fork_of(fork), self.mode()) {
+            (Some(ForkName::Pq), mode) => {
+                let Ok(attester_slashing) = decode(attester_slashing) else {
+                    return FC_MALFORMED;
+                };
+                if mode != ForkName::Pq {
+                    return FC_REJECTED;
+                }
+                self.transact(|ctx, store| {
+                    store::on_attester_slashing(ctx, store, &attester_slashing)
+                })
+            }
+            (Some(ForkName::Heze), mode) => {
+                let Ok(attester_slashing) =
+                    decode::<heze_types::AttesterSlashing>(attester_slashing)
+                else {
+                    return FC_MALFORMED;
+                };
+                if mode != ForkName::Heze {
+                    return FC_REJECTED;
+                }
+                self.transact(|ctx, store| {
+                    heze::on_attester_slashing(ctx, store, &attester_slashing)
+                })
+            }
+            (None, _) => FC_MALFORMED,
+        }
     }
 
     fn on_execution_payload_envelope(
@@ -410,12 +594,8 @@ impl ForkChoice for RustForkChoice {
         signed_envelope: &[u8],
         column_sidecars: &[u8],
         flags: u32,
+        fork: u32,
     ) -> u32 {
-        let Ok(signed_envelope) =
-            decode::<verity_types::SignedExecutionPayloadEnvelope>(signed_envelope)
-        else {
-            return FC_MALFORMED;
-        };
         let Ok(column_sidecars) = decode::<ColumnSidecars>(column_sidecars) else {
             return FC_MALFORMED;
         };
@@ -424,10 +604,33 @@ impl ForkChoice for RustForkChoice {
                 .then_some(column_sidecars.0.as_slice()),
             execution_valid: flags & FC_PAYLOAD_EXECUTION_VALID != 0,
         };
-        let root = signed_envelope.message.beacon_block_root;
-        let code = self.transact(|ctx, store| {
-            store::on_execution_payload_envelope(ctx, store, &signed_envelope, inputs)
-        });
+        // The envelope's own fork decides the function: a payload from before the upgrade
+        // is verified against its block's state as Heze verifies it, whenever it arrives.
+        let (root, code) = match fork_of(fork) {
+            Some(ForkName::Pq) => {
+                let Ok(signed_envelope) =
+                    decode::<verity_types::SignedExecutionPayloadEnvelope>(signed_envelope)
+                else {
+                    return FC_MALFORMED;
+                };
+                let code = self.transact(|ctx, store| {
+                    store::on_execution_payload_envelope(ctx, store, &signed_envelope, inputs)
+                });
+                (signed_envelope.message.beacon_block_root, code)
+            }
+            Some(ForkName::Heze) => {
+                let Ok(signed_envelope) =
+                    decode::<heze_types::SignedExecutionPayloadEnvelope>(signed_envelope)
+                else {
+                    return FC_MALFORMED;
+                };
+                let code = self.transact(|ctx, store| {
+                    heze::on_execution_payload_envelope(ctx, store, &signed_envelope, inputs)
+                });
+                (signed_envelope.message.beacon_block_root, code)
+            }
+            None => return FC_MALFORMED,
+        };
         if code == FC_OK {
             // Accepted only with the engine's `VALID`.
             self.payload_statuses
@@ -436,11 +639,33 @@ impl ForkChoice for RustForkChoice {
         code
     }
 
-    fn on_payload_attestation_message(&mut self, ptc_message: &[u8]) -> u32 {
-        let Ok(ptc_message) = decode(ptc_message) else {
-            return FC_MALFORMED;
-        };
-        self.transact(|ctx, store| store::on_payload_attestation_message(ctx, store, &ptc_message))
+    fn on_payload_attestation_message(&mut self, ptc_message: &[u8], fork: u32) -> u32 {
+        match (fork_of(fork), self.mode()) {
+            (Some(ForkName::Pq), mode) => {
+                let Ok(ptc_message) = decode(ptc_message) else {
+                    return FC_MALFORMED;
+                };
+                if mode != ForkName::Pq {
+                    return FC_REJECTED;
+                }
+                self.transact(|ctx, store| {
+                    store::on_payload_attestation_message(ctx, store, &ptc_message)
+                })
+            }
+            (Some(ForkName::Heze), mode) => {
+                let Ok(ptc_message) = decode::<heze_types::PayloadAttestationMessage>(ptc_message)
+                else {
+                    return FC_MALFORMED;
+                };
+                if mode != ForkName::Heze {
+                    return FC_REJECTED;
+                }
+                self.transact(|ctx, store| {
+                    heze::on_payload_attestation_message(ctx, store, &ptc_message, false)
+                })
+            }
+            (None, _) => FC_MALFORMED,
+        }
     }
 
     fn validate_gossip(
@@ -449,9 +674,15 @@ impl ForkChoice for RustForkChoice {
         message: &[u8],
         current_time_ms: u64,
         subnet_id: u64,
+        fork: u32,
     ) -> u32 {
-        let ctx = Context::new(&self.config, &*self.xmss);
-        let (seen, store) = (&mut self.seen, &mut self.store);
+        let Some(fork) = fork_of(fork) else {
+            return FC_GOSSIP_REJECT;
+        };
+        if fork != self.mode() {
+            return FC_GOSSIP_IGNORE;
+        }
+        let ctx = Context::new(&self.config, &*self.xmss).with_bls(self.bls);
         macro_rules! decoded {
             () => {
                 match decode(message) {
@@ -460,47 +691,160 @@ impl ForkChoice for RustForkChoice {
                 }
             };
         }
-        let result = match topic {
-            FC_TOPIC_BEACON_BLOCK => {
-                validate_beacon_block_gossip(ctx, seen, store, &decoded!(), current_time_ms)
+        let result = match fork {
+            ForkName::Pq => {
+                let (seen, store) = (&mut self.seen, &mut self.store);
+                match topic {
+                    FC_TOPIC_BEACON_BLOCK => {
+                        validate_beacon_block_gossip(ctx, seen, store, &decoded!(), current_time_ms)
+                    }
+                    FC_TOPIC_BEACON_ATTESTATION => validate_beacon_attestation_gossip(
+                        ctx,
+                        seen,
+                        store,
+                        &decoded!(),
+                        current_time_ms,
+                        subnet_id,
+                        &self.payload_statuses,
+                    ),
+                    FC_TOPIC_ATTESTER_SLASHING => {
+                        validate_attester_slashing_gossip(ctx, seen, store, &decoded!())
+                    }
+                    FC_TOPIC_PROPOSER_SLASHING => {
+                        validate_proposer_slashing_gossip(ctx, seen, store, &decoded!())
+                    }
+                    FC_TOPIC_EXECUTION_PAYLOAD => {
+                        validate_execution_payload_envelope_gossip(ctx, seen, store, &decoded!())
+                    }
+                    FC_TOPIC_EXECUTION_PAYLOAD_BID => validate_execution_payload_bid_gossip(
+                        ctx,
+                        seen,
+                        store,
+                        &decoded!(),
+                        current_time_ms,
+                    ),
+                    FC_TOPIC_PAYLOAD_ATTESTATION_MESSAGE => {
+                        validate_payload_attestation_message_gossip(
+                            ctx,
+                            seen,
+                            store,
+                            &decoded!(),
+                            current_time_ms,
+                        )
+                    }
+                    FC_TOPIC_PROPOSER_PREFERENCES => validate_proposer_preferences_gossip(
+                        ctx,
+                        seen,
+                        store,
+                        &decoded!(),
+                        current_time_ms,
+                    ),
+                    // A topic with no validation: nothing on it is accepted.
+                    _ => return FC_GOSSIP_IGNORE,
+                }
             }
-            FC_TOPIC_BEACON_ATTESTATION => validate_beacon_attestation_gossip(
-                ctx,
-                seen,
-                store,
-                &decoded!(),
-                current_time_ms,
-                subnet_id,
-                &self.payload_statuses,
-            ),
-            FC_TOPIC_ATTESTER_SLASHING => {
-                validate_attester_slashing_gossip(ctx, seen, store, &decoded!())
+            ForkName::Heze => {
+                use heze_gossip as hz;
+                let (seen, store) = (&mut self.heze_seen, &mut self.store);
+                match topic {
+                    FC_TOPIC_BEACON_BLOCK => hz::validate_beacon_block_gossip(
+                        ctx,
+                        seen,
+                        store,
+                        &decoded!(),
+                        current_time_ms,
+                    ),
+                    FC_TOPIC_BEACON_ATTESTATION => hz::validate_beacon_attestation_gossip(
+                        ctx,
+                        seen,
+                        store,
+                        &decoded!(),
+                        current_time_ms,
+                        subnet_id,
+                        &self.payload_statuses,
+                    ),
+                    FC_TOPIC_BEACON_AGGREGATE_AND_PROOF => {
+                        hz::validate_beacon_aggregate_and_proof_gossip(
+                            ctx,
+                            seen,
+                            store,
+                            &decoded!(),
+                            current_time_ms,
+                            &self.payload_statuses,
+                        )
+                    }
+                    FC_TOPIC_ATTESTER_SLASHING => {
+                        hz::validate_attester_slashing_gossip(ctx, seen, store, &decoded!())
+                    }
+                    FC_TOPIC_PROPOSER_SLASHING => {
+                        hz::validate_proposer_slashing_gossip(ctx, seen, store, &decoded!())
+                    }
+                    FC_TOPIC_VOLUNTARY_EXIT => hz::validate_voluntary_exit_gossip(
+                        ctx,
+                        seen,
+                        store,
+                        &decoded!(),
+                        current_time_ms,
+                    ),
+                    FC_TOPIC_BLS_TO_EXECUTION_CHANGE => {
+                        hz::validate_bls_to_execution_change_gossip(
+                            ctx,
+                            seen,
+                            store,
+                            &decoded!(),
+                            current_time_ms,
+                        )
+                    }
+                    FC_TOPIC_SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF => {
+                        hz::validate_sync_committee_contribution_and_proof_gossip(
+                            ctx,
+                            seen,
+                            store,
+                            &decoded!(),
+                            current_time_ms,
+                        )
+                    }
+                    FC_TOPIC_SYNC_COMMITTEE_MESSAGE => hz::validate_sync_committee_message_gossip(
+                        ctx,
+                        seen,
+                        store,
+                        &decoded!(),
+                        current_time_ms,
+                        subnet_id,
+                    ),
+                    FC_TOPIC_EXECUTION_PAYLOAD => hz::validate_execution_payload_envelope_gossip(
+                        ctx,
+                        seen,
+                        store,
+                        &decoded!(),
+                    ),
+                    FC_TOPIC_EXECUTION_PAYLOAD_BID => hz::validate_execution_payload_bid_gossip(
+                        ctx,
+                        seen,
+                        store,
+                        &decoded!(),
+                        current_time_ms,
+                    ),
+                    FC_TOPIC_PAYLOAD_ATTESTATION_MESSAGE => {
+                        hz::validate_payload_attestation_message_gossip(
+                            ctx,
+                            seen,
+                            store,
+                            &decoded!(),
+                            current_time_ms,
+                        )
+                    }
+                    FC_TOPIC_PROPOSER_PREFERENCES => hz::validate_proposer_preferences_gossip(
+                        ctx,
+                        seen,
+                        store,
+                        &decoded!(),
+                        current_time_ms,
+                    ),
+                    // A topic with no validation: nothing on it is accepted.
+                    _ => return FC_GOSSIP_IGNORE,
+                }
             }
-            FC_TOPIC_PROPOSER_SLASHING => {
-                validate_proposer_slashing_gossip(ctx, seen, store, &decoded!())
-            }
-            FC_TOPIC_EXECUTION_PAYLOAD => {
-                validate_execution_payload_envelope_gossip(ctx, seen, store, &decoded!())
-            }
-            FC_TOPIC_EXECUTION_PAYLOAD_BID => validate_execution_payload_bid_gossip(
-                ctx,
-                seen,
-                store,
-                &decoded!(),
-                current_time_ms,
-            ),
-            FC_TOPIC_PAYLOAD_ATTESTATION_MESSAGE => validate_payload_attestation_message_gossip(
-                ctx,
-                seen,
-                store,
-                &decoded!(),
-                current_time_ms,
-            ),
-            FC_TOPIC_PROPOSER_PREFERENCES => {
-                validate_proposer_preferences_gossip(ctx, seen, store, &decoded!(), current_time_ms)
-            }
-            // A topic with no validation: nothing on it is accepted.
-            _ => return FC_GOSSIP_IGNORE,
         };
         match result {
             Ok(()) => FC_GOSSIP_ACCEPT,
@@ -510,8 +854,7 @@ impl ForkChoice for RustForkChoice {
     }
 
     fn get_head(&mut self, out: &mut FcNode) -> u32 {
-        let ctx = Context::new(&self.config, &*self.xmss);
-        let Ok(head) = store::get_head(ctx, &mut self.store) else {
+        let Ok(head) = self.head() else {
             return FC_REJECTED;
         };
         match self.node(head) {
@@ -524,11 +867,16 @@ impl ForkChoice for RustForkChoice {
     }
 
     fn get_proposer_head(&mut self, slot: u64, out: &mut FcNode) -> u32 {
-        let ctx = Context::new(&self.config, &*self.xmss);
-        let Ok(head) = store::get_head(ctx, &mut self.store) else {
+        let Ok(head) = self.head() else {
             return FC_REJECTED;
         };
-        let Ok(proposer_head) = store::get_proposer_head(ctx, &mut self.store, head, slot) else {
+        let mode = self.mode();
+        let ctx = Context::new(&self.config, &*self.xmss).with_bls(self.bls);
+        let proposer_head = match mode {
+            ForkName::Heze => heze::get_proposer_head(ctx, &mut self.store, head, slot),
+            ForkName::Pq => store::get_proposer_head(ctx, &mut self.store, head, slot),
+        };
+        let Ok(proposer_head) = proposer_head else {
             return FC_REJECTED;
         };
         match self.node(proposer_head) {
@@ -559,40 +907,28 @@ impl ForkChoice for RustForkChoice {
         FC_OK
     }
 
-    fn block(&self, root: &[u8; 32], out: &mut [u8], len: &mut u64) -> u32 {
-        write_ssz(
-            self.store
-                .blocks
-                .get(&Root::from(*root))
-                .and_then(|b| b.pq())
-                .map(|b| &**b),
-            out,
-            len,
-        )
+    fn block(&self, root: &[u8; 32], out: &mut [u8], len: &mut u64, fork: &mut u32) -> u32 {
+        let block = self.store.blocks.get(&Root::from(*root));
+        if let Some(block) = block {
+            *fork = fork_code(block.fork());
+        }
+        write_bytes(block.map(AnyBlock::encode), out, len)
     }
 
-    fn block_state(&self, root: &[u8; 32], out: &mut [u8], len: &mut u64) -> u32 {
-        write_ssz(
-            self.store
-                .block_states
-                .get(&Root::from(*root))
-                .and_then(|s| s.pq())
-                .map(|s| &**s),
-            out,
-            len,
-        )
+    fn block_state(&self, root: &[u8; 32], out: &mut [u8], len: &mut u64, fork: &mut u32) -> u32 {
+        let state = self.store.block_states.get(&Root::from(*root));
+        if let Some(state) = state {
+            *fork = fork_code(state.fork());
+        }
+        write_bytes(state.map(AnyState::encode), out, len)
     }
 
-    fn payload(&self, root: &[u8; 32], out: &mut [u8], len: &mut u64) -> u32 {
-        write_ssz(
-            self.store
-                .payloads
-                .get(&Root::from(*root))
-                .and_then(|p| p.pq())
-                .map(|p| &**p),
-            out,
-            len,
-        )
+    fn payload(&self, root: &[u8; 32], out: &mut [u8], len: &mut u64, fork: &mut u32) -> u32 {
+        let envelope = self.store.payloads.get(&Root::from(*root));
+        if let Some(envelope) = envelope {
+            *fork = fork_code(envelope.fork());
+        }
+        write_bytes(envelope.map(AnyEnvelope::encode), out, len)
     }
 
     fn prune(&mut self) -> u32 {
@@ -645,18 +981,29 @@ impl ForkChoice for RustForkChoice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FcInput {
     Tick(u64),
-    Block(Vec<u8>),
+    Block {
+        signed_block: Vec<u8>,
+        fork: u32,
+    },
     Attestation {
         attestation: Vec<u8>,
         is_from_block: u32,
+        fork: u32,
     },
-    AttesterSlashing(Vec<u8>),
+    AttesterSlashing {
+        attester_slashing: Vec<u8>,
+        fork: u32,
+    },
     ExecutionPayloadEnvelope {
         signed_envelope: Vec<u8>,
         column_sidecars: Vec<u8>,
         flags: u32,
+        fork: u32,
     },
-    PayloadAttestationMessage(Vec<u8>),
+    PayloadAttestationMessage {
+        ptc_message: Vec<u8>,
+        fork: u32,
+    },
     Prune,
 }
 
@@ -674,19 +1021,29 @@ pub struct FcObservation {
 pub fn apply(fork_choice: &mut dyn ForkChoice, input: &FcInput) -> FcObservation {
     let code = match input {
         FcInput::Tick(time_ms) => fork_choice.on_tick(*time_ms),
-        FcInput::Block(block) => fork_choice.on_block(block),
+        FcInput::Block { signed_block, fork } => fork_choice.on_block(signed_block, *fork),
         FcInput::Attestation {
             attestation,
             is_from_block,
-        } => fork_choice.on_attestation(attestation, *is_from_block),
-        FcInput::AttesterSlashing(slashing) => fork_choice.on_attester_slashing(slashing),
+            fork,
+        } => fork_choice.on_attestation(attestation, *is_from_block, *fork),
+        FcInput::AttesterSlashing {
+            attester_slashing,
+            fork,
+        } => fork_choice.on_attester_slashing(attester_slashing, *fork),
         FcInput::ExecutionPayloadEnvelope {
             signed_envelope,
             column_sidecars,
             flags,
-        } => fork_choice.on_execution_payload_envelope(signed_envelope, column_sidecars, *flags),
-        FcInput::PayloadAttestationMessage(message) => {
-            fork_choice.on_payload_attestation_message(message)
+            fork,
+        } => fork_choice.on_execution_payload_envelope(
+            signed_envelope,
+            column_sidecars,
+            *flags,
+            *fork,
+        ),
+        FcInput::PayloadAttestationMessage { ptc_message, fork } => {
+            fork_choice.on_payload_attestation_message(ptc_message, *fork)
         }
         FcInput::Prune => fork_choice.prune(),
     };

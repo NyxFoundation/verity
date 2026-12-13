@@ -121,8 +121,9 @@ fn head(fork_choice: &mut dyn ForkChoice) -> Result<FcNode, DutyError> {
 }
 
 fn block_state(fork_choice: &dyn ForkChoice, root: &[u8; 32]) -> Result<BeaconState, DutyError> {
-    let bytes = read_value(|out, len| fork_choice.block_state(root, out, len))
-        .map_err(DutyError::ForkChoice)?;
+    let bytes = read_value(|out, len, fork| fork_choice.block_state(root, out, len, fork))
+        .map_err(DutyError::ForkChoice)?
+        .0;
     Ok(decode(&bytes)?)
 }
 
@@ -210,8 +211,9 @@ impl Duties {
         let build_on_full = build_on_full != 0;
         let parent_execution_requests = if build_on_full {
             let envelope: ExecutionPayloadEnvelope = decode(
-                &read_value(|out, len| fork_choice.payload(&head.root, out, len))
-                    .map_err(DutyError::ForkChoice)?,
+                &read_value(|out, len, fork| fork_choice.payload(&head.root, out, len, fork))
+                    .map_err(DutyError::ForkChoice)?
+                    .0,
             )?;
             envelope.execution_requests
         } else {
