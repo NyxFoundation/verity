@@ -9,6 +9,7 @@ members = [
     "crates/verity-p2p",
     "crates/verity-ssz",
     "crates/verity-types",
+    "crates/verity-validator",
 ]
 
 [workspace.package]
