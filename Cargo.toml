@@ -72,7 +72,7 @@ cc = "1"
 # beacon chain network uses: QUIC and TCP (with noise and yamux) for transport, gossipsub for
 # broadcast, request-response for the req/resp protocols. `macros` is the `NetworkBehaviour`
 # derive; `identify` and `ping` are the baseline peer-management protocols.
-libp2p = { version = "0.56", default-features = false, features = [
+libp2p = { version = "0.57", default-features = false, features = [
     "quic",
     "gossipsub",
     "request-response",
@@ -88,17 +88,14 @@ libp2p = { version = "0.56", default-features = false, features = [
 
 # Node discovery (discv5) for the beacon chain network: the `eth2`, `attnets`, `cgc` and `nfd`
 # ENR fields are how a node finds peers of its own fork.
-discv5 = { version = "0.9", default-features = false }
+discv5 = { version = "0.12", default-features = false }
 # The byte string type the ENR API takes raw RLP values in. Already in the tree.
 bytes = "1"
 
 # The ENR type discv5 speaks, named directly to build and read records. `k256` is the
 # identity scheme (`v4`).
-enr = { version = "0.13", default-features = false, features = ["k256"] }
+enr = { version = "0.14", default-features = false, features = ["k256"] }
 
-# `async-trait` is required to implement `libp2p::request_response::Codec`, whose trait
-# definition uses `#[async_trait]`: upstream's shape, not a choice made here.
-async-trait = "0.1"
 # The async runtime of the I/O edge: the network's own runtime, the HTTP server and the
 # binary's signal handling. The node's task itself is a plain thread.
 tokio = { version = "1", default-features = false, features = [

@@ -4,18 +4,9 @@
 version = 2
 # RustSec advisories: vulnerabilities and unmaintained crates fail by default in version 2.
 yanked = "deny"
-ignore = [
-    # `paste` is archived and unmaintained. It is a proc macro with no runtime surface, reached
-    # only transitively through netlink-packet-core (libp2p's interface watcher). There is no
-    # vulnerability, only the unmaintained status. Revisit when that path drops it.
-    "RUSTSEC-2024-0436",
-    # `crypto-bigint` 0.5 is reached through both current secp256k1 stacks:
-    # libp2p-identity and ENR -> k256 0.13 -> elliptic-curve 0.13. The advisory has no fixed
-    # 0.5 release (the fix begins at 0.7.6), and neither upstream accepts that breaking major
-    # yet. Verity uses these stacks for node identity and ENR handling, so removal is not an
-    # option. Revisit when libp2p and enr move to a k256 release backed by crypto-bigint >=0.7.6.
-    "RUSTSEC-2026-0387",
-]
+# No advisory is ignored. The two that were (`paste` unmaintained, through libp2p's interface
+# watcher; `crypto-bigint` 0.5, through k256 0.13) left the graph with libp2p 0.57 and enr 0.14.
+ignore = []
 
 [licenses]
 version = 2

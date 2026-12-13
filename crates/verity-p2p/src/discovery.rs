@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use discv5::enr::{CombinedKey, EnrPublicKey, NodeId};
 use discv5::{ConfigBuilder, Discv5, Enr, ListenConfig};
+use enr::{CombinedKey, EnrPublicKey, NodeId};
 use libp2p::{Multiaddr, PeerId, identity};
 use tokio::sync::mpsc;
 

@@ -10,7 +10,6 @@ authors.workspace = true
 publish = false
 
 [dependencies]
-async-trait.workspace = true
 bytes.workspace = true
 discv5.workspace = true
 enr.workspace = true

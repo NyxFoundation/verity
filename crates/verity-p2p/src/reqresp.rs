@@ -9,7 +9,6 @@
 
 use std::io;
 
-use async_trait::async_trait;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::request_response::{self, ProtocolSupport};
 
@@ -257,7 +256,6 @@ pub fn encode_response(protocol: Protocol, response: &Response) -> io::Result<Ve
     Ok(wire)
 }
 
-#[async_trait]
 impl request_response::Codec for Codec {
     type Protocol = Protocol;
     type Request = Vec<u8>;
