@@ -1,6 +1,6 @@
 [package]
 name = "verity-metrics"
-description = "The leanMetrics contract: the Prometheus metrics every lean client exposes under the same names, types, labels and buckets, so that one dashboard serves them all."
+description = "The node's Prometheus metrics, under the names beacon nodes share."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,8 +9,8 @@ repository.workspace = true
 authors.workspace = true
 publish = false
 
-# A leaf crate on purpose. It knows the contract — the registered strings — and nothing about
-# the chain, so any crate can hold a handle and record into it without a dependency cycle.
+# A leaf crate on purpose. It knows the registered names and nothing about the chain, so any
+# crate can hold a handle and record into it without a dependency cycle.
 [dependencies]
 prometheus.workspace = true
 

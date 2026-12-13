@@ -3,11 +3,14 @@ resolver = "3"
 # Every crate is ported to pq-orbit (consensus-specs, branch `pq-orbit`): all are members.
 # What is still lean-spec is outside the workspace: `docs/`, `Dockerfile`, docker.yml.
 members = [
+    "crates/verity",
     "crates/verity-chain",
     "crates/verity-crypto",
     "crates/verity-db",
+    "crates/verity-metrics",
     "crates/verity-node",
     "crates/verity-p2p",
+    "crates/verity-rpc",
     "crates/verity-ssz",
     "crates/verity-types",
     "crates/verity-validator",

@@ -12,15 +12,24 @@ publish = false
 # The binary, and nothing else. Argument parsing, log setup, signal handling, and the call
 # that starts the node: everything with an opinion about consensus lives in `verity-node` and
 # below, where it can be tested without a process.
+[features]
+# Build for the `minimal` preset instead of `mainnet`.
+minimal = ["verity-node/minimal", "verity-types/minimal"]
+
 [dependencies]
 clap.workspace = true
+hex.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+verity-chain.workspace = true
+verity-db.workspace = true
+verity-metrics.workspace = true
 verity-node.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
+verity-p2p.workspace = true
+verity-rpc.workspace = true
+verity-types.workspace = true
+verity-validator.workspace = true
 
 [lints]
 workspace = true
