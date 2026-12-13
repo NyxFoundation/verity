@@ -51,6 +51,10 @@ const MAX_REQUEST_BLOCKS: u64 = 128;
 /// bounds a chunk (`MAX_PAYLOAD_SIZE`) and the number of chunks, whose product is over a
 /// gigabyte; a batch that large is dropped instead of buffered.
 const MAX_SYNC_BATCH_BYTES: usize = 256 * 1024 * 1024;
+/// A gossip block at most this many slots past the head whose parent is unknown is fetched
+/// by its ancestry (BeaconBlocksByRoot, then BeaconBlocksByHead); one further ahead starts a
+/// range sync.
+const LOOKUP_SLOTS: u64 = 32;
 /// The single attestations kept for the next proposals and for fork choice.
 const ATTESTATION_POOL_LIMIT: usize = 8192;
 /// Goodbye: client shut down.
@@ -240,11 +244,17 @@ struct Peer {
 }
 
 /// What a request the node sent was for.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pending {
     Status,
     Blocks,
     Envelopes,
+    /// The parent lookup's BeaconBlocksByRoot.
+    ByRoot,
+    /// The parent lookup's BeaconBlocksByHead.
+    ByHead,
+    /// The parent lookup's ExecutionPayloadEnvelopesByRoot.
+    EnvelopesByRoot,
 }
 
 /// One batch of a range sync: the blocks and the envelopes of `start..start + count` from
@@ -260,6 +270,24 @@ struct RangeSync {
     bytes: usize,
     blocks_done: bool,
     envelopes_done: bool,
+    failed: bool,
+}
+
+/// Fetching the ancestry of a gossip block whose parent this node lacks: the parent by
+/// root, the blocks behind it by head when the parent's own parent is unknown too, then
+/// the payloads of all of them by root. Then each is imported in slot order, and the gossip
+/// block last.
+struct ParentLookup {
+    peer: u64,
+    /// The gossip block, imported once its ancestry is.
+    block: Vec<u8>,
+    block_root: [u8; 32],
+    /// Each chunk with the fork digest context it came under, as they arrive.
+    blocks: Vec<([u8; 4], Vec<u8>)>,
+    envelopes: Vec<([u8; 4], Vec<u8>)>,
+    /// The chunks the request now answered may carry.
+    limit: u64,
+    bytes: usize,
     failed: bool,
 }
 
@@ -392,6 +420,7 @@ pub struct Node<B> {
     requests: BTreeMap<u64, Pending>,
     next_request: u64,
     sync: Option<RangeSync>,
+    lookup: Option<ParentLookup>,
     next_duty: (u64, Phase),
     /// The peers dialed at start, dialed again whenever the node has no peer at all.
     bootnodes: Vec<String>,
@@ -404,6 +433,8 @@ pub struct Node<B> {
     subscriptions: Vec<([u8; 4], ForkName)>,
     status: NodeStatus,
     shared: Arc<Mutex<NodeStatus>>,
+    /// Gossip blocks still to be lost on purpose: see [`Node::gossip_block_loss`].
+    lose_blocks: Arc<AtomicU64>,
     closed: bool,
 }
 
@@ -622,6 +653,7 @@ impl<B: StorageBackend> Node<B> {
             requests: BTreeMap::new(),
             next_request: 1,
             sync: None,
+            lookup: None,
             next_duty: clock.next_at(now_ms),
             bootnodes,
             interop_fork_digest: options.interop_fork_digest,
@@ -637,6 +669,7 @@ impl<B: StorageBackend> Node<B> {
                 ..NodeStatus::default()
             },
             shared: Arc::new(Mutex::new(NodeStatus::default())),
+            lose_blocks: Arc::new(AtomicU64::new(0)),
             closed: false,
         };
         node.replay()?;
@@ -653,6 +686,14 @@ impl<B: StorageBackend> Node<B> {
     #[must_use]
     pub fn status_handle(&self) -> Arc<Mutex<NodeStatus>> {
         self.shared.clone()
+    }
+
+    /// For tests: setting the counter makes the node drop that many of the next gossip blocks
+    /// it receives, unvalidated and unforwarded, as if the network had lost them. Nothing else
+    /// sets it; it starts at zero.
+    #[must_use]
+    pub fn gossip_block_loss(&self) -> Arc<AtomicU64> {
+        self.lose_blocks.clone()
     }
 
     /// The node's status now.
@@ -1676,6 +1717,165 @@ impl<B: StorageBackend> Node<B> {
         }
     }
 
+    /// Ask `peer` for the parent of the gossip block `signed`. `false` if it could not ask.
+    fn start_lookup(&mut self, peer: u64, signed: &AnySignedBlock, bytes: &[u8]) -> bool {
+        let Ok(root) = signed.root() else {
+            return false;
+        };
+        let parent = signed.parent_root().0;
+        if !self.request(
+            peer,
+            NET_PROTOCOL_BEACON_BLOCKS_BY_ROOT,
+            Pending::ByRoot,
+            &parent,
+        ) {
+            return false;
+        }
+        tracing::info!(peer, slot = signed.slot(), parent = %hex::encode(parent), "parent lookup: by root");
+        self.lookup = Some(ParentLookup {
+            peer,
+            block: bytes.to_vec(),
+            block_root: root.0,
+            blocks: Vec::new(),
+            envelopes: Vec::new(),
+            limit: 1,
+            bytes: 0,
+            failed: false,
+        });
+        true
+    }
+
+    /// The next step of the parent lookup, once the request of `done` has ended.
+    fn continue_lookup(&mut self, done: Pending) {
+        let Some(lookup) = self.lookup.as_ref() else {
+            return;
+        };
+        let peer = lookup.peer;
+        if lookup.failed {
+            tracing::info!(peer, "parent lookup: failed");
+            self.lookup = None;
+            self.forget_claim(peer);
+            return;
+        }
+        // The blocks fetched, oldest last, as they came: by root the parent, by head its
+        // ancestors, newest first.
+        let ctx = self.ctx();
+        let decoded: Vec<AnySignedBlock> = lookup
+            .blocks
+            .iter()
+            .filter_map(|(_, bytes)| decode_block(ctx, bytes))
+            .collect();
+        let oldest_parent = decoded.last().map(|block| block.parent_root().0);
+        let oldest_slot = decoded.last().map(AnySignedBlock::slot);
+        match done {
+            Pending::ByRoot | Pending::ByHead => {
+                let Some(oldest_parent) = oldest_parent else {
+                    tracing::info!(peer, "parent lookup: the peer has no such block");
+                    self.lookup = None;
+                    return;
+                };
+                if done == Pending::ByRoot && !self.knows(&oldest_parent) {
+                    // The parent's parent is missing too: the blocks behind it, by head.
+                    let count = oldest_slot
+                        .unwrap_or(0)
+                        .saturating_sub(self.head.slot)
+                        .clamp(1, LOOKUP_SLOTS);
+                    let mut request = oldest_parent.to_vec();
+                    request.extend_from_slice(&count.to_le_bytes());
+                    if let Some(lookup) = self.lookup.as_mut() {
+                        lookup.limit = count;
+                    }
+                    if self.request(
+                        peer,
+                        NET_PROTOCOL_BEACON_BLOCKS_BY_HEAD,
+                        Pending::ByHead,
+                        &request,
+                    ) {
+                        tracing::info!(peer, count, "parent lookup: by head");
+                    } else {
+                        self.lookup = None;
+                    }
+                    return;
+                }
+                // The payloads of every block fetched, and of the gossip block.
+                let mut roots: Vec<u8> = Vec::new();
+                let mut count = 0u64;
+                for block in &decoded {
+                    if let Ok(root) = block.root() {
+                        roots.extend_from_slice(&root.0);
+                        count += 1;
+                    }
+                }
+                if let Some(lookup) = self.lookup.as_mut() {
+                    roots.extend_from_slice(&lookup.block_root);
+                    lookup.limit = count + 1;
+                }
+                if !self.request(
+                    peer,
+                    NET_PROTOCOL_EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT,
+                    Pending::EnvelopesByRoot,
+                    &roots,
+                ) {
+                    self.lookup = None;
+                }
+            }
+            Pending::EnvelopesByRoot => self.finish_lookup(),
+            _ => {}
+        }
+    }
+
+    /// Import what the parent lookup fetched, in slot order, then the gossip block.
+    fn finish_lookup(&mut self) {
+        let Some(lookup) = self.lookup.take() else {
+            return;
+        };
+        let mut envelopes: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+        for (digest, bytes) in lookup.envelopes {
+            if let Some(signed) = SignedEnvelope::decode(&bytes)
+                && digest == self.fork_digest(signed.payload().slot_number)
+            {
+                envelopes.insert(signed.beacon_block_root(), bytes);
+            }
+        }
+        let mut blocks: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (digest, bytes) in lookup.blocks {
+            match decode_block(self.ctx(), &bytes) {
+                Some(signed) if digest == self.fork_digest(signed.slot()) => {
+                    blocks.push((signed.slot(), bytes));
+                }
+                _ => {
+                    // Not what was asked for.
+                    self.forget_claim(lookup.peer);
+                    return;
+                }
+            }
+        }
+        blocks.sort_by_key(|(slot, _)| *slot);
+        blocks.push((u64::MAX, lookup.block));
+        let mut imported = 0;
+        for (_, bytes) in &blocks {
+            let Some(root) = self.import_block(bytes) else {
+                tracing::info!(
+                    peer = lookup.peer,
+                    imported,
+                    "parent lookup: a block was refused"
+                );
+                break;
+            };
+            imported += 1;
+            if let Some(envelope) = envelopes.get(&root) {
+                self.import_envelope(envelope, true);
+            }
+        }
+        tracing::info!(
+            peer = lookup.peer,
+            blocks = imported,
+            payloads = envelopes.len(),
+            "parent lookup: imported"
+        );
+        self.update_head();
+    }
+
     /// Stop believing what `peer` said about its head until it says it again.
     fn forget_claim(&mut self, peer: u64) {
         if let Some(peer) = self.peers.get_mut(&peer) {
@@ -1735,7 +1935,7 @@ impl<B: StorageBackend> Node<B> {
             NET_EVENT_GOSSIP => self.on_gossip(header, &event.payload),
             NET_EVENT_REQUEST => self.on_request(header, &event.payload),
             NET_EVENT_RESPONSE_CHUNK => self.on_response_chunk(header, &event.payload),
-            NET_EVENT_RESPONSE_END => self.on_response_end(header),
+            NET_EVENT_RESPONSE_END => self.on_response_end(header, &event.payload),
             NET_EVENT_GOODBYE => {
                 tracing::info!(peer = header.peer, reason = header.b, "goodbye received");
                 self.count_rpc(NET_PROTOCOL_GOODBYE, false, true);
@@ -1754,6 +1954,22 @@ impl<B: StorageBackend> Node<B> {
     fn on_gossip(&mut self, header: NetEvent, payload: &[u8]) {
         // The topics share their numbers across the two boundaries.
         let topic = header.a;
+        if topic == NET_TOPIC_BEACON_BLOCK
+            && self
+                .lose_blocks
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            tracing::info!("a gossip block lost on purpose");
+            let action = NetAction {
+                kind: NET_ACTION_GOSSIP_VERDICT,
+                a: NET_VERDICT_IGNORE,
+                id: header.id,
+                ..NetAction::default()
+            };
+            self.network.submit(&action, &[]);
+            return;
+        }
         let now = crate::clock::now_ms();
         let xmss_before = (
             self.xmss.verifications.load(Ordering::Relaxed),
@@ -1828,8 +2044,15 @@ impl<B: StorageBackend> Node<B> {
             && signed.slot() > self.head.slot
             && !self.knows(&signed.parent_root().0)
         {
-            // A block whose parent this node lacks: its sender has a chain to fetch.
-            if let Some(peer) = self.peers.get_mut(&header.peer) {
+            // A block whose parent this node lacks: its sender has a chain to fetch. A short
+            // gap is fetched by the block's ancestry, a longer one by range.
+            if signed.slot() <= self.head.slot.saturating_add(LOOKUP_SLOTS)
+                && self.sync.is_none()
+                && self.lookup.is_none()
+                && self.start_lookup(header.peer, &signed, payload)
+            {
+                // Asked.
+            } else if let Some(peer) = self.peers.get_mut(&header.peer) {
                 let status = peer.status.get_or_insert(PeerStatus {
                     fork_digest: [0; 4],
                     finalized_root: [0; 32],
@@ -1839,8 +2062,8 @@ impl<B: StorageBackend> Node<B> {
                     earliest_available_slot: 0,
                 });
                 status.head_slot = status.head_slot.max(signed.slot());
+                self.start_sync();
             }
-            self.start_sync();
         }
         let verdict = match verdict {
             FC_GOSSIP_ACCEPT => NET_VERDICT_ACCEPT,
@@ -2044,6 +2267,28 @@ impl<B: StorageBackend> Node<B> {
     fn on_response_chunk(&mut self, header: NetEvent, payload: &[u8]) {
         match self.requests.get(&header.id).copied() {
             Some(Pending::Status) => self.on_peer_status(header.peer, payload),
+            Some(Pending::ByRoot | Pending::ByHead | Pending::EnvelopesByRoot) => {
+                let Some(lookup) = self.lookup.as_mut() else {
+                    return;
+                };
+                if lookup.failed {
+                    return;
+                }
+                let envelopes = self.requests.get(&header.id) == Some(&Pending::EnvelopesByRoot);
+                let list = if envelopes {
+                    &mut lookup.envelopes
+                } else {
+                    &mut lookup.blocks
+                };
+                lookup.bytes += payload.len();
+                if lookup.limit == 0 || lookup.bytes > MAX_SYNC_BATCH_BYTES {
+                    // More chunks than were asked for.
+                    lookup.failed = true;
+                    return;
+                }
+                lookup.limit -= 1;
+                list.push((header.digest, payload.to_vec()));
+            }
             Some(kind) => {
                 let Some(sync) = self.sync.as_mut() else {
                     return;
@@ -2075,7 +2320,7 @@ impl<B: StorageBackend> Node<B> {
         }
     }
 
-    fn on_response_end(&mut self, header: NetEvent) {
+    fn on_response_end(&mut self, header: NetEvent, message: &[u8]) {
         let Some(kind) = self.requests.remove(&header.id) else {
             return;
         };
@@ -2083,16 +2328,40 @@ impl<B: StorageBackend> Node<B> {
             Pending::Status => NET_PROTOCOL_STATUS,
             Pending::Blocks => NET_PROTOCOL_BEACON_BLOCKS_BY_RANGE,
             Pending::Envelopes => NET_PROTOCOL_EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE,
+            Pending::ByRoot => NET_PROTOCOL_BEACON_BLOCKS_BY_ROOT,
+            Pending::ByHead => NET_PROTOCOL_BEACON_BLOCKS_BY_HEAD,
+            Pending::EnvelopesByRoot => NET_PROTOCOL_EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT,
         };
         self.count_rpc(protocol, true, header.a == NET_RESPONSE_SUCCESS);
-        if kind == Pending::Status && header.a != NET_RESPONSE_SUCCESS {
-            tracing::debug!(peer = header.peer, code = header.a, "status: no answer");
+        if header.a != NET_RESPONSE_SUCCESS {
+            // A failure is counted in `verity_rpc_total`; this says why.
+            tracing::info!(
+                peer = header.peer,
+                protocol = ?kind,
+                code = header.a,
+                reason = %String::from_utf8_lossy(message),
+                "request failed"
+            );
+        }
+        if matches!(
+            kind,
+            Pending::ByRoot | Pending::ByHead | Pending::EnvelopesByRoot
+        ) {
+            if header.a != NET_RESPONSE_SUCCESS
+                && let Some(lookup) = self.lookup.as_mut()
+            {
+                lookup.failed = true;
+            }
+            self.continue_lookup(kind);
+            return;
         }
         let Some(sync) = self.sync.as_mut() else {
             return;
         };
         match kind {
-            Pending::Status => return,
+            Pending::Status | Pending::ByRoot | Pending::ByHead | Pending::EnvelopesByRoot => {
+                return;
+            }
             Pending::Blocks => sync.blocks_done = true,
             Pending::Envelopes => sync.envelopes_done = true,
         }

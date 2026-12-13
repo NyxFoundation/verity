@@ -1,7 +1,9 @@
 //! A network of this client alone: nodes with validators, joined over the loopback
 //! interface through the real network, on the wall clock. It must finalize, and the nodes
 //! must agree on what they finalized; a node that joins late must fetch the chain and agree
-//! too.
+//! too. That node then loses four gossip blocks: the next block's parent is unknown, and it
+//! must fetch them by BeaconBlocksByRoot and BeaconBlocksByHead, their payloads by
+//! ExecutionPayloadEnvelopesByRoot, and stay at the head.
 //!
 //! Needs the minimal preset (`--features minimal`); slots are shortened so the run takes
 //! about two minutes. It is ignored by default; run it in release mode, where the node keeps
@@ -51,19 +53,22 @@ fn options(config: &Config, node: u64, bootnodes: Vec<String>) -> NodeOptions {
     }
 }
 
-fn spawn(
-    options: NodeOptions,
-    genesis: Vec<u8>,
-    stop: Arc<AtomicBool>,
-) -> (Arc<Mutex<NodeStatus>>, thread::JoinHandle<()>) {
+type Spawned = (
+    Arc<Mutex<NodeStatus>>,
+    thread::JoinHandle<()>,
+    Arc<std::sync::atomic::AtomicU64>,
+);
+
+fn spawn(options: NodeOptions, genesis: Vec<u8>, stop: Arc<AtomicBool>) -> Spawned {
     let mut node = Node::open(options, MemoryBackend::new(), &genesis, now_ms()).expect("node");
     let status = node.status_handle();
+    let loss = node.gossip_block_loss();
     let handle = thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) && !node.is_closed() {
             node.step(now_ms());
         }
     });
-    (status, handle)
+    (status, handle, loss)
 }
 
 fn read(status: &Arc<Mutex<NodeStatus>>) -> NodeStatus {
@@ -104,7 +109,7 @@ fn a_local_network_finalizes() {
     drop(all_keys);
 
     let stop = Arc::new(AtomicBool::new(false));
-    let (first, first_thread) = spawn(
+    let (first, first_thread, _) = spawn(
         options(&config, 0, Vec::new()),
         genesis.clone(),
         stop.clone(),
@@ -124,7 +129,7 @@ fn a_local_network_finalizes() {
         );
         thread::sleep(Duration::from_millis(50));
     };
-    let (second, second_thread) = spawn(
+    let (second, second_thread, _) = spawn(
         options(&config, 1, vec![address.clone()]),
         genesis.clone(),
         stop.clone(),
@@ -182,7 +187,7 @@ fn a_local_network_finalizes() {
     let mut late = options(&config, 0, vec![address]);
     late.keys = Vec::new();
     late.network_config.secret_key = [9; 32];
-    let (third, third_thread) = spawn(late, genesis, stop.clone());
+    let (third, third_thread, third_loss) = spawn(late, genesis, stop.clone());
     let (a, _) = wait_for("the late node did not catch up", &|a, _| {
         let c = read(&third);
         if std::env::var("VERITY_LOG").is_ok() {
@@ -207,6 +212,37 @@ fn a_local_network_finalizes() {
         0,
         "the late node has no validators"
     );
+
+    // The late node loses the next four gossip blocks. The block after them has a parent it
+    // lacks, a short way past its head: it fetches the parent by root, the blocks before it
+    // by head, and their payloads by root.
+    const BY_ROOT: usize = 6;
+    const ENVELOPES_BY_ROOT: usize = 8;
+    const BY_HEAD: usize = 9;
+    const OUT_OK: usize = 3;
+    let lost_from = c.head_slot;
+    third_loss.store(4, Ordering::Relaxed);
+    let (a, _) = wait_for("the late node did not fetch the lost blocks", &|a, _| {
+        let c = read(&third);
+        c.counters.rpc[BY_ROOT][OUT_OK] > 0
+            && c.counters.rpc[BY_HEAD][OUT_OK] > 0
+            && c.head_slot > lost_from + 3
+            && c.head_root == a.head_root
+    });
+    let c = read(&third);
+    println!(
+        "late node after losing four blocks: head {} (network {}), by root {:?}, by head {:?}, payloads by root {:?}",
+        c.head_slot,
+        a.head_slot,
+        c.counters.rpc[BY_ROOT],
+        c.counters.rpc[BY_HEAD],
+        c.counters.rpc[ENVELOPES_BY_ROOT]
+    );
+    assert!(c.counters.rpc[ENVELOPES_BY_ROOT][OUT_OK] > 0);
+    // The other nodes answered them.
+    let served = |status: &NodeStatus, protocol: usize| status.counters.rpc[protocol][1];
+    assert!(served(&a, BY_ROOT) + served(&read(&second), BY_ROOT) > 0);
+    assert!(served(&a, BY_HEAD) + served(&read(&second), BY_HEAD) > 0);
 
     stop.store(true, Ordering::Relaxed);
     first_thread.join().expect("first node");
