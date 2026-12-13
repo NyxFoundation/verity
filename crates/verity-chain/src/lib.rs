@@ -21,6 +21,7 @@
 pub mod error;
 pub mod execution_hash;
 pub mod fork_choice;
+pub mod forks;
 pub mod genesis;
 pub mod gossip;
 pub mod heze;

@@ -1,5 +1,5 @@
 //! consensus-specs' reference tests of the PQ state transition: `operations`,
-//! `epoch_processing`, `rewards`, `sanity`, `finality` and `fork`.
+//! `epoch_processing`, `rewards`, `sanity`, `finality`, `fork` and `transition`.
 //!
 //! See `common` for how the vectors are found. A handler directory a runner does not know
 //! fails the run, so an operation added upstream cannot go untested.
@@ -7,7 +7,11 @@
 mod common;
 
 use common::{Case, run};
-use verity_chain::{Context, Error, state_transition::*};
+use verity_chain::{
+    Context, Error,
+    forks::{self, AnySignedBlock, AnyState, ForkName},
+    state_transition::*,
+};
 use verity_types::{
     BeaconState, SignedBeaconBlock, heze,
     ssz::{List, container},
@@ -305,6 +309,61 @@ fn fork() {
             Ok(())
         } else {
             Err(first_difference(&post, &expected))
+        }
+    });
+}
+
+/// Blocks across the fork: Heze up to `fork_block`, PQ after it, over a Heze `pre`.
+#[test]
+fn transition() {
+    run("transition", |case| {
+        let meta = case.meta();
+        if meta.get("post_fork").map(String::as_str) != Some("pq") {
+            return Err(format!("post_fork is {:?}", meta.get("post_fork")));
+        }
+        // The specification's transition tests run with every earlier fork at genesis and
+        // the fork under test at `fork_epoch`.
+        let mut config = case.config()?;
+        config.altair_fork_epoch = 0;
+        config.bellatrix_fork_epoch = 0;
+        config.capella_fork_epoch = 0;
+        config.deneb_fork_epoch = 0;
+        config.electra_fork_epoch = 0;
+        config.fulu_fork_epoch = 0;
+        config.gloas_fork_epoch = 0;
+        config.heze_fork_epoch = 0;
+        config.pq_fork_epoch = case
+            .meta_u64("fork_epoch")
+            .ok_or("meta has no fork_epoch")?;
+        let ctx = Context::new(&config, case.xmss()).with_bls(case.bls());
+        let count = case
+            .meta_u64("blocks_count")
+            .ok_or("meta has no blocks_count")?;
+        let fork_block = case.meta_u64("fork_block");
+        let mut state = AnyState::Heze(Box::new(case.ssz("pre")?));
+        let mut outcome = Ok(());
+        for i in 0..count {
+            let fork = if fork_block.is_some_and(|fork_block| i <= fork_block) {
+                ForkName::Heze
+            } else {
+                ForkName::Pq
+            };
+            let block = AnySignedBlock::decode(fork, &case.bytes(&format!("blocks_{i}"))?)
+                .map_err(|e| format!("blocks_{i}: {e}"))?;
+            outcome = forks::state_transition(ctx, &mut state, &block, true);
+            if outcome.is_err() {
+                break;
+            }
+        }
+        match (case.ssz_opt::<BeaconState>("post")?, outcome) {
+            (Some(expected), Ok(())) => match state {
+                AnyState::Pq(state) if *state == expected => Ok(()),
+                AnyState::Pq(state) => Err(first_difference(&state, &expected)),
+                AnyState::Heze(_) => Err("the state was not upgraded".into()),
+            },
+            (Some(_), Err(error)) => Err(format!("a valid input was refused: {error}")),
+            (None, Ok(())) => Err("an invalid input was accepted".into()),
+            (None, Err(_)) => Ok(()),
         }
     });
 }
