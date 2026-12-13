@@ -15,12 +15,23 @@ This repository is a **monorepo**, not a docs-only repo: the Rust implementation
 Verity was moved from lean-spec to **pq-orbit**: `ethereum/consensus-specs`, branch
 `pq-orbit`, pinned at `db79612ac83480ac57630f7dd2828418689a12c7` (the pin lives in
 `tools/pq-orbit/consensus-specs.rev`). PQ is a beacon-chain fork on top of Heze that replaces
-BLS with leanXMSS and does not aggregate. Every crate is ported and a workspace member; the
+BLS with leanXMSS and does not aggregate. The client runs **Heze and PQ** and upgrades from one
+to the other at `PQ_FORK_EPOCH` as it runs (2026-12-14); earlier forks are not implemented, so
+a chain starts from a Heze or PQ genesis. Every crate is ported and a workspace member; the
 lean-spec code was replaced in place. **Every section below this one describes the lean-spec
 client and is history**: the leanSig / Plonky3 pins, the leanSpec fixtures, lean-quickstart
 interop and the `/lean/v0` API are gone from the code, and of the Kani harnesses only the three
-over the wire helpers (`verity-p2p/src/wire/`) remain, not re-run since the port. `docs/` still describes
-the lean-spec node, and `Dockerfile` / `docker.yml` have not been built since the port.
+over the wire helpers (`verity-p2p/src/wire/`) remain, not re-run since the port. The published
+`docs/src/` pages describe the pq-orbit client; the records under `docs/design/` are marked as
+lean-spec history. `Dockerfile` / `docker.yml` have not been built since the port.
+
+- **Two forks, one code base.** The functions Heze and PQ share are written once under
+  `verity-chain/src/common/` and mounted twice with `#[path]`, once per fork's containers
+  (`heze/` and the crate root). `forks.rs` holds the `Any*` enums and `process_slots` with the
+  upgrade. The fork choice boundary carries a fork code (`FC_FORK_HEZE`, `FC_FORK_PQ`); the
+  network subscribes to the next fork's topics two epochs ahead, enters it at the fork slot and
+  leaves the old topics two epochs after. `tests/upgrade.rs` (opt-in, like `local_network`)
+  starts in Heze and finalizes across the upgrade, with a follower restarted after it.
 
 - **SSZ is asm-ssz** (`bitminetech/asm-ssz` at `17375d1`), vendored byte-identical under
   `crates/verity-ssz/vendor/` (`SHA256SUMS` is checked in CI) and assembled by that crate's
@@ -30,9 +41,25 @@ the lean-spec node, and `Dockerfile` / `docker.yml` have not been built since th
   layout byte-equal to the one asm-ssz itself produces when decoding.
 - **One SSZ rule is checked in Rust, not in asm-ssz:** the declared `LIMIT` of a progressive
   list or bit list (ssz-specs 0.2.0, which pq-orbit uses; asm-ssz at this commit follows 0.1.0).
-- **`hash_tree_root` re-lays-out and re-hashes the whole value on every call.** There is no
-  cached tree. Fine at the minimal preset; a mainnet `BeaconState` needs caching, designed
-  around asm-ssz. Not done.
+- **A `BeaconState`'s root is cached; every other `hash_tree_root` is computed whole.**
+  `verity-chain/src/state_root.rs` keeps the trees of the large state fields (block and state
+  roots, validators, balances, randao mixes, slashings, participation, inactivity scores) and
+  rehashes only the elements that changed, with asm-ssz for each element and for the small
+  fields. Its tests compare it with asm-ssz's whole-value root. Shufflings are memoized
+  (`compute_shuffled_permutation`, 16 kept) and the balance-weighted selection shuffles per
+  index, as the specification does. At 1,000,000 validators (mainnet preset, M4,
+  `examples/state_scale.rs`): first root 6.2 s, then a slot 12 ms, an epoch boundary 1.4 s.
+  Above `ATTESTING_SET_LIMIT` validators, the genesis core is the `CORE_SIZE` best by
+  `get_core_rank` (the specification's helper assumes it fits; Verity's decision).
+- **leanXMSS costs 12.3 µs a verification** (Keccak, n=18, w=2, 72 chains, height 32, 1,894-byte
+  signatures; one parameter set at both presets). 1,024 distinct signatures, the most a block
+  carries: 12.6 ms on one thread (`verity-crypto/examples/xmss_time.rs`). Verification stays
+  serial.
+- **The largest mainnet block is 3.70 MiB** (`verity-node/tests/large_block.rs`): within the
+  10 MiB `MAX_PAYLOAD_SIZE`, over gossip and req/resp and through RocksDB. A range sync batch
+  whose answers outgrow `MAX_SYNC_BATCH_BYTES` is asked again with half the slots.
+- **libp2p 0.57, discv5 0.12, enr 0.14** (2026-12-14): cargo-deny's advisories are clear and
+  `deny.toml` ignores none.
 - **Hashing is asm-crypto** (`bitminetech/asm-crypto`, vendored once under
   `crates/verity-crypto/vendor/`; `verity-ssz` links that copy). leanXMSS and the VRF tree come
   from leanVM's `lean-pq` (git rev in `Cargo.toml`, the release the specification's Python pins);
@@ -113,9 +140,13 @@ the lean-spec node, and `Dockerfile` / `docker.yml` have not been built since th
   - The network pings each peer every 15 s and asks for its MetaData when the sequence number
     is new; `/eth/v1/node/identity`, `/eth/v1/node/peers`, `/eth/v1/beacon/genesis` and the
     `verity_rpc_total` / `verity_gossip_messages_total` metrics exist for these tests.
+- **A gossip block with an unknown parent** within 32 slots of the head is fetched by
+  `BeaconBlocksByRoot`, then `BeaconBlocksByHead` for the rest of the gap, then
+  `ExecutionPayloadEnvelopesByRoot`; further behind, range sync. A failed request is logged
+  with its protocol, code and reason (`request failed`).
 - **Not implemented**: data column and blob gossip, req/resp and custody (PeerDAS); the
   builder role; weak subjectivity sync; most of the Beacon API; slashing inclusion in
-  proposals; fork transitions on the wire (the fork digest is fixed at start).
+  proposals; Heze's sync committee and aggregator duties; forks before Heze.
 
 ## Implementation decisions (2026-07-22, pre-scaffold)
 

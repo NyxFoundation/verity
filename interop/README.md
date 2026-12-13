@@ -7,6 +7,7 @@ non-zero when a stage failed.
 ```bash
 python3 interop/verity/run.py   # Part 1: Verity with Verity, stages V1 to V7
 python3 interop/prysm/run.py    # Part 2: Verity with Prysm's pq-orbit branch
+python3 interop/verity/mainnet.py  # Verity alone at the mainnet preset, 12 s slots
 ```
 
 ## What is needed
@@ -40,6 +41,15 @@ Networks of the minimal preset with 2-second slots and 16 validators, made by
 
 `ONLY=v1 python3 interop/verity/run.py` runs the discovery stages alone. `VERITY_LOG`
 sets the nodes' log filter (default `info`).
+
+## The mainnet preset: `interop/verity/mainnet.py`
+
+Two validating nodes (64 validators) and a follower at the mainnet preset, built into
+`target/mainnet` so the minimal build is left alone, on ports 19500-19529. It passes when all
+three agree on a finalized checkpoint at epoch 2 or later, and stops the nodes. The
+specification justifies nothing before the boundary after epoch 2, so that takes four epochs:
+26 minutes on 2026-12-14 (finalized epoch 2 at slot 128 on every node). See
+`NOTES-for-prysm.md` under `prysm/` for what stands between Verity and Prysm.
 
 ## Part 2: `interop/prysm/run.py`
 
