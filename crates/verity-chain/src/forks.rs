@@ -170,11 +170,7 @@ impl AnySignedBlock {
 pub fn process_slots(ctx: Context<'_>, state: &mut AnyState, slot: Slot) -> Result<()> {
     ensure!(state.slot() < slot);
     if let AnyState::Heze(heze_state) = state {
-        let fork_slot = ctx
-            .config
-            .pq_fork_epoch
-            .checked_mul(SLOTS_PER_EPOCH)
-            .unwrap_or(u64::MAX);
+        let fork_slot = ctx.config.pq_fork_epoch.saturating_mul(SLOTS_PER_EPOCH);
         if slot < fork_slot {
             return heze_chain::process_slots(ctx, heze_state, slot);
         }
