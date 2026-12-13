@@ -25,6 +25,7 @@ pub mod forks;
 pub mod genesis;
 pub mod gossip;
 pub mod heze;
+mod state_root;
 pub mod state_transition;
 pub mod validator;
 

@@ -6,7 +6,8 @@
 // A value one fork copies is one the other must clone.
 #![allow(unused_imports, clippy::clone_on_copy)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use verity_types::{
     preset::*,
@@ -107,7 +108,12 @@ pub fn sha256(data: &[u8]) -> Bytes32 {
     ByteVector(verity_crypto::hash(data))
 }
 
+/// A state's root comes from the trees kept of the states hashed before it
+/// ([`crate::state_root`]); it is the root asm-ssz computes of the whole state.
 pub fn hash_tree_root<T: Ssz>(object: &T) -> Result<Root> {
+    if let Some(root) = crate::state_root::cached(object) {
+        return Ok(ByteVector(root?));
+    }
     Ok(ByteVector(ssz::hash_tree_root(object)?))
 }
 
@@ -207,7 +213,39 @@ pub fn is_attestation_same_slot(state: &BeaconState, data: &AttestationData) -> 
 // ------------------------------------------------------------------------------------- misc
 
 /// The whole shuffling of `index_count` positions: entry `i` is `compute_shuffled_index(i)`.
-pub fn compute_shuffled_permutation(index_count: u64, seed: &Bytes32) -> Result<Vec<u64>> {
+///
+/// A pure function of its two arguments, so the last few results are kept and handed out
+/// again: every committee of an epoch is a slice of one shuffling, and without this each
+/// committee lookup shuffles the whole active set again (90 rounds over a million indices
+/// at mainnet scale). A kept result is the one the computation returns, whichever call
+/// computed it first.
+pub fn compute_shuffled_permutation(index_count: u64, seed: &Bytes32) -> Result<Arc<Vec<u64>>> {
+    /// Shufflings kept: the attester, PTC and orbit seeds of a few epochs.
+    const KEPT: usize = 16;
+    /// `(index_count, seed, permutation)`, oldest first.
+    type Kept = VecDeque<(u64, Bytes32, Arc<Vec<u64>>)>;
+    static KEPT_SHUFFLINGS: Mutex<Kept> = Mutex::new(VecDeque::new());
+    let lookup = |kept: &Kept| {
+        kept.iter()
+            .find(|(count, kept_seed, _)| *count == index_count && kept_seed == seed)
+            .map(|(_, _, permutation)| permutation.clone())
+    };
+    if let Some(found) = lookup(&KEPT_SHUFFLINGS.lock().unwrap_or_else(|e| e.into_inner())) {
+        return Ok(found);
+    }
+    let permutation = Arc::new(shuffle(index_count, seed)?);
+    let mut kept = KEPT_SHUFFLINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if lookup(&kept).is_none() {
+        if kept.len() == KEPT {
+            kept.pop_front();
+        }
+        kept.push_back((index_count, *seed, permutation.clone()));
+    }
+    Ok(permutation)
+}
+
+/// [`compute_shuffled_permutation`], computed.
+fn shuffle(index_count: u64, seed: &Bytes32) -> Result<Vec<u64>> {
     // Swap or not (https://link.springer.com/content/pdf/10.1007%2F978-3-642-32009-5_1.pdf)
     // See the 'generalized domain' algorithm on page 3
     let count = usize::try_from(index_count).map_err(|_| Error::Index)?;
@@ -243,7 +281,29 @@ pub fn compute_shuffled_permutation(index_count: u64, seed: &Bytes32) -> Result<
 
 pub fn compute_shuffled_index(index: u64, index_count: u64, seed: &Bytes32) -> Result<u64> {
     ensure!(index < index_count);
-    Ok(compute_shuffled_permutation(index_count, seed)?[index as usize])
+    // Swap or not (https://link.springer.com/content/pdf/10.1007%2F978-3-642-32009-5_1.pdf)
+    // See the 'generalized domain' algorithm on page 3
+    let mut index = index;
+    for current_round in 0..SHUFFLE_ROUND_COUNT {
+        let round_bytes = [current_round as u8];
+        let pivot = rem(
+            bytes_to_uint64(&sha256(&concat(&[&seed.0, &round_bytes])).0[..8]),
+            index_count,
+        )?;
+        let flip = (pivot + index_count - index) % index_count;
+        let position = index.max(flip);
+        let source = sha256(&concat(&[
+            &seed.0,
+            &round_bytes,
+            &((position / 256) as u32).to_le_bytes(),
+        ]));
+        let byte_val = source.0[((position % 256) / 8) as usize];
+        let bit = (byte_val >> (position % 8)) % 2;
+        if bit == 1 {
+            index = flip;
+        }
+    }
+    Ok(index)
 }
 
 pub fn compute_committee(
@@ -811,4 +871,25 @@ pub fn set_or_append_list<T>(list: &mut Vec<T>, index: u64, value: T) -> Result<
         *at_mut(list, index)? = value;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod shuffle_tests {
+    use super::*;
+
+    /// The per-index shuffle and the whole permutation are one function.
+    #[test]
+    fn the_index_and_the_permutation_agree() {
+        for (count, seed) in [(1u64, 0u8), (2, 1), (7, 2), (256, 3), (257, 4), (1000, 5)] {
+            let seed = ByteVector([seed; 32]);
+            let permutation = compute_shuffled_permutation(count, &seed).expect("permutation");
+            for index in 0..count {
+                assert_eq!(
+                    compute_shuffled_index(index, count, &seed).expect("index"),
+                    permutation[index as usize],
+                    "index {index} of {count}"
+                );
+            }
+        }
+    }
 }

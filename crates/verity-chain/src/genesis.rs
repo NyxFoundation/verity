@@ -159,7 +159,7 @@ pub fn create_genesis_state(
     state.current_epoch_participation = vec![0u8; registry.len()].into();
     state.inactivity_scores = vec![0u64; registry.len()].into();
     // Every validator active at genesis is in the core of the first two epochs
-    let core: Vec<u64> = registry
+    let mut core: Vec<u64> = registry
         .iter()
         .enumerate()
         .filter(|(_, validator)| validator.activation_epoch == GENESIS_EPOCH)
@@ -169,6 +169,22 @@ pub fn create_genesis_state(
         return Err(Error::Assert("a genesis state has an active validator"));
     }
     state.validators = registry.into();
+    // Not the helper's: past `ATTESTING_SET_LIMIT` "every validator active at genesis" is no
+    // valid core. There the core is what `compute_core_indices_and_update_churn` makes its
+    // target, the top `CORE_SIZE` by `get_core_rank`, in rank order as that function returns
+    // it. Below the limit, the helper's core.
+    if core.len() as u64 > ATTESTING_SET_LIMIT {
+        let mut ranked = core
+            .iter()
+            .map(|index| Ok((get_core_rank(&state, GENESIS_EPOCH, *index)?, *index)))
+            .collect::<Result<Vec<_>>>()?;
+        ranked.sort_unstable();
+        core = ranked
+            .into_iter()
+            .take(ctx.config.core_size as usize)
+            .map(|(_, index)| index)
+            .collect();
+    }
     for epoch in [GENESIS_EPOCH, GENESIS_EPOCH + 1] {
         *at_mut(
             state.attesting_sets.as_mut_slice(),

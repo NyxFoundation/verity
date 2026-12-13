@@ -193,15 +193,8 @@ pub fn compute_balance_weighted_selection(
     const MAX_RANDOM_VALUE: u64 = (1 << 16) - 1;
     let total = indices.len() as u64;
     ensure!(total > 0);
-    let effective_balances = indices
-        .iter()
-        .map(|index| Ok(at(&state.validators, *index)?.effective_balance))
-        .collect::<Result<Vec<_>>>()?;
-    let permutation = if shuffle_indices {
-        Some(compute_shuffled_permutation(total, seed)?)
-    } else {
-        None
-    };
+    // Each draw shuffles only the index it visits, as the specification does: a selection
+    // visits a few indices of the whole set, so shuffling the whole set is the dearer way.
     let mut selected = Vec::new();
     let mut i = 0u64;
     let mut random_bytes = Bytes32::ZERO;
@@ -210,15 +203,19 @@ pub fn compute_balance_weighted_selection(
         if offset == 0 {
             random_bytes = sha256(&concat(&[&seed.0, &uint_to_bytes(i / 16)]));
         }
-        let mut next_index = (i % total) as usize;
-        if let Some(permutation) = &permutation {
-            next_index = permutation[next_index] as usize;
+        let mut next_index = i % total;
+        if shuffle_indices {
+            next_index = compute_shuffled_index(next_index, total, seed)?;
         }
-        let weight = mul(effective_balances[next_index], MAX_RANDOM_VALUE)?;
+        let candidate = *at(indices, next_index)?;
+        let weight = mul(
+            at(&state.validators, candidate)?.effective_balance,
+            MAX_RANDOM_VALUE,
+        )?;
         let random_value = bytes_to_uint64(&random_bytes.0[offset..offset + 2]);
         let threshold = mul(MAX_EFFECTIVE_BALANCE_PQ, random_value)?;
         if weight >= threshold {
-            selected.push(indices[next_index]);
+            selected.push(candidate);
         }
         i = add(i, 1)?;
     }
