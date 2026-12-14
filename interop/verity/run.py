@@ -311,13 +311,16 @@ def main():
     # V2: every protocol was asked and answered, in both directions.
     totals = {}
     failures = 0
+    failed_by = {}
     for one in running:
         for name, value in one.metrics().items():
             if name.startswith("verity_rpc_total"):
                 totals[name[len("verity_rpc_total"):]] = totals.get(
                     name[len("verity_rpc_total"):], 0) + value
-                if 'result="failed"' in name:
+                if 'result="failed"' in name and value:
                     failures += value
+                    labels = name[len("verity_rpc_total"):]
+                    failed_by[labels] = failed_by.get(labels, 0) + value
     # A node that said goodbye stopped, and its counters with it: its log still says so.
     for direction, message in (("out", "goodbye sent"), ("in", "goodbye received")):
         totals['{direction="%s",protocol="goodbye",result="ok"}' % direction] = sum(
@@ -336,6 +339,9 @@ def main():
         for protocol in wanted)
     report.add("V2", not missing,
                f"answered in/out across the nodes: {summary}; failed exchanges {failures:.0f}"
+               + (" (" + ", ".join(f"{labels} {count:.0f}"
+                                   for labels, count in sorted(failed_by.items())) + ")"
+                  if failed_by else "")
                + (f"; never seen: {missing}" if missing else ""))
 
     measure(report, running, validating, samples, quiet)
