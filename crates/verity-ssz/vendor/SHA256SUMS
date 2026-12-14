@@ -1,0 +1,7 @@
+a6b1a488278ee4065c526884a9cb8a85bdb65c740d8fbe4d9fbf71cabc625120  ./asm-ssz/LICENSE
+2fe1081578ca5140c996aaea0057528029ad9f4536a42994ef42609e8487047d  ./asm-ssz/asm/core/arm64/ssz.s
+bf19799b50f18fdf558b22ec954dd40278f461337bb6e948eae3044785042beb  ./asm-ssz/asm/core/x86_64/ssz.s
+8b1f8c5aa494a9d8032d0a8d7e35ac05feff455fd0ae58c652fba189d1967690  ./asm-ssz/include/ssz.inc
+f695e389bf8358d66a806518f23387ef6ec5b8221086dd4ccccfc6b913889b0d  ./asm-ssz/include/ssz_zero_hashes.inc
+8b2c8aa1088bec0178520bdcbbc59d500d674f309fa7aa43018945e38ea2760d  ./asm-ssz/platform/linux/platform.inc
+0986616b5e1b0fb189a63334ea2c59e1e071659b286d46f1d844f3ad1cfa666a  ./asm-ssz/platform/macos/platform.inc

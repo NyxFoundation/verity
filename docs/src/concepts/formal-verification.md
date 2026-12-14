@@ -1,6 +1,6 @@
 ---
 title: Formal Verification
-last_updated: 2026-08-26
+last_updated: 2026-12-14
 tags:
   - formal-verification
   - lean4
@@ -31,6 +31,24 @@ what carries fidelity at each link:
 | Proof | The proposition catalog: theorems about the model | **Machine-checked** by the Lean 4 kernel; `sorry`-free |
 | Artifact | Verity Consensus: the compiled, exported subset of the model (Lean C backend → static library → C ABI) | **Trusted** — the C backend and linking sit outside every proof (see [the trust base](#the-trust-base)) |
 | Runtime | The Rust shell around the artifact | **Checked, not proven** — the panic-free bar plus the [model-checking strategy](https://github.com/NyxFoundation/verity/blob/main/docs/design/model-check.md) |
+
+## Where the running client stands
+
+The chain above was laid out against leanSpec, and formal-leanSpec models leanSpec. The Rust
+runtime has since moved to the pq-orbit fork of the consensus specifications
+([`ethereum/consensus-specs`, branch `pq-orbit`](https://github.com/ethereum/consensus-specs/tree/pq-orbit)),
+and the model has not followed. Today, therefore:
+
+- **Nothing the client runs is proven.** The export set is empty; every function runs as
+  native Rust transcribed from the specification.
+- **The evidence is the specification's own tests.** Its reference tests — generated from the
+  pinned commit, never downloaded — pass for the state transition, fork choice, gossip
+  validation and SSZ of both Heze and PQ, at the minimal preset; the counts are in the
+  repository's `CLAUDE.md`. Networks of this client finalize, across the Heze → PQ upgrade too.
+- **The bounded proofs are few.** Of the Kani harnesses written for the leanSpec client, the
+  three over the wire helpers remain, and they have not been re-run since the port.
+
+What follows describes the method, which is unchanged; its application to pq-orbit is ahead.
 
 ## One model, two roles
 

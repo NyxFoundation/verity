@@ -1,6 +1,6 @@
 [package]
 name = "verity-validator"
-description = "Validator duties: block and vote production, XMSS signing, key preparation, and attestation aggregation."
+description = "The honest validator's duties in PQ: proposing, attesting and payload timeliness votes, with the keys and the record of used XMSS leaves."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,23 +9,13 @@ repository.workspace = true
 authors.workspace = true
 publish = false
 
-# Duties only. This crate decides *when* a signature should exist and produces it; it does not
-# decide whether one is valid (`verity-chain`), how it reaches a peer (`verity-p2p`), or what
-# is written down (`verity-db`). Its products leave over a channel the wiring owns, so it takes
-# no dependency on the node it runs inside.
-#
-# `libssz` is here for the two directions the store's uninterpreted signature bytes have to be
-# read in: a pooled attestation signature arrives as bytes and an aggregate proof leaves as
-# them. `verity-metrics` is the leanMetrics contract, a leaf with no view of the chain: the
-# signing, proving and block-building timings the contract asks for are only measurable here,
-# where the work runs, so this crate records them into the handle the node gives it.
+[features]
+minimal = ["verity-types/minimal", "verity-chain/minimal"]
+
 [dependencies]
-libssz.workspace = true
-tokio.workspace = true
-tracing.workspace = true
+hex.workspace = true
 verity-chain.workspace = true
 verity-crypto.workspace = true
-verity-metrics.workspace = true
 verity-types.workspace = true
 
 [lints]

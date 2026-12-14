@@ -4,11 +4,161 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project state
 
-Verity is a formally verified Ethereum consensus client to be written in **Lean 4**, by Nyx Foundation. The project is **pre-implementation**: there is no Lean or Rust source yet. The only working component today is the **mdBook documentation site** under `docs/`. Most pages in `docs/src/` are intentional placeholders that list "Planned topics" — treat them as a content roadmap, not finished docs.
+Verity is a formally verified Ethereum consensus client by Nyx Foundation, with a Rust runtime under `crates/` and an **mdBook documentation site** under `docs/`. The Rust side was ported from lean-spec to pq-orbit — read **pq-orbit port** below first; it overrides what the older sections say about the code. Most pages in `docs/src/` are intentional placeholders that list "Planned topics" — treat them as a content roadmap, not finished docs.
 
 The intended architecture (per the docs and README references) targets the [Lean Consensus specification](https://github.com/leanEthereum/leanSpec) and the [lean roadmap](https://leanroadmap.org/), including post-quantum signatures, with the verified Lean core compiled via Lean's C backend into a static library and consumed by the Rust runtime over a C ABI (no Aeneas). The Lean side already exists: [NyxFoundation/formal-leanSpec](https://github.com/NyxFoundation/formal-leanSpec) holds the Lean 4 model and its proposition catalog, and Verity Consensus is defined as that model's compiled, exported subset (see `docs/src/concepts/formal-verification.md`). The Rust runtime is not implemented yet — verify against actual code before treating any of it as present.
 
 This repository is a **monorepo**, not a docs-only repo: the Rust implementation will live here alongside `docs/`.
+
+## pq-orbit port (2026-12-13, branch `pq-orbit`)
+
+Verity was moved from lean-spec to **pq-orbit**: `ethereum/consensus-specs`, branch
+`pq-orbit`, pinned at `db79612ac83480ac57630f7dd2828418689a12c7` (the pin lives in
+`tools/pq-orbit/consensus-specs.rev`). PQ is a beacon-chain fork on top of Heze that replaces
+BLS with leanXMSS and does not aggregate. The client runs **Heze and PQ** and upgrades from one
+to the other at `PQ_FORK_EPOCH` as it runs (2026-12-14); earlier forks are not implemented, so
+a chain starts from a Heze or PQ genesis. Every crate is ported and a workspace member; the
+lean-spec code was replaced in place. **Every section below this one describes the lean-spec
+client and is history**: the leanSig / Plonky3 pins, the leanSpec fixtures, lean-quickstart
+interop and the `/lean/v0` API are gone from the code, and of the Kani harnesses only the three
+over the wire helpers (`verity-p2p/src/wire/`) remain, not re-run since the port. The published
+`docs/src/` pages describe the pq-orbit client; the records under `docs/design/` are marked as
+lean-spec history. `Dockerfile` / `docker.yml` have not been built since the port.
+
+- **Two forks, one code base.** The functions Heze and PQ share are written once under
+  `verity-chain/src/common/` and mounted twice with `#[path]`, once per fork's containers
+  (`heze/` and the crate root). `forks.rs` holds the `Any*` enums and `process_slots` with the
+  upgrade. The fork choice boundary carries a fork code (`FC_FORK_HEZE`, `FC_FORK_PQ`); the
+  network subscribes to the next fork's topics two epochs ahead, enters it at the fork slot and
+  leaves the old topics two epochs after. `tests/upgrade.rs` (opt-in, like `local_network`)
+  starts in Heze and finalizes across the upgrade, with a follower restarted after it.
+
+- **SSZ is asm-ssz** (`bitminetech/asm-ssz` at `17375d1`), vendored byte-identical under
+  `crates/verity-ssz/vendor/` (`SHA256SUMS` is checked in CI) and assembled by that crate's
+  `build.rs` with the C compiler. `verity-ssz` is the only crate that calls it. asm-ssz is
+  descriptor-driven and reads values in its own `Value` layout; it checks neither, so
+  `verity-ssz` builds both, and `tests/layout.rs` plus the `ssz_static` runner hold the Rust
+  layout byte-equal to the one asm-ssz itself produces when decoding.
+- **One SSZ rule is checked in Rust, not in asm-ssz:** the declared `LIMIT` of a progressive
+  list or bit list (ssz-specs 0.2.0, which pq-orbit uses; asm-ssz at this commit follows 0.1.0).
+- **A `BeaconState`'s root is cached; every other `hash_tree_root` is computed whole.**
+  `verity-chain/src/state_root.rs` keeps the trees of the large state fields (block and state
+  roots, validators, balances, randao mixes, slashings, participation, inactivity scores) and
+  rehashes only the elements that changed, with asm-ssz for each element and for the small
+  fields. Its tests compare it with asm-ssz's whole-value root. Shufflings are memoized
+  (`compute_shuffled_permutation`, 16 kept) and the balance-weighted selection shuffles per
+  index, as the specification does. At 1,000,000 validators (mainnet preset, M4,
+  `examples/state_scale.rs`): first root 6.2 s, then a slot 12 ms, an epoch boundary 1.4 s.
+  Above `ATTESTING_SET_LIMIT` validators, the genesis core is the `CORE_SIZE` best by
+  `get_core_rank` (the specification's helper assumes it fits; Verity's decision).
+- **leanXMSS costs 12.3 µs a verification** (Keccak, n=18, w=2, 72 chains, height 32, 1,894-byte
+  signatures; one parameter set at both presets). 1,024 distinct signatures, the most a block
+  carries: 12.6 ms on one thread (`verity-crypto/examples/xmss_time.rs`). Verification stays
+  serial.
+- **The largest mainnet block is 3.70 MiB** (`verity-node/tests/large_block.rs`): within the
+  10 MiB `MAX_PAYLOAD_SIZE`, over gossip and req/resp and through RocksDB. A range sync batch
+  whose answers outgrow `MAX_SYNC_BATCH_BYTES` is asked again with half the slots.
+- **libp2p 0.57, discv5 0.12, enr 0.14** (2026-12-14): cargo-deny's advisories are clear and
+  `deny.toml` ignores none.
+- **Hashing is asm-crypto** (`bitminetech/asm-crypto`, vendored once under
+  `crates/verity-crypto/vendor/`; `verity-ssz` links that copy). leanXMSS and the VRF tree come
+  from leanVM's `lean-pq` (git rev in `Cargo.toml`, the release the specification's Python pins);
+  nothing here implements them. KZG cell proofs are asm-crypto's too, over the specification's
+  trusted setup (`verity-crypto/src/kzg.rs`), but the node fetches no data columns, so a
+  payload whose block commits to blobs is never imported.
+- **`verity-types` is generated, not written.** `containers.rs`, `constants.rs`, `preset.rs`
+  and `config.rs` come from the specification's built Python modules via
+  `tools/pq-orbit/gen_containers.py` and `gen_spec_values.py` (run with the consensus-specs
+  checkout's `.venv` Python, then `cargo fmt`). To follow a spec bump: change the `.rev` file,
+  regenerate, re-run the reference tests. Do not hand-edit the generated files.
+- **Presets are a compile-time feature**: `mainnet` by default, `minimal` through
+  `verity-types/minimal`. It is not additive, so never use `--all-features`. The other crates'
+  `minimal` features pass it on and switch on the tests that need it; a workspace command names
+  them all (`MINIMAL` in `.github/workflows/rust.yml`), a single crate takes `--features minimal`.
+- **`verity-chain` is the specification, function for function**: `state_transition/`,
+  `fork_choice/store.rs`, `gossip.rs` (the `validate_*_gossip` rules), `validator.rs` (the
+  honest validator's functions), `genesis.rs`. Change it only to follow the specification.
+- **Two boundaries are the replaceable parts.** `ForkChoice`
+  (`verity-chain/src/fork_choice/boundary.rs`) and `Network` (`verity-p2p/src/boundary.rs`):
+  bytes, fixed-width integers and status codes only, no async, no trait objects or ownership
+  across them, no I/O inside fork choice. The node calls nothing else of either. The Rust
+  implementations are the default; `--fork-choice goldilocks-asm` / `--network p2p-asm` are
+  accepted and refused at start, because NyxFoundation/goldilocks-asm and NyxFoundation/p2p-asm
+  are not linked (and are not yet whole implementations). Each boundary has one differential
+  entry point (`boundary::differential`).
+- **The node is one thread** (`verity-node/src/node.rs`): it owns fork choice, the store, the
+  network handle, the execution engine and the duties, and takes one event at a time. Nothing
+  unvalidated is applied or forwarded: gossip gets its verdict from `validate_gossip`, and a
+  payload is imported only when the execution engine answers `VALID`.
+- **A block's attestations must be given to fork choice after `on_block`**
+  (`Node::apply_block`), on import and on replay alike. Without them the store lacks the
+  checkpoint state of a checkpoint that only blocks justified, `get_head` fails, and every
+  later block is refused. Found the hard way, twice.
+- **No execution client implements the PQ fork.** `--dev-execution` selects `DevEngine`, which
+  executes nothing and accepts exactly the transaction-less payloads it could have built; a
+  network of it proves consensus only. `EngineApi` (JSON-RPC, JWT) is written from the
+  containers and has never met a peer. One of the two must be named; there is no default.
+- **Genesis is this client's own.** The specification defines no PQ genesis, so
+  `verity testnet` builds the state of the specification's test helper, every fork at epoch 0,
+  with XMSS and VRF keys *pruned* to a range (a full key hashes `2^32` leaves). A pruned key's
+  public key is not the full key's. Used leaves and signed slots are recorded in the database,
+  synced, before a signature is made.
+- **Reference tests are generated, not downloaded.** `tools/pq-orbit/reftests.sh WORK_DIR all`
+  generates every runner at `minimal` (about half an hour; needs `uv` >= 0.13.4) and
+  `ssz_static` at `mainnet`; without `all`, `ssz_static` only. The generator's own suite has
+  four failing tests at the pinned commit (phase0 fast_confirmation), so its exit status is
+  printed, not passed on. Run with
+  `VERITY_PQ_REFTESTS=WORK_DIR/consensus-specs/reftests cargo test ...`; without the variable
+  the reference tests skip. Result at the port (minimal): ssz_static 7,607 cases, operations
+  443, epoch_processing 175, sanity 82, rewards 46, fork 38, finality 5, fork_choice 99
+  (6 not run: they begin in Heze), networking 236 (19 not run: data columns), 0 failed. The
+  `transition` and `fast_confirmation` runners have no runner here.
+  **At the mainnet preset** (2026-12-14; generate with `make test reftests=true fork=pq
+  preset=mainnet k="not fast_confirmation"` in the checkout, about 50 min for PQ and 90 for
+  Heze; the generator's own suite fails 5 tests at mainnet, whose vectors are simply not
+  written): pq fork_choice 63, operations 391, epoch_processing 165, sanity 66, rewards 46,
+  fork 36, transition 7, finality 5, networking 236; heze fork_choice 55, operations 470,
+  epoch_processing 160, sanity 93, rewards 46, random 16, finality 5, networking 322;
+  ssz_static 403; 0 failed.
+- **The local network test is opt-in**:
+  `cargo test -p verity-node --features minimal --release --test local_network -- --ignored`
+  runs two validating nodes and a late joiner on the wall clock for about two minutes; a debug
+  build cannot keep up with its slots. By hand: `verity testnet --dir D ...` then one
+  `verity run --config D/config.yaml --genesis D/genesis.ssz --datadir ... --validator-keys
+  D/nodeN/keys --node-key D/nodeN/node.key --dev-execution [--bootnode <multiaddr>]` per node.
+- **`interop/` holds the network tests** (`interop/README.md`): `python3 interop/verity/run.py`
+  (Verity alone: discovery over QUIC and over TCP, req/resp, finality, sync, restart, invalid
+  gossip, measurements; about three minutes) and `python3 interop/prysm/run.py` (Prysm's
+  `pq-orbit` at a pinned commit, fetched and built by the script). Neither is in CI. Facts they
+  turned up:
+  - **Every libp2p dial leaves from a new port** (`allocate_new_port`, `verity-p2p/src/rust.rs`).
+    rust-libp2p's TCP otherwise dials from the listening port, and a node restarted after a
+    kill asks for the connection its last run left in TIME_WAIT: "address in use" for about
+    half a minute, no TCP peer meanwhile.
+  - **`Status.finalized_root` is the zero root while the finalized epoch is 0** (phase0
+    p2p-interface), not the genesis block root the store holds. Prysm disconnects on the
+    latter.
+  - **Prysm at `93a26b2` shares no state with the specification**: 32-byte XMSS keys and
+    2404-byte signatures (leanVM Go v0.19.0), `Eth1Data` and deposits still in the containers,
+    PQ scheduled before Heze, `metadata/3` and no `metadata/4`, and no tool that writes a PQ
+    genesis. Only discovery, Status, Ping and Goodbye can be exchanged, and only with
+    `--interop-fork-digest` (hidden, off by default: it changes the fork digest the node names
+    and nothing it validates). Remove the switch when Prysm reads the specification's genesis.
+  - **A Status can fail on the losing half of a concurrent dial.** A node dialing a peer's
+    QUIC and TCP addresses at once keeps one connection; the peer may already have sent its
+    Status on the other, and logs `request failed ... connection lost`. Harmless: the Status
+    is asked again on the connection that stays. That is two of the three failed exchanges
+    `run.py`'s V2 reports; the network's own Ping and MetaData failures carry no reason.
+  - The network pings each peer every 15 s and asks for its MetaData when the sequence number
+    is new; `/eth/v1/node/identity`, `/eth/v1/node/peers`, `/eth/v1/beacon/genesis` and the
+    `verity_rpc_total` / `verity_gossip_messages_total` metrics exist for these tests.
+- **A gossip block with an unknown parent** within 32 slots of the head is fetched by
+  `BeaconBlocksByRoot`, then `BeaconBlocksByHead` for the rest of the gap, then
+  `ExecutionPayloadEnvelopesByRoot`; further behind, range sync. A failed request is logged
+  with its protocol, code and reason (`request failed`).
+- **Not implemented**: data column and blob gossip, req/resp and custody (PeerDAS); the
+  builder role; weak subjectivity sync; most of the Beacon API; slashing inclusion in
+  proposals; Heze's sync committee and aggregator duties; forks before Heze.
 
 ## Implementation decisions (2026-07-22, pre-scaffold)
 

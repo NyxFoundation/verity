@@ -27,7 +27,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM debian:bookworm-slim AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/NyxFoundation/verity"
-LABEL org.opencontainers.image.description="Verity, the formally verified lean consensus client"
+LABEL org.opencontainers.image.description="Verity, a consensus client for the PQ fork (pq-orbit)"
 LABEL org.opencontainers.image.licenses="MIT"
 
 # ca-certificates: checkpoint sync fetches over HTTPS.
@@ -42,5 +42,5 @@ COPY LICENSE /verity/LICENSE
 # 5052     - REST API (/lean/v0/*)
 # 5054     - Prometheus metrics (/metrics)
 # lean-quickstart runs the container with --network host and passes the actual ports.
-EXPOSE 9001/udp 5052 5054
+EXPOSE 9000/tcp 9001/udp 5052
 ENTRYPOINT ["/usr/local/bin/verity"]

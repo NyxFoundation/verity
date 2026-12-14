@@ -1,6 +1,6 @@
 [package]
 name = "verity-crypto"
-description = "Post-quantum signatures for the consensus path: XMSS sign and verify over leanSig, aggregation and aggregate-proof verification over leanVM."
+description = "The PQ fork's cryptography: SHA-256 from asm-crypto, leanXMSS signatures and the VRF tree from leanVM's lean-pq, SHAKE256, and the KZG boundary."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,31 +9,21 @@ repository.workspace = true
 authors.workspace = true
 publish = false
 
-# One capability, two suppliers. `leansig` signs and verifies for a single validator;
-# `rec_aggregation` (leanVM) aggregates and checks aggregate proofs. `leansig_wrapper` is
-# leanVM's own parameter selection, taken rather than restated so that a signature this crate
-# verifies is one leanVM can aggregate — see `scheme.rs`. `backend` is leanVM's runtime, and
-# supplies only the prover warm-up in `aggregate::init_prover`.
-#
-# The `libssz` family is here because consensus containers carry XMSS material: leanSig
-# serializes through `ethereum_ssz`, so the wire shapes are declared in `libssz` terms and
-# converted at the boundary. `serde_norway` reads one file, lean-quickstart's key manifest.
+# This crate is below `verity-ssz` (asm-ssz calls the `crypto_sha256` assembled here), so it
+# knows no container type: every function takes and returns plain byte arrays.
 [dependencies]
-backend.workspace = true
-leansig.workspace = true
-leansig_wrapper.workspace = true
-libssz.workspace = true
-libssz-derive.workspace = true
-libssz-merkle.workspace = true
-libssz-types.workspace = true
-rec_aggregation.workspace = true
-serde.workspace = true
-serde_norway.workspace = true
-verity-types.workspace = true
+lean-pq.workspace = true
+sha3.workspace = true
 
-[dev-dependencies]
-serde_json.workspace = true
-tempfile.workspace = true
+[build-dependencies]
+cc.workspace = true
+
+[features]
+# Exports `StubXmss`, the verifier that accepts every signature. It exists for one purpose:
+# consensus-specs generates most reference tests with signing switched off (`bls_setting: 2`),
+# and those vectors carry a placeholder where a signature goes. Only a test harness may enable
+# this; no crate may enable it in `[dependencies]`.
+reftest-stubs = []
 
 [lints]
 workspace = true

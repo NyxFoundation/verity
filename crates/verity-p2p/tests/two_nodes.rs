@@ -1,325 +1,244 @@
-//! Two real nodes on localhost QUIC: gossip and all three req/resp protocols, end to end.
-//!
-//! This is the crate's "does it actually network" test: two swarms, real UDP sockets on
-//! 127.0.0.1, the full stack from topic subscription through snappy framing. Everything
-//! here drives the public service API only — no reaching into the swarm.
+//! Two networks on the loopback address, driven only through the boundary: connect over QUIC
+//! and over TCP, gossip with the verdict gate, and a request with a chunked response.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use libssz::SszEncode;
-use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
-use tokio::time::{sleep, timeout};
-use verity_p2p::{
-    BlocksByRangeRequest, BlocksByRootRequest, BuildError, CommandError, ErrorCode, GossipKind,
-    Multiaddr, NetworkConfig, NetworkEvent, NetworkEvents, NetworkHandle, PublishError, Request,
-    RequestError, Response, Status, identity,
-};
-use verity_types::{Checkpoint, SignedBlock, Slot};
+use verity_p2p::{NetworkConfig, RustNetwork, boundary::*};
 
-/// One network name for the whole test; both nodes must agree or gossip is discarded.
-const NETWORK_NAME: &str = "0badf00d";
+const DIGEST: [u8; 4] = [0x50, 0x51, 0x4f, 0x52];
 
-/// Generous per-stage deadline; QUIC handshakes and gossipsub heartbeats are fast, but CI
-/// machines are not.
-const STAGE_TIMEOUT: Duration = Duration::from_secs(30);
-
-fn node_config() -> NetworkConfig {
-    NetworkConfig::new(
-        identity::Keypair::generate_secp256k1(),
-        "/ip4/127.0.0.1/udp/0/quic-v1".parse().expect("multiaddr"),
-        NETWORK_NAME.to_string(),
-    )
+fn start(seed: u8) -> RustNetwork {
+    RustNetwork::start(NetworkConfig::local([seed; 32], DIGEST)).expect("a network")
 }
 
-/// Reads events until `select` yields, discarding everything else.
-async fn wait_for<T>(
-    events: &mut NetworkEvents,
-    mut select: impl FnMut(NetworkEvent) -> Option<T>,
-) -> T {
-    timeout(STAGE_TIMEOUT, async {
-        loop {
-            let event = events.recv().await.expect("event stream closed");
-            if let Some(found) = select(event) {
-                return found;
-            }
+/// Poll until an event satisfies `want`, returning it. Other events are returned to nobody:
+/// each test waits for the events in the order they must come.
+fn wait(
+    network: &mut dyn Network,
+    what: &str,
+    mut want: impl FnMut(&OwnedEvent) -> bool,
+) -> OwnedEvent {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Some(event) = poll_owned(network, 100).expect("a running network")
+            && want(&event)
+        {
+            return event;
         }
-    })
-    .await
-    .expect("timed out waiting for an event")
+    }
+    panic!("no {what} within 20 s");
 }
 
-fn sample_status() -> Status {
-    Status {
-        finalized: Checkpoint {
-            root: [0xaa; 32],
-            slot: Slot(96),
-        },
-        head: Checkpoint {
-            root: [0xbb; 32],
-            slot: Slot(128),
-        },
+fn action(kind: u32) -> NetAction {
+    NetAction {
+        kind,
+        ..NetAction::default()
     }
 }
 
-/// Answers every inbound request on `events`, and forwards gossip payloads for the test
-/// body to assert on.
-fn run_responder(
-    handle: NetworkHandle,
-    mut events: NetworkEvents,
-    gossip: mpsc::Sender<(GossipKind, Vec<u8>)>,
-    served_blocks: Vec<Vec<u8>>,
-) {
-    tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
-            match event {
-                NetworkEvent::InboundRequest {
-                    request, channel, ..
-                } => {
-                    let response = match request {
-                        Request::Status(_) => Response::Status(sample_status()),
-                        Request::BlocksByRange(_) => Response::Blocks(served_blocks.clone()),
-                        Request::BlocksByRoot(_) => Response::Error {
-                            code: ErrorCode::ResourceUnavailable,
-                            message: "pruned below the serving window".to_string(),
-                        },
-                    };
-                    handle.respond(channel, response).await.expect("respond");
-                }
-                NetworkEvent::Gossip { kind, payload } => {
-                    gossip.send((kind, payload)).await.expect("forward gossip");
-                }
-                _ => {}
-            }
-        }
+/// The listen address of `network` whose text contains `transport`.
+fn listen_address(network: &mut dyn Network, transport: &str) -> Vec<u8> {
+    wait(network, "listen address", |event| {
+        event.event.kind == NET_EVENT_LISTENING
+            && String::from_utf8_lossy(&event.payload).contains(transport)
+    })
+    .payload
+}
+
+fn connect(transport: &str) -> (RustNetwork, RustNetwork, u64, u64) {
+    let (mut a, mut b) = (start(1), start(2));
+    let address = listen_address(&mut a, transport);
+    assert_eq!(b.submit(&action(NET_ACTION_DIAL), &address), NET_OK);
+    let at_b = wait(&mut b, "connection at the dialer", |e| {
+        e.event.kind == NET_EVENT_PEER_CONNECTED
     });
+    let at_a = wait(&mut a, "connection at the listener", |e| {
+        e.event.kind == NET_EVENT_PEER_CONNECTED
+    });
+    assert_eq!((at_b.event.a, at_a.event.a), (0, 1), "who dialed");
+    (a, b, at_a.event.peer, at_b.event.peer)
 }
 
-async fn connected_nodes() -> (
-    NetworkHandle,
-    NetworkEvents,
-    NetworkHandle,
-    NetworkEvents,
-    verity_p2p::PeerId,
-) {
-    let (handle_a, mut events_a, _task_a) = verity_p2p::spawn(node_config())
-        .await
-        .expect("spawn node A");
-    let listen_a = wait_for(&mut events_a, |event| match event {
-        NetworkEvent::NewListenAddr(address) => Some(address),
-        _ => None,
-    })
-    .await;
-    let addr_a = listen_a
-        .with_p2p(handle_a.local_peer_id())
-        .expect("address with peer id");
-
-    let mut config_b = node_config();
-    config_b.bootnodes = vec![addr_a];
-    let (handle_b, mut events_b, _task_b) =
-        verity_p2p::spawn(config_b).await.expect("spawn node B");
-    let peer_a = handle_a.local_peer_id();
-    wait_for(&mut events_b, |event| match event {
-        NetworkEvent::PeerConnected { peer, .. } if peer == peer_a => Some(()),
-        _ => None,
-    })
-    .await;
-    (handle_a, events_a, handle_b, events_b, peer_a)
-}
-
-/// Publishes with retries while the mesh forms; gossipsub refuses to publish before a
-/// peer subscription for the topic is known.
-async fn publish_when_meshed(handle: &NetworkHandle, kind: GossipKind, payload: Vec<u8>) {
-    timeout(STAGE_TIMEOUT, async {
-        loop {
-            match handle.publish(kind, payload.clone()).await {
-                Ok(()) => return,
-                Err(PublishError::InsufficientPeers) => sleep(Duration::from_millis(200)).await,
-                Err(other) => panic!("publish failed: {other}"),
-            }
+#[test]
+fn gossip_reaches_the_peer_and_waits_for_the_verdict() {
+    let (mut a, mut b, _, _) = connect("quic-v1");
+    // The mesh forms a heartbeat or two after the subscriptions cross: publish until one
+    // arrives. Each payload is different, so none is a duplicate of the last.
+    let mut received = None;
+    for attempt in 0u8..100 {
+        let mut publish = action(NET_ACTION_PUBLISH);
+        publish.a = NET_TOPIC_BEACON_BLOCK;
+        assert_eq!(b.submit(&publish, &[attempt; 64]), NET_OK);
+        if let Some(event) = poll_owned(&mut a, 200).expect("running")
+            && event.event.kind == NET_EVENT_GOSSIP
+        {
+            received = Some((attempt, event));
+            break;
         }
-    })
-    .await
-    .expect("mesh never formed");
-}
+    }
+    let (attempt, event) = received.expect("a gossip message");
+    assert_eq!(event.event.a, NET_TOPIC_BEACON_BLOCK);
+    assert_eq!(event.payload, vec![attempt; 64]);
+    let mut verdict = action(NET_ACTION_GOSSIP_VERDICT);
+    verdict.id = event.event.id;
+    verdict.a = NET_VERDICT_ACCEPT;
+    assert_eq!(a.submit(&verdict, &[]), NET_OK);
 
-#[tokio::test(flavor = "multi_thread")]
-async fn should_serve_gossip_and_all_reqresp_protocols_between_two_nodes() {
-    // Node A listens; its bound address becomes known through the event stream.
-    let (handle_a, mut events_a, _task_a) = verity_p2p::spawn(node_config())
-        .await
-        .expect("spawn node A");
-    let listen_a = wait_for(&mut events_a, |event| match event {
-        NetworkEvent::NewListenAddr(address) => Some(address),
-        _ => None,
-    })
-    .await;
-    let addr_a: Multiaddr = listen_a
-        .with_p2p(handle_a.local_peer_id())
-        .expect("address with peer id");
-
-    // Node B boots with A as its only bootnode.
-    let mut config_b = node_config();
-    config_b.bootnodes = vec![addr_a];
-    let (handle_b, mut events_b, _task_b) =
-        verity_p2p::spawn(config_b).await.expect("spawn node B");
-    let peer_a = handle_a.local_peer_id();
-
-    let direction = wait_for(&mut events_b, |event| match event {
-        NetworkEvent::PeerConnected { peer, direction } if peer == peer_a => Some(direction),
-        _ => None,
-    })
-    .await;
-    assert_eq!(direction, verity_p2p::Direction::Outbound, "B dialed A");
-
-    // From here node A is driven by a responder task; the test body plays node B.
-    let served_blocks = vec![
-        SignedBlock::default().to_ssz(),
-        SignedBlock::default().to_ssz(),
-    ];
-    let (gossip_tx, mut gossip_rx) = mpsc::channel(8);
-    run_responder(handle_a.clone(), events_a, gossip_tx, served_blocks.clone());
-
-    // Status: B asks, A answers with its checkpoints.
-    let response = handle_b
-        .request(peer_a, Request::Status(Status::default()))
-        .await
-        .expect("status request");
-    assert_eq!(response, Response::Status(sample_status()));
-
-    // BlocksByRange: chunks come back byte-for-byte, in order.
-    let response = handle_b
-        .request(
-            peer_a,
-            Request::BlocksByRange(BlocksByRangeRequest {
-                start_slot: Slot(0),
-                count: 2,
-            }),
-        )
-        .await
-        .expect("range request");
-    assert_eq!(response, Response::Blocks(served_blocks));
-
-    // BlocksByRoot: the responder's error crosses intact, code and message.
-    let response = handle_b
-        .request(
-            peer_a,
-            Request::BlocksByRoot(BlocksByRootRequest::default()),
-        )
-        .await
-        .expect("root request");
+    // An attestation goes to its subnet's topic and carries the subnet.
+    let mut publish = action(NET_ACTION_PUBLISH);
+    publish.a = NET_TOPIC_BEACON_ATTESTATION;
+    assert_eq!(b.submit(&publish, b"single attestation"), NET_OK);
+    let event = wait(&mut a, "attestation gossip", |e| {
+        e.event.kind == NET_EVENT_GOSSIP && e.event.a == NET_TOPIC_BEACON_ATTESTATION
+    });
     assert_eq!(
-        response,
-        Response::Error {
-            code: ErrorCode::ResourceUnavailable,
-            message: "pruned below the serving window".to_string(),
-        }
+        (event.event.b, event.payload.as_slice()),
+        (0, &b"single attestation"[..])
     );
-
-    // Gossip: B publishes a block payload; A receives it decompressed on the block topic.
-    let payload = SignedBlock::default().to_ssz();
-    publish_when_meshed(&handle_b, GossipKind::Block, payload.clone()).await;
-    let (kind, received) = timeout(STAGE_TIMEOUT, gossip_rx.recv())
-        .await
-        .expect("timed out waiting for gossip")
-        .expect("gossip channel closed");
-    assert_eq!(kind, GossipKind::Block);
-    assert_eq!(received, payload);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn should_report_a_response_sent_after_the_request_timeout() {
-    let (handle_a, mut events_a, handle_b, _events_b, peer_a) = connected_nodes().await;
-    let request = tokio::spawn(async move {
-        handle_b
-            .request(peer_a, Request::Status(Status::default()))
-            .await
-    });
-    let channel = wait_for(&mut events_a, |event| match event {
-        NetworkEvent::InboundRequest { channel, .. } => Some(channel),
-        _ => None,
-    })
-    .await;
+#[test]
+fn a_request_is_answered_with_the_chunks_the_node_submits() {
+    let (mut a, mut b, _, a_at_b) = connect("/tcp/");
+    let mut request = action(NET_ACTION_REQUEST);
+    request.peer = a_at_b;
+    request.id = 77;
+    request.a = NET_PROTOCOL_BEACON_BLOCKS_BY_RANGE;
+    let body = [1u8; 24];
+    assert_eq!(b.submit(&request, &body), NET_OK);
 
-    let request_result = timeout(STAGE_TIMEOUT, request)
-        .await
-        .expect("request timeout was not reported")
-        .expect("request task");
-    // Both ends share the deadline: the requester can report its own timeout, or EOF when
-    // the responder expires the stream first.
-    assert!(matches!(
-        request_result,
-        Err(RequestError::Timeout | RequestError::Io(_))
-    ));
-    // Allow A's swarm to consume its timeout event before submitting the late response.
-    sleep(Duration::from_secs(1)).await;
+    let inbound = wait(&mut a, "request", |e| e.event.kind == NET_EVENT_REQUEST);
+    assert_eq!(inbound.event.a, NET_PROTOCOL_BEACON_BLOCKS_BY_RANGE);
+    assert_eq!(inbound.payload, body);
+    for block in [&b"block one"[..], &b"block two"[..]] {
+        let mut chunk = action(NET_ACTION_RESPONSE_CHUNK);
+        chunk.id = inbound.event.id;
+        chunk.digest = DIGEST;
+        assert_eq!(a.submit(&chunk, block), NET_OK);
+    }
+    let mut end = action(NET_ACTION_RESPONSE_END);
+    end.id = inbound.event.id;
+    end.a = NET_RESPONSE_RESOURCE_UNAVAILABLE;
+    assert_eq!(a.submit(&end, b"the rest is pruned"), NET_OK);
 
-    let result = handle_a
-        .respond(channel, Response::Status(sample_status()))
-        .await;
-    assert!(matches!(result, Err(CommandError::Failed(_))));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn should_report_a_response_channel_closed_with_its_peer() {
-    let (handle_a, mut events_a, handle_b, events_b, peer_a) = connected_nodes().await;
-    let request = tokio::spawn({
-        let handle = handle_b.clone();
-        async move {
-            handle
-                .request(peer_a, Request::Status(Status::default()))
-                .await
+    let mut chunks = Vec::new();
+    let end = wait(&mut b, "response end", |e| {
+        if e.event.kind == NET_EVENT_RESPONSE_CHUNK {
+            assert_eq!((e.event.id, e.event.digest), (77, DIGEST));
+            chunks.push(e.payload.clone());
         }
+        e.event.kind == NET_EVENT_RESPONSE_END
     });
-    let (peer_b, channel) = wait_for(&mut events_a, |event| match event {
-        NetworkEvent::InboundRequest { peer, channel, .. } => Some((peer, channel)),
-        _ => None,
-    })
-    .await;
-
-    request.abort();
-    let _ = request.await;
-    drop(handle_b);
-    drop(events_b);
-    wait_for(&mut events_a, |event| match event {
-        NetworkEvent::PeerDisconnected { peer, .. } if peer == peer_b => Some(()),
-        _ => None,
-    })
-    .await;
-
-    let result = handle_a
-        .respond(channel, Response::Status(sample_status()))
-        .await;
-    assert!(matches!(result, Err(CommandError::Failed(_))));
+    assert_eq!(chunks, [b"block one".to_vec(), b"block two".to_vec()]);
+    assert_eq!(
+        (end.event.id, end.event.a),
+        (77, NET_RESPONSE_RESOURCE_UNAVAILABLE)
+    );
+    assert_eq!(end.payload, b"the rest is pruned");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn should_reject_a_listen_address_whose_udp_port_is_occupied() {
-    let occupied = UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("reserve a UDP port");
-    let port = occupied.local_addr().expect("local address").port();
-    let mut config = node_config();
-    config.listen = format!("/ip4/127.0.0.1/udp/{port}/quic-v1")
-        .parse()
-        .expect("multiaddr");
+#[test]
+fn a_request_nobody_answers_fails_and_a_goodbye_disconnects() {
+    let (mut a, mut b, b_at_a, a_at_b) = connect("quic-v1");
+    let mut request = action(NET_ACTION_REQUEST);
+    request.peer = a_at_b;
+    request.id = 5;
+    request.a = NET_PROTOCOL_STATUS;
+    assert_eq!(b.submit(&request, &[0u8; 92]), NET_OK);
+    // A never answers: the request ends as failed once RESP_TIMEOUT passes.
+    let end = wait(&mut b, "failed response", |e| {
+        e.event.kind == NET_EVENT_RESPONSE_END
+    });
+    assert_eq!((end.event.id, end.event.a), (5, NET_RESPONSE_FAILED));
 
-    let result = verity_p2p::spawn(config).await;
-
-    assert!(matches!(result, Err(BuildError::Listen(_))));
+    let mut goodbye = action(NET_ACTION_DISCONNECT);
+    goodbye.peer = b_at_a;
+    goodbye.b = 3;
+    assert_eq!(a.submit(&goodbye, &[]), NET_OK);
+    let said = wait(&mut b, "goodbye", |e| e.event.kind == NET_EVENT_GOODBYE);
+    assert_eq!(said.event.b, 3);
+    wait(&mut b, "disconnect", |e| {
+        e.event.kind == NET_EVENT_PEER_DISCONNECTED
+    });
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn should_report_dial_failure_when_peer_has_no_known_address() {
-    let (handle, _events, _task) = verity_p2p::spawn(node_config()).await.expect("spawn");
-    let stranger = identity::Keypair::generate_secp256k1()
-        .public()
-        .to_peer_id();
-    let result = timeout(
-        STAGE_TIMEOUT,
-        handle.request(stranger, Request::Status(Status::default())),
+#[test]
+fn actions_over_the_limits_are_refused_at_the_boundary() {
+    let mut a = start(9);
+    let mut publish = action(NET_ACTION_PUBLISH);
+    publish.a = 99;
+    assert_eq!(a.submit(&publish, &[]), NET_MALFORMED);
+    publish.a = NET_TOPIC_BEACON_BLOCK;
+    assert_eq!(
+        a.submit(&publish, &vec![0u8; 10 * 1024 * 1024 + 1]),
+        NET_MALFORMED
+    );
+    let mut request = action(NET_ACTION_REQUEST);
+    request.a = NET_PROTOCOL_STATUS;
+    assert_eq!(a.submit(&request, &[0u8; 93]), NET_MALFORMED);
+    assert_eq!(a.submit(&action(0), &[]), NET_MALFORMED);
+    // A buffer that is too small leaves the event queued and says how much it needs.
+    let (mut event, mut len) = (NetEvent::default(), 0u64);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let code = loop {
+        let code = a.poll(100, &mut event, &mut [], &mut len);
+        if code != NET_EMPTY || Instant::now() > deadline {
+            break code;
+        }
+    };
+    assert_eq!(code, NET_BUFFER_TOO_SMALL);
+    let mut buffer = vec![0u8; len as usize];
+    assert_eq!(a.poll(0, &mut event, &mut buffer, &mut len), NET_OK);
+    assert_eq!(event.kind, NET_EVENT_LISTENING);
+}
+
+#[test]
+fn the_differential_compares_two_networks_on_what_an_observer_sees() {
+    // The same implementation twice: the comparison itself is what is under test.
+    let (mut left, mut left_observer, _, _) = connect("quic-v1");
+    let (mut right, mut right_observer, _, _) = connect("quic-v1");
+    let observe = |observer: &mut RustNetwork| {
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Some(event) = poll_owned(observer, 100).expect("running")
+                && event.event.kind == NET_EVENT_GOSSIP
+            {
+                seen.push((event.event.kind, event.event.a, event.payload));
+            }
+        }
+        seen
+    };
+    // Let both meshes form before the actions under comparison.
+    std::thread::sleep(Duration::from_secs(3));
+    let mut publish = action(NET_ACTION_PUBLISH);
+    publish.a = NET_TOPIC_PROPOSER_SLASHING;
+    let actions = vec![(publish, b"same on both".to_vec()), (action(0), Vec::new())];
+    differential(
+        &mut left,
+        &mut right,
+        &actions,
+        &mut || observe(&mut left_observer),
+        &mut || observe(&mut right_observer),
     )
-    .await
-    .expect("request never resolved");
-    assert_eq!(result, Err(RequestError::DialFailure));
+    .expect("one implementation agrees with itself");
+
+    // A difference is found and reported.
+    let mut other = action(NET_ACTION_PUBLISH);
+    other.a = NET_TOPIC_ATTESTER_SLASHING;
+    let divergence = differential(
+        &mut left,
+        &mut right,
+        &[(other, b"left only".to_vec())],
+        &mut || {
+            vec![(
+                NET_EVENT_GOSSIP,
+                NET_TOPIC_ATTESTER_SLASHING,
+                b"left only".to_vec(),
+            )]
+        },
+        &mut Vec::new,
+    )
+    .expect_err("the right observer saw nothing");
+    assert_eq!(divergence.right, "nothing");
 }

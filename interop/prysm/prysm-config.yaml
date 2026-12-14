@@ -1,0 +1,26 @@
+# The chain configuration the Prysm node of this test runs on.
+#
+# Prysm's `prysmctl testnet generate-genesis` at the pinned commit writes no Gloas or PQ
+# genesis state, so the node starts at Fulu and never reaches the later forks. Its fork
+# versions are its own: Prysm refuses a named configuration that reuses the minimal
+# preset's.
+PRESET_BASE: 'minimal'
+CONFIG_NAME: 'verity-interop'
+GENESIS_FORK_VERSION: 0x20000038
+ALTAIR_FORK_VERSION: 0x20000039
+BELLATRIX_FORK_VERSION: 0x2000003a
+CAPELLA_FORK_VERSION: 0x2000003b
+DENEB_FORK_VERSION: 0x2000003c
+ELECTRA_FORK_VERSION: 0x2000003d
+FULU_FORK_VERSION: 0x2000003e
+GLOAS_FORK_VERSION: 0x2000003f
+HEZE_FORK_VERSION: 0x20000040
+PQ_FORK_VERSION: 0x20000041
+ALTAIR_FORK_EPOCH: 0
+BELLATRIX_FORK_EPOCH: 0
+CAPELLA_FORK_EPOCH: 0
+DENEB_FORK_EPOCH: 0
+ELECTRA_FORK_EPOCH: 0
+FULU_FORK_EPOCH: 0
+GLOAS_FORK_EPOCH: 18446744073709551615
+PQ_FORK_EPOCH: 18446744073709551615

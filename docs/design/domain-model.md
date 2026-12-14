@@ -1,6 +1,6 @@
 ---
 title: Verity Domain Model
-last_updated: 2026-08-26
+last_updated: 2026-12-14
 tags:
   - domain-model
   - leanspec
@@ -8,6 +8,9 @@ tags:
 ---
 
 # Verity Domain Model
+
+> **History.** This record describes the lean-spec client, before the move to pq-orbit
+> (2026-12-13); see [the index](README.md).
 
 > Status: pre-implementation. This document models the consensus domain that Verity must
 > realize. The single source of truth is **leanSpec** (the Python reference implementation);

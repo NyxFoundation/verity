@@ -1,6 +1,6 @@
 [package]
 name = "verity-db"
-description = "The consensus repository: what is persisted, how it is keyed, and which transitions commit together, over a swappable byte-level backend."
+description = "The node's store: blocks, payload envelopes, the restart anchor and XMSS leaf records, over a swappable byte-level backend."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,20 +20,13 @@ publish = false
 # `sha2` hashes exactly one thing: the stored-type manifest of `schema.rs`. It is not the SSZ
 # hasher; that stays behind `libssz-merkle`.
 [dependencies]
-libssz.workspace = true
-libssz-derive.workspace = true
-libssz-merkle.workspace = true
-libssz-types.workspace = true
 rocksdb.workspace = true
-sha2.workspace = true
-verity-types.workspace = true
 
 # `verity-chain` is a *test* dependency only, and the direction matters: the repository must
 # not be able to reach a consensus decision, but a test of the repository is worth nothing
 # unless the states it stores are ones the real state transition produced.
 [dev-dependencies]
 tempfile.workspace = true
-verity-chain.workspace = true
 
 [lints]
 workspace = true

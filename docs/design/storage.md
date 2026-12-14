@@ -1,6 +1,6 @@
 ---
 title: Storage Schema
-last_updated: 2026-08-30
+last_updated: 2026-12-14
 tags:
   - storage
   - rocksdb
@@ -8,6 +8,9 @@ tags:
 ---
 
 # Storage Schema
+
+> **History.** This record describes the lean-spec client, before the move to pq-orbit
+> (2026-12-13); see [the index](README.md).
 
 What `verity-db` persists, how it is keyed, which transitions commit together, and which short-lived
 aggregation inputs remain in memory. [Architecture](../src/reference/architecture.md#storage-engine-and-retention)

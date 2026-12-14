@@ -1,6 +1,6 @@
 ---
 title: Verity Architecture
-last_updated: 2026-09-11
+last_updated: 2026-12-14
 tags:
   - architecture
   - verification-boundary
@@ -16,8 +16,15 @@ tags:
 
 # Verity Architecture
 
-> Status: pre-implementation. This document captures the **architectural intent** derived
-> from the [Design Philosophy](../design-philosophy.md). No Lean or Rust source exists yet.
+> Status: the Rust runtime exists and runs a network of its own; no Lean code is linked yet.
+> The runtime follows the **pq-orbit** fork of the consensus specifications
+> ([`ethereum/consensus-specs`, branch `pq-orbit`](https://github.com/ethereum/consensus-specs/tree/pq-orbit),
+> pinned at `db79612`): a beacon-chain fork on top of Heze that replaces BLS with leanXMSS
+> signatures and does not aggregate them. It was ported from leanSpec on 2026-12-13; what
+> follows describes the code as it is, and marks what is still intent. The zones and the
+> capability contracts below are the **architectural intent** derived from the
+> [Design Philosophy](../design-philosophy.md); [What runs today](#what-runs-today) is the
+> current snapshot.
 
 Verity is a *provable* consensus client: the verified Lean 4 **Verity Consensus** implementation wrapped in a Rust runtime.
 That two-language split makes Verity structurally different from single-language clients, so its
@@ -75,7 +82,7 @@ flowchart TB
         direction LR
         NET["P2P networking<br/>gossipsub · req/resp"]
         CLK["Slot clock / ticker"]
-        VAL["Validator duties<br/>produce · sign · aggregate"]
+        VAL["Validator duties<br/>propose · attest · attest payloads"]
         RPC["RPC / HTTP API"]
         MET["Metrics<br/>verity-metrics"]
         ORCH["Node orchestrator<br/>lifecycle · bounded queues"]
@@ -84,7 +91,7 @@ flowchart TB
     subgraph B["Runtime Shell — Rust, panic-free"]
         direction LR
         CODEC["SSZ codec + hash_tree_root<br/>wire bytes ↔ typed values"]
-        CRYPTO["Signature verification<br/>verity-crypto: XMSS · leanVM"]
+        CRYPTO["Signature verification<br/>verity-crypto: leanXMSS · BLS · KZG"]
         STORE["State + fork-choice store<br/>single writer · threads immutable values"]
         DB["Database<br/>blocks · states · anchor"]
         FFI["FFI bindings layer"]
@@ -93,7 +100,7 @@ flowchart TB
     subgraph A["Verified Core · Verity Consensus — Lean 4, pure"]
         direction LR
         STF["State transition<br/>process_slots · process_block"]
-        FC["Fork choice<br/>on_block · on_vote · get_head"]
+        FC["Fork choice<br/>on_block · on_attestation · get_head"]
     end
 
     NET -->|"raw bytes"| CODEC
@@ -126,7 +133,7 @@ sequenceDiagram
     participant D as DB (B)
     P->>N: gossip block (bytes)
     N->>K: SSZ decode + hash_tree_root
-    K->>K: verify XMSS / aggregate signatures
+    K->>K: verify the XMSS signatures
     K->>S: verified, typed block (+ roots)
     S->>L: process_block(state, block)  [FFI]
     L-->>S: new state
@@ -137,86 +144,85 @@ sequenceDiagram
     S->>D: persist block + state
 ```
 
+## What runs today
+
+Every contract below is bound to its native-Rust implementation; the
+`verity-consensus-sys` export set is empty and no FFI call is made. The node is the
+specification transcribed into Rust, held to it by the specification's own reference tests
+and by networks of this client.
+
+- **One thread owns the chain** (`verity-node/src/node.rs`). It holds fork choice, the store,
+  the network handle, the execution engine and the validator duties, and takes one event at a
+  time. Nothing unvalidated is applied or forwarded: gossip is applied only after its
+  `validate_*_gossip` verdict is ACCEPT, and a payload is imported only when the execution
+  engine answers `VALID`.
+- **Two boundaries are the replaceable parts**: fork choice
+  (`verity-chain/src/fork_choice/boundary.rs`) and the network
+  (`verity-p2p/src/boundary.rs`). They pass bytes, fixed-width integers and status codes only:
+  no async, no trait objects, no ownership across them, and no I/O inside fork choice. The
+  Rust implementations are the default; `--fork-choice goldilocks-asm` and
+  `--network p2p-asm` name the assembly implementations, which are not linked yet, so the node
+  refuses them at start.
+- **Two forks, one chain.** The node follows Heze and PQ: a state, block, payload envelope or
+  attestation of either fork, the upgrade at `PQ_FORK_EPOCH` in `process_slots`, fork choice
+  across it, and on the wire the Altair rules for a fork transition — the topics of the new
+  fork two epochs ahead, the ENR's `eth2` and `nfd` updated at the fork, the old topics left
+  two epochs after. Gloas and earlier are not implemented: a chain is followed from a Heze or
+  PQ genesis or checkpoint.
+- **Genesis is this client's own.** The specification defines no PQ genesis, so `verity
+  testnet` writes the state of the specification's test helper, with XMSS and VRF keys
+  pruned to a range (a full key hashes `2^32` leaves). With `--pq-fork-epoch N` it writes a
+  Heze genesis that upgrades to PQ at epoch `N`.
+- **The execution engine.** No execution client implements PQ. `--dev-execution` selects an
+  engine that executes nothing and accepts exactly the transaction-less payloads it could have
+  built, so a network of it proves consensus only; `EngineApi` (JSON-RPC with a JWT) is written
+  from the containers and has not met a peer.
+
 ## Crate layout
 
-This layout is the **target** shape. The kickoff decision of 2026-07-22 was to start from a
-single `verity-consensus` crate and split only when a second crate earned its existence; that
-split has since happened, crate by crate, and the workspace now holds `verity-types`,
-`verity-chain`, `verity-crypto`, `verity-db`, `verity-p2p`, `verity-validator`, `verity-node`,
-`verity-rpc`, `verity-metrics`, and the `verity` binary. What is still ahead is named as such
-below.
+The Rust runtime is a Cargo workspace. Crates map onto the zones, and **calls and dependencies
+flow inward, from higher-effect / lower-assurance toward lower-effect / higher-assurance —
+Verified Core never calls outward.** The compiler enforces that ordering over the crate graph.
 
-The Rust runtime is a Cargo workspace. Crates map onto the zones, and **calls and dependencies flow
-inward, from higher-effect / lower-assurance toward lower-effect / higher-assurance — Verified Core never calls
-outward.** Today that ordering reads `I/O Edge → Runtime Shell → Verified Core` over the current crate snapshot, and the compiler
-enforces it rather than discipline. The invariant is stated over *guarantee levels*, not crate
-identities, so it survives migration: if `hash_tree_root` moves into Verified Core, `verity-types` (Runtime Shell)
-calls inward to Verified Core for it — still `Runtime Shell → Verified Core`, still legal, with the export
-set growing but nothing starting to call outward. Names follow the existing `verity-*` convention
-(`verity-crypto`, `verity-metrics`); the sole exception is the FFI bindings crate, which follows its
-upstream Lean library name per Rust's `-sys` convention.
+**The consensus crates**
 
-**Crates Verity must build itself**
+- `verity-types` — every container, constant, preset value and configuration field of Heze and
+  PQ, **generated** from the specification's built Python modules by
+  `tools/pq-orbit/gen_containers.py` and `gen_spec_values.py`; never edited by hand. The preset
+  (`mainnet`, or `minimal` through a feature) is fixed at compile time.
+- `verity-ssz` — SSZ over [asm-ssz](https://github.com/bitminetech/asm-ssz), vendored
+  byte-identical and assembled by the build script. It lays a Rust value out in asm-ssz's
+  `Value` form and back, and checks the one rule asm-ssz's descriptors cannot state (the
+  declared limit of a progressive list).
+- `verity-chain` — the specification, function for function: the state transition of both
+  forks, fork choice, the gossip validation rules, the honest validator's functions and
+  genesis. Pure functions; nothing here reads a clock, a socket or a database. Two additions
+  are not in the specification and change no result: the trees of a state's large fields are
+  kept from one `hash_tree_root` to the next (`state_root.rs`), and the last shufflings are
+  kept.
+- `verity-crypto` — SHA-256 and BLS over [asm-crypto](https://github.com/bitminetech/asm-crypto),
+  vendored once; leanXMSS signatures and the VRF tree from leanVM's `lean-pq`, the release
+  the specification's Python pins; KZG cell proofs over the specification's trusted setup.
+  Nothing here implements a signature scheme itself.
 
-- `verity-types` — consensus container definitions (Block, State, Vote, …) and constants. The
-  Serialization capability (SSZ encode / decode, `hash_tree_root`) is *currently* satisfied by an
-  external SSZ library behind an adapter in Runtime Shell; the contract (typed value ↔ bytes / root) is stable
-  whether that implementation is the external Rust library or a Lean implementation reached over FFI.
-  Foundational; depended on by every other crate.
-- `verity-consensus-sys` — raw FFI bindings to Verity Consensus, which is built and proven in
-  [formal-leanSpec](https://github.com/NyxFoundation/formal-leanSpec) and consumed here as a static
-  library: Verity Consensus is the compiled, exported subset of that repository's Lean model — the
-  intended mechanism is a dedicated export target (`VerityConsensus`) holding the `@[export]`
-  wrappers over the model. Confines all `unsafe`. Named after that export target. It is the
-  swappable backend behind the
-  [capability contracts](#capability-contracts): its exported function set is exactly *whatever Verified Core
-  currently hosts*, and is expected to expand or contract as the frontier moves.
-- `verity-chain` — the consensus decisions themselves: the state transition, fork choice,
-  justification candidacy, proposer selection, block building, the slot-clock arithmetic, and the
-  `ChainView` snapshot readers answer from. Pure functions over `verity-types` shapes — nothing
-  here reads a clock, a socket, or a database, which is what keeps the transition a candidate to
-  move into Verified Core whole. It will be the only caller of Verity Consensus, wrapping
-  `verity-consensus-sys` behind a safe API.
-- `verity-validator` — validator duties (production only): block and vote production, XMSS signing,
-  key preparation, and the aggregation round. Serialises every proof the process builds, because
-  leanVM's prover is one arena per process.
-- `verity-node` — the runtime that makes those libraries a process: the **single writer**, one task
-  owning `Store`, `State` and the repository under one consistency boundary; the verification stage
-  in front of it, where `Verified*` values are the only things that can reach it; the interval
-  clock; the **sync service** — the peer table, the catch-up state machine and the block responder
-  of [sync.md](https://github.com/NyxFoundation/verity/blob/develop/docs/design/sync.md) — and the
-  wiring that joins all of them to the network, the database, and validator duties. The consistency
-  boundary lives here because it is a *runtime* property — ownership by one task — while the
-  decisions it applies stay in `verity-chain`. The responder reads the same open database as the
-  writer through a read-only handle (`verity-db`'s `StorageReader`), which is how a request for a
-  thousand proof-bearing blocks is served without touching the writer's thread.
-- `verity` (binary) — the executable validators run: argument parsing, log setup, signal handling,
-  and the call that starts the node.
+**The runtime crates**
 
-**Thin glue over existing libraries**
+- `verity-validator` — the duties: proposing, attesting and payload-timeliness attesting, with
+  XMSS after the upgrade and BLS before it. The used XMSS leaves and signed slots are written to
+  the database and synced before a signature is made.
+- `verity-p2p` — gossipsub, req/resp and discv5 over upstream rust-libp2p.
+- `verity-db` — the store, over RocksDB or memory: blocks, payload envelopes, the anchor state,
+  the canonical index, the blocks to replay into fork choice after a restart, and the XMSS
+  leaves in use.
+- `verity-node` — the single owner of the chain described above, range sync, the parent
+  lookup, and the request responder.
+- `verity-rpc` and `verity-metrics` — part of the Beacon API (`/eth/v1/node/*`,
+  `/eth/v1/beacon/genesis`) and Prometheus metrics.
+- `verity` — the binary: `verity run` and `verity testnet`.
 
-- `verity-p2p` — gossip and req/resp over libp2p.
-- `verity-crypto` — adapter over the two upstream signature libraries: [`leansig`](https://github.com/leanEthereum/leanSig)
-  for per-validator XMSS sign / verify, and [`leanVM`](https://github.com/leanEthereum/leanVM)
-  (formerly leanMultisig) for aggregation and aggregate-proof verification. One capability
-  contract, two suppliers behind it.
-- `verity-db` — persistence (Repository): blocks, states, aggregate proofs, and the finalized anchor.
-  Keeps the storage concern out of the single-writer aggregate coordinator. The one-writer rule is
-  carried by the type system in two layers: writes take `&mut self`, and the backend trait splits
-  into `StorageReader` (point and range reads) and `StorageBackend` (those plus `write`), so a
-  reader sharing the writer's open database is a handle with no `write` on it rather than one
-  trusted not to call it. See [Storage engine and retention](#storage-engine-and-retention).
-- `verity-rpc` — the HTTP surface: the cross-client REST API (`/lean/v0/*` — health, the
-  finalized state and block as SSZ for checkpoint-syncing peers, the justified checkpoint and
-  fork-choice tree as JSON, the aggregator admin toggle) and the Prometheus scrape endpoint.
-  Every route answers from the `ChainView` snapshot; nothing here can reach the chain task.
-- `verity-metrics` — the [leanMetrics](https://github.com/leanEthereum/leanMetrics) registry:
-  the metric names, types and labels every lean client exposes identically, so one dashboard
-  serves them all. A leaf crate; the crate that owns each collection event records into it.
-
-Layer mapping: **Verified Core** = Verity Consensus (the compiled export subset of formal-leanSpec, not a Cargo crate); **Runtime Shell** = `verity-consensus-sys`,
-`verity-types`, `verity-chain`, `verity-crypto`, `verity-db`; **I/O Edge** = `verity-p2p`,
-`verity-validator`, `verity-node`, `verity-rpc`, `verity-metrics`, `verity` (binary).
+Layer mapping: **Verified Core** = Verity Consensus (empty today); **Runtime Shell** =
+`verity-types`, `verity-ssz`, `verity-chain`, `verity-crypto`, `verity-db`; **I/O Edge** =
+`verity-p2p`, `verity-validator`, `verity-node`, `verity-rpc`, `verity-metrics`, `verity`.
 
 ```mermaid
 flowchart TB
@@ -233,10 +239,7 @@ flowchart TB
         CRYPTO["verity-crypto"]
         DB["verity-db"]
         TYPES["verity-types"]
-        SYS["verity-consensus-sys"]
-    end
-    subgraph ZA["Verified Core · Verity Consensus"]
-        LEAN["Verity Consensus<br/>(Lean repo)"]
+        SSZ["verity-ssz"]
     end
     BIN --> NODE
     NODE --> VAL
@@ -246,54 +249,27 @@ flowchart TB
     NODE --> CHAIN
     NODE --> DB
     VAL --> CHAIN
-    VAL --> CRYPTO
-    RPC --> CHAIN
-    MET --> CHAIN
-    CHAIN --> SYS
-    SYS ==> LEAN
-    CHAIN --> DB
+    CHAIN --> CRYPTO
     CHAIN --> TYPES
-    CRYPTO --> TYPES
-    DB --> TYPES
+    TYPES --> SSZ
+    SSZ --> CRYPTO
 ```
 
-### Storage engine and retention
+### Storage
 
-`verity-db` stores two workloads with opposite shapes, and the split drives every decision below.
-Sizes are measured from leanSpec's `fixtures-prod-scheme.tar.gz` release asset; at
-`SECONDS_PER_SLOT = 4` a day is 21,600 slots. The table layout that follows from these decisions —
-keys, pruning rules, and the snapshot/diff scheme for state — is in
-[Storage Schema](https://github.com/NyxFoundation/verity/blob/main/docs/design/storage.md).
+`verity-db` holds SSZ bytes under roots and slots and decodes none of them. Blocks and payload
+envelopes are kept by block root, with a slot index for the canonical chain; only the anchor's
+state is stored, and every other state is rebuilt by replaying blocks into fork choice at
+start. Nothing is pruned yet. RocksDB is the engine, behind a backend trait with an in-memory
+sibling for tests.
 
-| Workload | Value size | Volume | Lifetime |
-|---|---|---|---|
-| Blocks, states, indices, finalized anchor | ~100 B – 800 B | ~5 MB/day | permanent |
-| Aggregate proofs (`MultiMessageAggregate`) | 155–236 KB, median 190 KB | ~4.1 GB/day | pruned after ~1 day |
+### What a million validators costs
 
-**Engine: RocksDB.** The proof workload — six-figure-byte values written continuously and dropped
-en masse a day later — is what an LSM tree with range tombstones is built for, and the same choice
-is what ethlambda, zeam, and qlean-mini run (gean uses Pebble, the same family). The cost is a C++
-dependency in the runtime's build and trust surface; that cost is accepted for Runtime Shell, where
-the bar is memory-safe, panic-free Rust around a well-exercised store, not proof. It buys nothing in
-Verified Core and reaches nothing there.
-
-**Backend trait.** Storage sits behind a backend trait with an in-memory implementation alongside
-the RocksDB one, following ethlambda's `StorageBackend` split. Tests and ephemeral nodes run
-in-memory; the engine stays replaceable if the proof workload later moves out of the database.
-Anything that leaks one engine's semantics into the trait — range deletes above all — is documented
-at the trait, not assumed.
-
-**Proof retention: 21,600 slots (~1 day).** Proofs live in their own table keyed `slot ‖ root`, so
-pruning is a slot-ordered range delete rather than a scan. They are dropped only below
-`tip_slot − 21,600` and only when that cutoff is already finalized; non-finalized proofs are never
-touched. Blocks and states are never pruned by this path.
-
-The floor is not ours to choose: leanSpec sets `MIN_SLOTS_FOR_BLOCK_REQUESTS = 3600` (4 hours) and
-a responder **MUST** serve `BlocksByRange` over that window. Everything above it is an operational
-choice about how far behind a peer can fall and still catch up over P2P instead of needing a
-checkpoint. One day is that horizon — a node down overnight rejoins by range sync — at 6× the
-mandated floor. Note that leanSpec's own reference node satisfies the requirement in memory and
-persists no proofs at all; Verity persists them so the guarantee survives a restart.
+Measured on an Apple M4 at the mainnet preset with 1,000,000 validators
+(`verity-chain/examples/state_scale.rs`): a slot takes about 10 ms and an epoch boundary about
+1.4 s; the first `hash_tree_root` of a state, before any tree is kept, takes 6.2 s. A leanXMSS
+verification takes 12 µs, so the 1,024 signatures a block can carry take 12.6 ms on one thread
+(`verity-crypto/examples/xmss_time.rs`).
 
 ### Capability contracts
 
@@ -304,7 +280,7 @@ either side of the proof boundary:
 - `StateTransition` — `state_transition(pre_state, verified_block) -> Result<post_state>`
 - `ForkChoiceDecision` — the pure decision: `fork_choice_decision(view) -> head / safe_target / updated view`
 - `Serialization` / `HashTreeRoot` — `hash_tree_root(value) -> root`, encode / decode
-- `SignatureVerification` — verify aggregate (Type-1 / Type-2) proofs
+- `SignatureVerification` — verify a leanXMSS signature (and BLS before the upgrade)
 
 Each contract admits two implementations: a **native-Rust** implementation (the capability lives in
 Runtime Shell) or an **FFI-into-Lean** implementation provided by `verity-consensus-sys` (the capability lives
@@ -335,8 +311,8 @@ export set.
   value**, not that a linked runtime can never abort; the residual abort condition is listed in
   the [trust base](../concepts/formal-verification.md#the-trust-base).
 
-The contracts' "already-verified inputs" clause has concrete, named content: formal-leanSpec's
-theorems are proved relative to explicit well-formedness predicates — `Store.WellFormed` for the
+The contracts' "already-verified inputs" clause has concrete, named content. For the leanSpec
+model it was written for, formal-leanSpec's theorems are proved relative to explicit well-formedness predicates — `Store.WellFormed` for the
 fork-choice store, `AnchorWF` (discharged by `Reachable`) for the state, and
 `ValidatorRegistry.WellFormed` for validator keys. Maintaining those predicates across every mutation
 is Runtime Shell's half of the contract: Verified Core's theorems speak only about inputs that satisfy
@@ -376,8 +352,8 @@ Two obligations follow:
   primary target of the boundary harnesses (round-trip properties, no-panic-on-any-input,
   range enforcement — see the
   [Model-Checking Strategy](https://github.com/NyxFoundation/verity/blob/main/docs/design/model-check.md)).
-  Cross-language behavioral equivalence is additionally evidenced by shared leanSpec vectors
-  run on both sides.
+  Cross-language behavioral equivalence is additionally evidenced by shared specification
+  vectors run on both sides.
 - **Measurement.** Adopting a Lean implementation behind a contract is gated on measured
   cost, not assumed cost. One data set exists today:
   [leanSSZ](https://github.com/NyxFoundation/leanSSZ)'s C ABI PoC (Rust-caller round-trip
@@ -444,7 +420,7 @@ already in the design:
 ## Notes
 
 - What "proven" means — the artifact chain, the proposition catalog, and the trust base — is defined
-  in [Formal Verification](../concepts/formal-verification.md).
-- Function names in the diagrams (`process_block`, `on_block`, `get_head`, …) are indicative and will
-  be reconciled with [leanSpec](https://github.com/leanEthereum/leanSpec) (lstar HEAD) when
-  implementation begins.
+  in [Formal Verification](../concepts/formal-verification.md). The Lean model there was written
+  against leanSpec; it has not been carried over to pq-orbit.
+- Function names in the diagrams (`process_block`, `on_block`, `get_head`, …) are the
+  specification's.

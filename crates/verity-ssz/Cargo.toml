@@ -1,0 +1,23 @@
+[package]
+name = "verity-ssz"
+description = "SimpleSerialize for Verity: a safe Rust surface over the asm-ssz assembly library."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+# The SSZ codec and Merkleization are asm-ssz (bitminetech/asm-ssz), vendored under `vendor/`
+# and assembled by `build.rs`. This crate is the only place that calls it: it builds the type
+# descriptors, lays Rust values out in asm-ssz's `Value` form, and owns every `unsafe` call.
+# Its one dependency supplies asm-crypto's `crypto_sha256`, which asm-ssz calls.
+[dependencies]
+verity-crypto.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+
+[lints]
+workspace = true

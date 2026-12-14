@@ -11,6 +11,7 @@ on:
       - "rust-toolchain.toml"
       - "rustfmt.toml"
       - "deny.toml"
+      - "tools/pq-orbit/**"
       - ".github/workflows/rust.yml"
   pull_request:
     paths:
@@ -20,6 +21,7 @@ on:
       - "rust-toolchain.toml"
       - "rustfmt.toml"
       - "deny.toml"
+      - "tools/pq-orbit/**"
       - ".github/workflows/rust.yml"
   workflow_dispatch:
 
@@ -29,6 +31,12 @@ permissions:
 concurrency:
   group: rust-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  # The `minimal` preset. It is a feature of verity-types that changes container shapes, so
+  # `--all-features` would silently check that preset alone; the presets are named instead.
+  # The other crates' `minimal` features only pass it on and switch on the tests that need it.
+  MINIMAL: --features verity-types/minimal,verity-chain/minimal,verity-validator/minimal,verity-node/minimal,verity/minimal
 
 jobs:
   check:
@@ -45,21 +53,38 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      # `--locked` on every cargo invocation that resolves. leanSig is referenced by branch
-      # (it has to be: leanVM references it the same way, and two references to one URL make
-      # two packages), and Plonky3 by nothing at all. Both revisions are pinned in Cargo.lock
-      # and nowhere else, so a build that is allowed to re-resolve is a build that silently
-      # follows whatever those branches moved to. See the leanSig comment in Cargo.toml.
-      - name: Clippy
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      # `--locked` on every cargo invocation that resolves, so that a dependency cannot move
+      # without a lockfile diff in review.
+      #
+      # Every step runs once per preset; see `MINIMAL` above.
+      - name: Clippy (mainnet preset)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Test
-        run: cargo test --locked --all-features --workspace
+      - name: Clippy (minimal preset)
+        run: cargo clippy --locked --workspace --all-targets $MINIMAL -- -D warnings
+
+      - name: Test (mainnet preset)
+        run: cargo test --locked --workspace
+
+      - name: Test (minimal preset)
+        run: cargo test --locked --workspace $MINIMAL
 
       - name: Build
         run: cargo build --locked --workspace
 
-  coverage:
+      # The vendored assembly is the code the upstream proofs are about; it must not drift.
+      - name: Vendored asm-ssz is byte-identical to upstream
+        working-directory: crates/verity-ssz/vendor
+        run: sha256sum -c SHA256SUMS
+
+      - name: Vendored asm-crypto is byte-identical to upstream
+        working-directory: crates/verity-crypto/vendor
+        run: sha256sum -c SHA256SUMS
+
+  # A network of this client alone, on the wall clock: two validating nodes must finalize and
+  # agree, and a node that joins late must fetch the chain and agree too. About two minutes,
+  # in release mode because a debug build cannot keep up with the shortened slots.
+  localnet:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -69,15 +94,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install coverage tooling
-        run: |
-          rustup component add llvm-tools-preview
-          cargo install --locked cargo-llvm-cov --version 0.8.7
-
-      - name: Enforce workspace line coverage
+      - name: Local network finalizes
         run: >-
-          cargo llvm-cov --locked --workspace --all-features --summary-only
-          --fail-under-lines 80
+          cargo test --locked --release -p verity-node --features minimal
+          --test local_network -- --ignored --nocapture
 
   deny:
     runs-on: ubuntu-latest
@@ -91,12 +111,15 @@ jobs:
           command: check
           arguments: --locked --all-features
 
-  # Separate from the fast gate, because both of its inputs are large downloads: the
-  # production-scheme fixture tarball (~147 MB), which is how we pin container encodings to
-  # leanSpec, and the pre-generated production-scheme keys (~152 MB), which are how signing
-  # is exercised against the parameters Verity actually runs. Local `cargo test` skips both
-  # unless VERITY_FIXTURES and VERITY_TEST_KEYS point at extracted trees.
-  fixtures:
+  # consensus-specs publishes no reference tests for the PQ fork, so they are generated here
+  # from the commit pinned in tools/pq-orbit/consensus-specs.rev, by the specification's own
+  # generator. Every runner at the `minimal` preset (about half an hour when the cache
+  # misses) and ssz_static at `mainnet`. Separate from the fast gate because of that: `cargo test` skips every
+  # reference test unless VERITY_PQ_REFTESTS points at a generated tree.
+  #
+  # Coverage is measured in this job and not on its own, because the container definitions
+  # are only exercised by the vectors.
+  reftests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -106,81 +129,40 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Read fixture pin
-        id: pin
-        run: echo "sha256=$(cut -d' ' -f1 crates/verity-types/fixtures.sha256)" >> "$GITHUB_OUTPUT"
-
-      # The archive is cached, not the extracted tree. The key names the bytes it holds, so
-      # it cannot go stale: changing which suites we extract re-runs extraction on the next
-      # build, while a cache keyed only on the archive hash would keep serving whatever the
-      # previous glob happened to unpack.
-      - name: Cache production fixtures
+      # Keyed on the pinned commit and on the script that says which runners to generate, so
+      # the tree cannot go stale against either.
+      - name: Cache reference tests
+        id: vectors
         uses: actions/cache@v4
         with:
-          path: fixtures-prod-scheme.tar.gz
-          key: fixtures-archive-${{ steps.pin.outputs.sha256 }}
+          path: reftests-work/consensus-specs/reftests
+          key: pq-reftests-${{ hashFiles('tools/pq-orbit/consensus-specs.rev', 'tools/pq-orbit/reftests.sh') }}
 
-      - name: Fetch production fixtures
-        run: |
-          if [ ! -f fixtures-prod-scheme.tar.gz ]; then
-            curl -fL --retry 3 -o fixtures-prod-scheme.tar.gz \
-              https://github.com/leanEthereum/leanSpec/releases/download/latest/fixtures-prod-scheme.tar.gz
-          fi
-          sha256sum -c crates/verity-types/fixtures.sha256
+      - uses: astral-sh/setup-uv@v6
+        if: steps.vectors.outputs.cache-hit != 'true'
 
-      # Only the suites a crate actually consumes. tar fails when a pattern matches nothing,
-      # so a suite leanSpec renames or drops breaks the job here rather than quietly halving
-      # the vector count downstream.
-      #
-      # The state-transition and fork-choice trees are taken whole rather than suite by
-      # suite: each harness already names every suite it consumes and fails on any that
-      # matches no file, so listing them again here would only put the same list in two
-      # places.
-      - name: Extract consumed fixture suites
-        run: |
-          mkdir -p fixtures-prod
-          tar -xzf fixtures-prod-scheme.tar.gz -C fixtures-prod \
-            --wildcards '*/ssz/*/ssz/test_consensus_containers/*.json' \
-            '*/ssz/*/ssz/test_xmss_containers/*.json' \
-            '*/ssz/*/ssz/test_networking_containers/*.json' \
-            '*/networking_codec/*/networking/*/*.json' \
-            '*/justifiability/*/state_transition/test_justifiability/*.json' \
-            '*/slot_clock/*/chain/test_slot_clock/*.json' \
-            '*/state_transition/*/state_transition/*/*.json' \
-            '*/fork_choice/*/fork_choice/*/*.json' \
-            '*/sync/*/sync/test_checkpoint_verify/*.json' \
-            '*/sync/*/sync/test_checkpoint_verify_advanced/*.json'
+      - name: Generate reference tests
+        if: steps.vectors.outputs.cache-hit != 'true'
+        run: tools/pq-orbit/reftests.sh reftests-work all
 
-      # Pre-generated production-scheme keys, so signing tests do not pay key generation.
-      # Pinned by sha256 the same way the fixtures are, and bumped by hand.
-      - name: Read the test-key pin
-        id: keys
-        run: echo "sha256=$(cut -d' ' -f1 crates/verity-crypto/test-keys.sha256)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache test keys
-        uses: actions/cache@v4
-        with:
-          path: prod_scheme.tar.gz
-          key: test-keys-archive-${{ steps.keys.outputs.sha256 }}
-
-      - name: Fetch test keys
-        run: |
-          if [ ! -f prod_scheme.tar.gz ]; then
-            curl -fL --retry 3 -o prod_scheme.tar.gz \
-              https://github.com/leanEthereum/leansig-test-keys/releases/download/latest/prod_scheme.tar.gz
-          fi
-          sha256sum -c crates/verity-crypto/test-keys.sha256
-
-      - name: Extract test keys
-        run: |
-          mkdir -p test-keys
-          tar -xzf prod_scheme.tar.gz -C test-keys --strip-components=1
-
-      # The whole workspace, so a crate that starts consuming fixtures is picked up without
-      # editing this job. Every fixture test skips when its environment variable is unset,
-      # which is what keeps the fast gate fast.
-      - name: Fixture conformance
+      - name: Reference tests (mainnet preset)
         env:
-          VERITY_FIXTURES: ${{ github.workspace }}/fixtures-prod
-          VERITY_TEST_KEYS: ${{ github.workspace }}/test-keys
+          VERITY_PQ_REFTESTS: ${{ github.workspace }}/reftests-work/consensus-specs/reftests
         run: cargo test --locked --workspace -- --nocapture
+
+      - name: Reference tests (minimal preset)
+        env:
+          VERITY_PQ_REFTESTS: ${{ github.workspace }}/reftests-work/consensus-specs/reftests
+        run: cargo test --locked --workspace $MINIMAL -- --nocapture
+
+      - name: Install coverage tooling
+        run: |
+          rustup component add llvm-tools-preview
+          cargo install --locked cargo-llvm-cov --version 0.8.7
+
+      - name: Enforce workspace line coverage
+        env:
+          VERITY_PQ_REFTESTS: ${{ github.workspace }}/reftests-work/consensus-specs/reftests
+        run: >-
+          cargo llvm-cov --locked --workspace $MINIMAL --summary-only
+          --fail-under-lines 80

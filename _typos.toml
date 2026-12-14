@@ -8,6 +8,11 @@ extend-exclude = [
     # Vendored mdbook-mermaid assets (minified; regenerated on mdbook-mermaid bumps).
     "docs/mermaid.min.js",
     "docs/mermaid-init.js",
+    # Vendored asm-ssz and asm-crypto sources, kept byte-identical to upstream.
+    "crates/verity-ssz/vendor/",
+    "crates/verity-crypto/vendor/",
+    # Hex vectors generated from the specification.
+    "crates/verity-crypto/tests/vectors/",
 ]
 
 [default]

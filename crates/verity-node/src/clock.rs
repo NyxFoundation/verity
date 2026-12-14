@@ -1,112 +1,122 @@
-//! The node's one wall clock.
+//! The slot clock: where the wall clock stands in the chain's slots.
 //!
-//! `docs/design/concurrency.md` makes this the sole source of consensus time: the chain task
-//! reads it as channel ①, and the validator duty loop reads the same channel to know which
-//! duty is owed. Two consumers, one clock — a duty is never triggered by a callback from the
-//! chain task, so the two can never disagree about what time it is.
-//!
-//! # Latest-only is sound here
-//!
-//! The channel is a `watch`, so a consumer that was busy sees only the newest interval. That
-//! loses nothing, because `on_tick` steps to its target one interval at a time and skips no
-//! interval's action: the target is all the chain task needs to replay everything between.
-//! What it buys is that time is never queued behind itself — a node catching up does not
-//! first work through a backlog of stale ticks.
+//! A slot has three moments a validator acts at: its start (propose), the attestation
+//! deadline, and the payload attestation deadline. The fractions come from the
+//! configuration (`ATTESTATION_DUE_BPS_GLOAS`, `PAYLOAD_ATTESTATION_DUE_BPS`), as the fork
+//! choice's own `get_attestation_due_ms` and `get_payload_attestation_due_ms` read them.
 
-use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
+/// Basis points of a whole.
+const BASIS_POINTS: u64 = 10_000;
 
-use verity_chain::SlotClock;
-use verity_metrics::{Metrics, observe_elapsed};
-use verity_types::Interval;
-
-/// Milliseconds since the Unix epoch, saturating at zero before it.
-///
-/// A clock set before 1970 is not a case worth a `Result`: every accessor downstream already
-/// clamps to slot 0, which is what this saturation feeds.
-#[must_use]
-pub fn now_milliseconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+/// A moment of a slot at which a duty falls due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Phase {
+    /// The slot starts: the proposer proposes.
+    Propose,
+    /// Attesters attest.
+    Attest,
+    /// The payload timeliness committee votes.
+    AttestPayload,
 }
 
-/// Starts the interval ticker, and returns the channel it publishes on.
-///
-/// The channel opens holding the current interval rather than a placeholder, so a consumer
-/// that reads before the first tick still sees the right time.
-///
-/// The returned handle is how the ticker is stopped: aborting it drops the sender, which
-/// closes the channel and is the only shutdown signal the consumers get
-/// (`docs/design/concurrency.md`, Lifecycle).
-///
-/// Each tick records the time since the previous one (`lean_tick_interval_duration_seconds`):
-/// a late tick is the runtime being starved, which no other metric shows.
-#[must_use = "dropping the handle leaves the ticker running with no way to stop it"]
-pub fn spawn(
-    clock: SlotClock,
-    metrics: Arc<Metrics>,
-) -> (watch::Receiver<Interval>, JoinHandle<()>) {
-    let (sender, receiver) = watch::channel(clock.total_intervals(now_milliseconds()));
+/// Slots and their phases, in milliseconds since the Unix epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotClock {
+    pub genesis_time_ms: u64,
+    pub slot_duration_ms: u64,
+    pub attestation_due_bps: u64,
+    pub payload_attestation_due_bps: u64,
+}
 
-    let ticker = tokio::spawn(async move {
-        let mut previous: Option<Instant> = None;
-        loop {
-            tokio::time::sleep(clock.until_next_interval(now_milliseconds())).await;
-            if let Some(started) = previous {
-                observe_elapsed(&metrics.fork_choice.tick_interval_duration_seconds, started);
-            }
-            previous = Some(Instant::now());
+/// The wall clock, in milliseconds since the Unix epoch.
+#[must_use]
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
 
-            // A send fails only when every consumer is gone, which means the node is already
-            // shutting down and there is nothing left to tick for.
-            if sender
-                .send(clock.total_intervals(now_milliseconds()))
-                .is_err()
-            {
-                break;
+impl SlotClock {
+    /// The slot at `time_ms`; `None` before genesis.
+    #[must_use]
+    pub fn slot_at(&self, time_ms: u64) -> Option<u64> {
+        Some(time_ms.checked_sub(self.genesis_time_ms)? / self.slot_duration_ms.max(1))
+    }
+
+    /// When `phase` of `slot` falls due.
+    #[must_use]
+    pub fn time_of(&self, slot: u64, phase: Phase) -> u64 {
+        let offset = match phase {
+            Phase::Propose => 0,
+            Phase::Attest => self.slot_duration_ms * self.attestation_due_bps / BASIS_POINTS,
+            Phase::AttestPayload => {
+                self.slot_duration_ms * self.payload_attestation_due_bps / BASIS_POINTS
             }
+        };
+        self.genesis_time_ms
+            .saturating_add(slot.saturating_mul(self.slot_duration_ms))
+            .saturating_add(offset)
+    }
+
+    /// The first duty moment after `(slot, phase)`.
+    #[must_use]
+    pub fn after(slot: u64, phase: Phase) -> (u64, Phase) {
+        match phase {
+            Phase::Propose => (slot, Phase::Attest),
+            Phase::Attest => (slot, Phase::AttestPayload),
+            Phase::AttestPayload => (slot.saturating_add(1), Phase::Propose),
         }
-    });
+    }
 
-    (receiver, ticker)
+    /// The first duty moment at or after `time_ms`.
+    #[must_use]
+    pub fn next_at(&self, time_ms: u64) -> (u64, Phase) {
+        let Some(slot) = self.slot_at(time_ms) else {
+            return (0, Phase::Propose);
+        };
+        let mut moment = (slot, Phase::Propose);
+        while self.time_of(moment.0, moment.1) < time_ms {
+            moment = Self::after(moment.0, moment.1);
+        }
+        moment
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use super::*;
 
-    use verity_chain::SlotClock;
-    use verity_metrics::Metrics;
-    use verity_types::config::INTERVALS_PER_SLOT;
+    const CLOCK: SlotClock = SlotClock {
+        genesis_time_ms: 1_000_000,
+        slot_duration_ms: 6_000,
+        attestation_due_bps: 2_500,
+        payload_attestation_due_bps: 7_500,
+    };
 
-    use super::{now_milliseconds, spawn};
-
-    fn metrics() -> Arc<Metrics> {
-        Arc::new(Metrics::new().expect("registry"))
+    #[test]
+    fn slots_and_phases_follow_the_wall_clock() {
+        assert_eq!(CLOCK.slot_at(999_999), None);
+        assert_eq!(CLOCK.slot_at(1_000_000), Some(0));
+        assert_eq!(CLOCK.slot_at(1_011_999), Some(1));
+        assert_eq!(CLOCK.time_of(2, Phase::Propose), 1_012_000);
+        assert_eq!(CLOCK.time_of(2, Phase::Attest), 1_013_500);
+        assert_eq!(CLOCK.time_of(2, Phase::AttestPayload), 1_016_500);
     }
 
-    #[tokio::test]
-    async fn should_open_the_channel_at_the_current_interval() {
-        // Genesis two slots ago, so the ticker's opening value is a known interval count.
-        let genesis = now_milliseconds() / 1000 - 2 * verity_types::config::SECONDS_PER_SLOT;
-        let (receiver, ticker) = spawn(SlotClock::new(genesis), metrics());
-
-        assert!(receiver.borrow().0 >= 2 * INTERVALS_PER_SLOT);
-        ticker.abort();
-    }
-
-    #[tokio::test]
-    async fn should_advance_when_an_interval_boundary_passes() {
-        let genesis = now_milliseconds() / 1000;
-        let (mut receiver, ticker) = spawn(SlotClock::new(genesis), metrics());
-        let opening = *receiver.borrow_and_update();
-
-        receiver.changed().await.expect("the ticker is running");
-        assert!(*receiver.borrow() > opening);
-        ticker.abort();
+    #[test]
+    fn the_next_moment_is_never_in_the_past() {
+        assert_eq!(CLOCK.next_at(0), (0, Phase::Propose));
+        assert_eq!(CLOCK.next_at(1_000_000), (0, Phase::Propose));
+        assert_eq!(CLOCK.next_at(1_000_001), (0, Phase::Attest));
+        assert_eq!(CLOCK.next_at(1_001_501), (0, Phase::AttestPayload));
+        assert_eq!(CLOCK.next_at(1_004_501), (1, Phase::Propose));
+        assert_eq!(
+            SlotClock::after(u64::MAX, Phase::AttestPayload),
+            (u64::MAX, Phase::Propose)
+        );
     }
 }

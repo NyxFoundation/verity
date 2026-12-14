@@ -1,316 +1,270 @@
-//! The keys this node signs with, and keeping them able to sign.
+//! A validator's keys: its XMSS signing key and its VRF key, and the BLS key it signs with
+//! before the upgrade when its network starts in Heze.
 //!
-//! # The two schedules
-//!
-//! An XMSS key can only sign inside its *prepared window* — two bottom trees, about six days
-//! at four-second slots — and moving that window rebuilds 65,536 one-time chains. There are
-//! two moments that has to happen:
-//!
-//! - **At startup**, once, until the current slot is inside the window. A node that was down
-//!   for a year owes one rebuild per three days of downtime, which is why the advanced key is
-//!   written back to disk: the catch-up is then bounded by the downtime, not by the key's age.
-//! - **In steady state**, when the slot passes the window's midpoint, which is leanSig's own
-//!   intended cadence of about once every three days per key.
-//!
-//! # Clone-advance-swap
-//!
-//! `advance_preparation` needs `&mut`, so handing the live key to a worker would stall
-//! signing for the rebuild's duration — the failure mode zeam demonstrates. Instead the
-//! worker gets a *copy*, the original keeps signing while the rebuild runs, and the swap is a
-//! plain field replacement afterwards. The windows overlap by about three days around the
-//! current slot, so neither copy is ever unable to sign for "now". Both objects are the same
-//! key: no-reuse is carried by the duty loop's once-per-slot dedup, not by which copy signed.
-//!
-//! The copy is not a memcpy — leanSig's secret key has no `Clone`, so it goes through the
-//! canonical encoding, about 33.5 MB out and back. Far cheaper than the rebuild beside it,
-//! but not free, which is why it happens on the same schedule as the rebuild and not more
-//! often.
-//!
-//! Transcribed from `docs/design/key-management.md`, Decisions 2 and 3.
+//! The specification's keys cover `2^32` leaves and slots, and growing one hashes all of
+//! them, which takes hours. A key file therefore states the range its keys were grown over,
+//! and the keys are *pruned* to it: a pruned key's public key is not the full key's, so the
+//! range is part of the key's identity and a validator registered with a pruned key can only
+//! ever sign inside it. That is right for a test network and wrong for a real one; a real
+//! key is `first..=last` over the whole range.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::fmt;
 
-use verity_crypto::{Role, RoleKeys, SecretKey, ValidatorKeys, keystore, persist_secret_key};
-use verity_types::{Slot, ValidatorIndex};
+use verity_chain::validator::XmssSign;
+use verity_crypto::{XmssSecretKey, vrf::VrfKey};
+use verity_types::{
+    BLSPubkey, Bytes36, VRFProof, VRFRoot, XMSSPubkey, XMSSSignature, ssz::ByteVector,
+};
 
-use crate::error::DutyError;
-
-/// Every key this node holds, with the directory it loaded them from.
-#[derive(Debug)]
-pub struct Keyring {
-    directory: PathBuf,
-    validators: Vec<ValidatorKeys>,
+/// What a key file holds: two seeds and the ranges their keys are grown over.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeyFile {
+    pub xmss_seed: [u8; 32],
+    pub vrf_seed: [u8; 32],
+    /// The leaves the XMSS key can sign at. Leaf 0 signs the key's registration, so a
+    /// registered key signs from leaf 1.
+    pub first_leaf: u32,
+    pub last_leaf: u32,
+    /// The slots the VRF key can reveal: `0..=last_slot`.
+    pub last_slot: u32,
+    /// The BLS secret key of the validator before the upgrade, when its network starts in
+    /// Heze.
+    pub bls_secret: Option<[u8; 32]>,
 }
 
-impl Keyring {
-    /// Loads the keys for `indices` from a lean-quickstart key directory.
-    ///
-    /// # Errors
-    ///
-    /// [`DutyError::KeyLoad`] for every rejection the loader makes — a missing role, a key
-    /// that disagrees with the manifest, or one key covering both roles. All of them mean the
-    /// node must not start.
-    pub fn load(directory: &Path, indices: &[ValidatorIndex]) -> Result<Self, DutyError> {
+impl fmt::Debug for KeyFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The seeds are secrets.
+        write!(
+            f,
+            "KeyFile(leaves {}..={}, slots 0..={})",
+            self.first_leaf, self.last_leaf, self.last_slot
+        )
+    }
+}
+
+/// Why a key file could not be read or its keys grown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyError(pub String);
+
+impl fmt::Display for KeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "validator key: {}", self.0)
+    }
+}
+
+impl std::error::Error for KeyError {}
+
+impl KeyFile {
+    /// The file's text: one `name: value` per line.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        let mut text = format!(
+            "xmss_seed: {}\nvrf_seed: {}\nfirst_leaf: {}\nlast_leaf: {}\nlast_slot: {}\n",
+            hex::encode(self.xmss_seed),
+            hex::encode(self.vrf_seed),
+            self.first_leaf,
+            self.last_leaf,
+            self.last_slot
+        );
+        if let Some(secret) = self.bls_secret {
+            text.push_str(&format!("bls_secret: {}\n", hex::encode(secret)));
+        }
+        text
+    }
+
+    pub fn from_text(text: &str) -> Result<Self, KeyError> {
+        let field = |name: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+                .map(str::trim)
+                .ok_or_else(|| KeyError(format!("no `{name}`")))
+        };
+        let seed = |name: &str| {
+            let mut seed = [0u8; 32];
+            hex::decode_to_slice(field(name)?, &mut seed)
+                .map_err(|_| KeyError(format!("`{name}` is not 32 bytes of hex")))?;
+            Ok::<_, KeyError>(seed)
+        };
+        let number = |name: &str| {
+            field(name)?
+                .parse::<u32>()
+                .map_err(|_| KeyError(format!("`{name}` is not a number")))
+        };
         Ok(Self {
-            directory: directory.to_path_buf(),
-            validators: keystore::load(directory, indices)?,
+            xmss_seed: seed("xmss_seed")?,
+            vrf_seed: seed("vrf_seed")?,
+            first_leaf: number("first_leaf")?,
+            last_leaf: number("last_leaf")?,
+            last_slot: number("last_slot")?,
+            bls_secret: match field("bls_secret") {
+                Ok(_) => Some(seed("bls_secret")?),
+                Err(_) => None,
+            },
         })
     }
 
-    /// A keyring holding nothing, for a node that runs no validators.
-    #[must_use]
-    pub fn empty() -> Self {
-        Self {
-            directory: PathBuf::new(),
-            validators: Vec::new(),
+    /// Grow the keys.
+    pub fn grow(&self) -> Result<ValidatorKey, KeyError> {
+        if self.first_leaf == 0 || self.first_leaf > self.last_leaf {
+            return Err(KeyError(
+                "the leaves of a registered key start at 1".to_string(),
+            ));
         }
-    }
-
-    /// Whether this node performs any duty at all.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.validators.is_empty()
-    }
-
-    /// The validators this node signs for.
-    pub fn validators(&self) -> impl Iterator<Item = &ValidatorKeys> {
-        self.validators.iter()
-    }
-
-    /// One validator's keys, when this node holds them.
-    #[must_use]
-    pub fn keys_for(&self, index: ValidatorIndex) -> Option<&ValidatorKeys> {
-        self.validators
-            .iter()
-            .find(|validator| validator.index == index)
-    }
-
-    /// Advances every key until it can sign for `slot`.
-    ///
-    /// Blocking and potentially slow — minutes to hours after long downtime — so the caller
-    /// runs it off the async threads. Each advanced key is written back before the next one
-    /// starts, so an interrupted catch-up keeps whatever progress it made.
-    ///
-    /// # Errors
-    ///
-    /// [`DutyError::Preparation`] when a key's window cannot reach the slot at all, which
-    /// means the slot is outside the key's activation range: no amount of preparation
-    /// recovers it, and the node must not start.
-    pub fn prepare_for(&mut self, slot: Slot) -> Result<(), DutyError> {
-        for validator in &mut self.validators {
-            // Read out before the key is borrowed: the index is what the log line and the
-            // file name need, and taking it first keeps the borrow to the key alone.
-            let index = validator.index;
-            for role in Role::ALL {
-                let keys = role_mut(validator, role);
-                if keys.secret.check_signable(slot).is_ok() {
-                    continue;
-                }
-
-                tracing::info!(
-                    validator = index.0,
-                    ?role,
-                    slot = slot.0,
-                    "advancing key preparation to the current slot"
-                );
-                keys.secret
-                    .advance_preparation_to(slot)
-                    .map_err(DutyError::Preparation)?;
-                write_back(&self.directory, index, role, &keys.secret);
-            }
-        }
-        Ok(())
-    }
-
-    /// The keys whose prepared window `slot` has passed the midpoint of.
-    ///
-    /// The midpoint, rather than the end, is what leaves the rebuild about three days of
-    /// margin: advancing there produces a window that still covers the current slot, so the
-    /// old key stays able to sign for however long the new one takes to build.
-    #[must_use]
-    pub fn advances_due(&self, slot: Slot) -> Vec<(ValidatorIndex, Role)> {
-        self.validators
-            .iter()
-            .flat_map(|validator| {
-                Role::ALL.into_iter().filter_map(move |role| {
-                    let prepared = validator.role(role).secret.prepared_interval();
-                    let midpoint = prepared.start + (prepared.end - prepared.start) / 2;
-                    (slot.0 >= midpoint).then_some((validator.index, role))
-                })
-            })
-            .collect()
-    }
-
-    /// An independent copy of one key, for the worker that advances it off-thread.
-    ///
-    /// # Errors
-    ///
-    /// [`DutyError::KeyDuplication`] when the key does not survive its own encoding, which
-    /// would be a library bug rather than an input problem.
-    pub fn duplicate(
-        &self,
-        index: ValidatorIndex,
-        role: Role,
-    ) -> Result<Option<SecretKey>, DutyError> {
-        let Some(validator) = self.keys_for(index) else {
-            return Ok(None);
-        };
-        validator
-            .role(role)
-            .secret
-            .duplicate()
-            .map(Some)
-            .map_err(|()| DutyError::KeyDuplication)
-    }
-
-    /// Puts an advanced copy in place of the key it was made from.
-    ///
-    /// The keyring is owned by one task, so this is a field replacement with no torn state.
-    pub fn swap(&mut self, index: ValidatorIndex, role: Role, advanced: SecretKey) {
-        let Some(validator) = self
-            .validators
-            .iter_mut()
-            .find(|validator| validator.index == index)
-        else {
-            return;
-        };
-        role_mut(validator, role).secret = advanced;
-    }
-
-    /// The directory the keys came from, which is where an advanced one is written back.
-    #[must_use]
-    pub fn directory(&self) -> &Path {
-        &self.directory
-    }
-}
-
-/// The advance job the blocking worker runs: rebuild the window, then make it durable.
-///
-/// Persisting is the last step and happens *before* the key comes back, so a key the duty
-/// loop swaps in is already on disk. A failed write is logged and nothing else: it costs
-/// extra catch-up after a restart and carries no part of the no-reuse guarantee.
-#[must_use = "the advanced key has to be swapped in, or the rebuild was for nothing"]
-pub fn advance(
-    directory: &Path,
-    index: ValidatorIndex,
-    role: Role,
-    mut secret: SecretKey,
-) -> SecretKey {
-    secret.advance_preparation();
-    write_back(directory, index, role, &secret);
-    secret
-}
-
-fn write_back(directory: &Path, index: ValidatorIndex, role: Role, secret: &SecretKey) {
-    if let Err(error) = persist_secret_key(directory, index, role, secret) {
-        tracing::warn!(
-            validator = index.0,
-            ?role,
-            %error,
-            "advanced key not written back; a restart will owe the preparation again"
-        );
-    }
-}
-
-fn role_mut(validator: &mut ValidatorKeys, role: Role) -> &mut RoleKeys {
-    match role {
-        Role::Attestation => &mut validator.attestation,
-        Role::Proposal => &mut validator.proposal,
-    }
-}
-
-/// Advances in flight, so a key is never rebuilt twice at once.
-#[derive(Debug, Default)]
-pub(crate) struct AdvancesInFlight {
-    jobs: HashMap<(ValidatorIndex, Role), tokio::task::JoinHandle<SecretKey>>,
-}
-
-impl AdvancesInFlight {
-    /// Whether this key already has a rebuild running.
-    pub(crate) fn holds(&self, index: ValidatorIndex, role: Role) -> bool {
-        self.jobs.contains_key(&(index, role))
-    }
-
-    pub(crate) fn insert(
-        &mut self,
-        index: ValidatorIndex,
-        role: Role,
-        job: tokio::task::JoinHandle<SecretKey>,
-    ) {
-        self.jobs.insert((index, role), job);
-    }
-
-    /// Collects the rebuilds that have finished since the last call.
-    ///
-    /// Only finished jobs are awaited, so this never blocks the duty loop on one still
-    /// running. A job the runtime cancelled is dropped: the original key is still signing.
-    pub(crate) async fn reap(&mut self) -> Vec<(ValidatorIndex, Role, SecretKey)> {
-        let finished: Vec<(ValidatorIndex, Role)> = self
-            .jobs
-            .iter()
-            .filter(|(_, job)| job.is_finished())
-            .map(|(key, _)| *key)
-            .collect();
-
-        let mut advanced = Vec::with_capacity(finished.len());
-        for (index, role) in finished {
-            let job = self.jobs.remove(&(index, role)).expect("just listed");
-            match job.await {
-                Ok(secret) => advanced.push((index, role, secret)),
-                Err(error) => tracing::warn!(
-                    validator = index.0,
-                    ?role,
-                    %error,
-                    "key preparation worker did not finish; the original key keeps signing"
+        let xmss = XmssSecretKey::pruned(self.xmss_seed, self.first_leaf..=self.last_leaf)
+            .map_err(|error| KeyError(error.to_string()))?;
+        let vrf = VrfKey::pruned(self.vrf_seed, 0..=self.last_slot)
+            .map_err(|error| KeyError(error.to_string()))?;
+        let bls = match self.bls_secret {
+            Some(secret) => Some((
+                secret,
+                ByteVector(
+                    verity_crypto::bls::sk_to_pk(&secret)
+                        .ok_or_else(|| KeyError("`bls_secret` is not a BLS secret key".into()))?,
                 ),
-            }
-        }
-        advanced
+            )),
+            None => None,
+        };
+        Ok(ValidatorKey {
+            xmss,
+            vrf,
+            first_leaf: self.first_leaf,
+            last_leaf: self.last_leaf,
+            bls,
+        })
+    }
+}
+
+/// A validator's grown keys.
+pub struct ValidatorKey {
+    xmss: XmssSecretKey,
+    vrf: VrfKey,
+    first_leaf: u32,
+    last_leaf: u32,
+    bls: Option<([u8; 32], BLSPubkey)>,
+}
+
+impl ValidatorKey {
+    /// The validator's BLS public key before the upgrade, when it has one.
+    #[must_use]
+    pub fn bls_pubkey(&self) -> Option<BLSPubkey> {
+        self.bls.map(|(_, pubkey)| pubkey)
+    }
+
+    /// The BLS secret key.
+    #[must_use]
+    pub fn bls_secret(&self) -> Option<&[u8; 32]> {
+        self.bls.as_ref().map(|(secret, _)| secret)
+    }
+
+    /// The 72 bytes a validator registers for the upgrade: its XMSS public key, then its
+    /// VRF root.
+    #[must_use]
+    pub fn pq_data(&self) -> [u8; 72] {
+        let mut data = [0u8; 72];
+        data[..36].copy_from_slice(&self.xmss.pubkey());
+        data[36..].copy_from_slice(&self.vrf.root());
+        data
+    }
+
+    #[must_use]
+    pub fn pubkey(&self) -> XMSSPubkey {
+        ByteVector(self.xmss.pubkey())
+    }
+
+    #[must_use]
+    pub fn vrf_root(&self) -> VRFRoot {
+        ByteVector(self.vrf.root())
+    }
+
+    /// The first leaf a duty may sign at.
+    #[must_use]
+    pub fn first_leaf(&self) -> u64 {
+        u64::from(self.first_leaf)
+    }
+
+    /// The last leaf the key can sign at.
+    #[must_use]
+    pub fn last_leaf(&self) -> u64 {
+        u64::from(self.last_leaf)
+    }
+
+    /// `compute_vrf_proof(vrf_seed, slot)`.
+    #[must_use]
+    pub fn vrf_proof(&self, slot: u64) -> Option<VRFProof> {
+        let proof = self.vrf.proof(slot).ok()?;
+        VRFProof::try_from(
+            proof
+                .iter()
+                .map(|node| ByteVector(*node))
+                .collect::<Vec<_>>(),
+        )
+        .ok()
+    }
+}
+
+impl XmssSign for ValidatorKey {
+    fn xmss_sign(&self, leaf_index: u64, message: &Bytes36) -> Option<XMSSSignature> {
+        self.xmss
+            .xmss_sign(leaf_index, &message.0)
+            .ok()
+            .map(ByteVector)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use verity_crypto::{Role, SecretKey};
-    use verity_types::ValidatorIndex;
-
-    use super::{AdvancesInFlight, Keyring};
+    use super::*;
 
     #[test]
-    fn should_expose_an_empty_keyring_as_a_follower() {
-        let keyring = Keyring::empty();
-        assert!(keyring.is_empty());
-        assert_eq!(keyring.validators().count(), 0);
-        assert!(keyring.keys_for(ValidatorIndex(0)).is_none());
-        assert!(keyring.advances_due(verity_types::Slot(0)).is_empty());
-        assert!(keyring.directory().as_os_str().is_empty());
-        assert!(
-            keyring
-                .duplicate(ValidatorIndex(0), Role::Attestation)
-                .expect("missing keys are not errors")
-                .is_none()
-        );
+    fn a_key_file_round_trips_and_hides_its_seeds() {
+        let file = KeyFile {
+            xmss_seed: [3; 32],
+            vrf_seed: [4; 32],
+            first_leaf: 1,
+            last_leaf: 64,
+            last_slot: 255,
+            bls_secret: Some([5; 32]),
+        };
+        assert_eq!(KeyFile::from_text(&file.to_text()), Ok(file.clone()));
+        assert!(!format!("{file:?}").contains("0303"));
+        assert!(KeyFile::from_text("xmss_seed: 00").is_err());
     }
 
-    #[tokio::test]
-    async fn should_drop_a_failed_key_advance_without_returning_a_replacement() {
-        let mut advances = AdvancesInFlight::default();
-        let job = tokio::task::spawn_blocking(|| -> SecretKey { panic!("injected failure") });
-        let index = ValidatorIndex(3);
-        advances.insert(index, Role::Proposal, job);
-        assert!(advances.holds(index, Role::Proposal));
-
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            tokio::task::yield_now().await;
-            while advances.holds(index, Role::Proposal) {
-                let completed = advances.reap().await;
-                assert!(completed.is_empty(), "a failed job returned a key");
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the failed worker becomes observable");
-        assert!(!advances.holds(index, Role::Proposal));
+    #[test]
+    fn a_grown_key_signs_inside_its_range_only() {
+        let key = KeyFile {
+            xmss_seed: [3; 32],
+            vrf_seed: [4; 32],
+            first_leaf: 1,
+            last_leaf: 4,
+            last_slot: 7,
+            bls_secret: None,
+        }
+        .grow()
+        .expect("keys");
+        let message = Bytes36::default();
+        let signature = key.xmss_sign(2, &message).expect("a leaf of the key");
+        assert!(verity_crypto::xmss::xmss_verify(
+            &key.pubkey().0,
+            &message.0,
+            &signature.0
+        ));
+        assert_eq!(verity_crypto::xmss::xmss_leaf_index(&signature.0), 2);
+        assert!(key.xmss_sign(5, &message).is_none());
+        let proof = key.vrf_proof(7).expect("a slot of the key");
+        let raw: Vec<[u8; 36]> = proof.iter().map(|node| node.0).collect();
+        let raw: [[u8; 36]; 33] = raw.try_into().expect("33 nodes");
+        assert!(verity_crypto::vrf::vrf_verify(&key.vrf_root().0, 7, &raw));
+        assert!(key.vrf_proof(8).is_none());
+        let zero = KeyFile {
+            xmss_seed: [3; 32],
+            vrf_seed: [4; 32],
+            first_leaf: 0,
+            last_leaf: 4,
+            last_slot: 7,
+            bls_secret: None,
+        };
+        assert!(zero.grow().is_err());
     }
 }

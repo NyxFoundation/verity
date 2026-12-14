@@ -1,6 +1,6 @@
 ---
 title: Verification Tooling Adoption Strategy
-last_updated: 2026-10-29
+last_updated: 2026-12-14
 tags:
   - verification
   - model-checking
@@ -8,6 +8,9 @@ tags:
 ---
 
 # Verification Tooling Adoption Strategy
+
+> **History.** This record describes the lean-spec client, before the move to pq-orbit
+> (2026-12-13); see [the index](README.md).
 
 > Internal planning memo — not part of the published mdBook. Strategy level only:
 > it decides *which* verification techniques apply *where*, and *why*. It does not

@@ -1,6 +1,6 @@
 ---
 title: Verity Concurrency Model
-last_updated: 2026-10-29
+last_updated: 2026-12-14
 tags:
   - concurrency
   - runtime
@@ -8,6 +8,9 @@ tags:
 ---
 
 # Verity Concurrency Model
+
+> **History.** This record describes the lean-spec client, before the move to pq-orbit
+> (2026-12-13); see [the index](README.md).
 
 > Status: pre-implementation. Decisions ratified 2026-08-15. This document settles the question
 > [architecture.md](../src/reference/architecture.md) left open at the I/O Edge — which concurrency primitive
