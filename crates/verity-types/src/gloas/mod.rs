@@ -50,9 +50,10 @@ pub use execution::{
 };
 pub use fork::{BlobParameters, ForkData, compute_fork_data_root, compute_fork_digest};
 pub use misc::{
-    BeaconBlockHeader, Checkpoint, Epoch, Eth1Data, Fork, HistoricalSummary, PendingConsolidation,
-    PendingDeposit, PendingPartialWithdrawal, SignedBeaconBlockHeader, SyncAggregate,
-    SyncCommittee, Validator,
+    BeaconBlockHeader, Checkpoint, ContributionAndProof, Epoch, Eth1Data, Fork, HistoricalSummary,
+    PendingConsolidation, PendingDeposit, PendingPartialWithdrawal, SignedBeaconBlockHeader,
+    SignedContributionAndProof, SyncAggregate, SyncCommittee, SyncCommitteeContribution,
+    SyncCommitteeMessage, Validator,
 };
 pub use operations::{
     AggregateAndProof, Attestation, AttestationData, AttesterSlashing, BlsToExecutionChange,

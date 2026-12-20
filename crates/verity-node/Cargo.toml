@@ -16,16 +16,24 @@ publish = false
 # `enr` the bootnode records beside them; `libssz` decodes gossip payloads, which arrive as raw
 # bytes by design. `reqwest` and `rand` belong to the sync service alone: the checkpoint-sync
 # fetch and score-weighted peer selection respectively (`docs/design/sync.md`).
+#
+# `serde_json`, `hmac`, `sha2` and `base64` belong to the beacon node's Engine API client:
+# JSON-RPC bodies and the HS256 token that authenticates them.
 [dependencies]
+base64.workspace = true
 enr.workspace = true
 hex.workspace = true
+hmac.workspace = true
 libssz.workspace = true
 libssz-merkle.workspace = true
+libssz-types.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 serde_norway.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 verity-chain.workspace = true
@@ -46,7 +54,6 @@ libssz.workspace = true
 reqwest.workspace = true
 # Exposes only an in-process command receiver, so orchestration can be tested without sockets.
 verity-p2p = { workspace = true, features = ["test-utils"] }
-serde_json.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
 

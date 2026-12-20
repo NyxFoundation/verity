@@ -1,41 +1,53 @@
 //! Gloas fork choice: LMD-GHOST over (block, payload status) nodes.
 //!
-//! Transcribed from `specs/gloas/fork-choice.md` at `v1.7.0-beta.5`. A Gloas block is three
-//! nodes — `PENDING`, then `EMPTY` or `FULL` — because the chain can build on a block with
-//! or without its payload, and attesters vote on which.
+//! Transcribed from `specs/gloas/fork-choice.md` at `v1.7.0-beta.5`, with the handlers it
+//! inherits from `specs/phase0/fork-choice.md`. A Gloas block is three nodes — `PENDING`,
+//! then `EMPTY` or `FULL` — because the chain can build on a block with or without its
+//! payload, and attesters vote on which.
 //!
-//! # What this store is fed, and what it therefore omits
+//! # What a validator needs of it, and has
 //!
-//! Votes arrive only inside blocks: the node that drives this store subscribes to no
-//! attestation subnet and does not process gossip aggregates or PTC messages. That is
-//! enough to follow a chain and is what a non-validating node needs; it also means the
-//! pieces of the specification that exist for a node acting *within* a slot are not here:
+//! - **Time.** [`Store::on_tick`] moves the store's slot; a block's timeliness is recorded
+//!   against it, the proposer boost expires with it, and unrealized checkpoints are
+//!   realized at an epoch's first slot.
+//! - **Proposer boost**, withheld from a weak parent with an early equivocation
+//!   (`should_apply_proposer_boost`).
+//! - **Unrealized justification and the viability filter** (`compute_pulled_up_tip`,
+//!   `filter_node_tree`).
+//! - **PTC votes**, from blocks and from gossip, and with them `should_extend_payload` and
+//!   [`Store::should_build_on_full`].
+//! - **Votes from gossip** ([`Store::on_attestation`]), counted from the slot after theirs.
+//! - **Equivocating indices**, from the attester slashings blocks carry.
+//! - **Execution validity**, asked of an [`ExecutionEngine`]. A payload the engine could
+//!   not judge is admitted *optimistically*, and a chain that rests on one is reported as
+//!   such ([`Store::is_optimistic`]): it may be followed and must not be voted for.
 //!
-//! - **Proposer boost and block timeliness.** Nothing is boosted, so
-//!   `should_extend_payload` holds whenever the payload has been verified.
-//! - **`get_proposer_head` and the reorg helpers**, which only a proposer calls.
-//! - **Unrealized justification and the viability filter.** Checkpoints move when a block's
-//!   state realizes them. Every block held descends from the finalized checkpoint, which is
-//!   the half of the filter that protects against a wrong chain.
-//! - **PTC votes.** The state transition verifies the payload attestations a block
-//!   carries; the store does not keep them, because only proposer boost and
-//!   `should_build_on_full` read them.
-//! - **Equivocating indices.** An attester slashing still slashes in the state; its
-//!   attesters' latest messages are not discarded here.
+//! # What it still omits
 //!
-//! Each is additive when validator duties arrive. The store also keeps one state per
-//! unfinalized block and recomputes weights by walking ancestors, which is exact and
-//! devnet-sized; the proto-array arrives with the storage port.
+//! - **`get_proposer_head`**: proposer re-orgs are optional and not attempted; a proposer
+//!   builds on `get_head`.
+//! - **Data availability.** `is_data_available` is taken as true: no column is fetched.
+//! - **Checkpoint states.** Weights are read from the justified *block's* state, not that
+//!   state advanced to its epoch's first slot.
+//!
+//! The store keeps one state per unfinalized block and recomputes weights by walking
+//! ancestors, which is exact and devnet-sized; the proto-array arrives with the storage
+//! port.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use verity_types::gloas::{
-    BeaconState, Checkpoint, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+    Attestation, AttesterSlashing, BeaconState, Checkpoint, ExecutionPayloadEnvelope,
+    ExecutionRequests, PayloadAttestationData, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
 use verity_types::{Bytes32, Slot, ZERO_HASH};
 
-use super::block::{attesting_indices, verify_execution_payload_envelope};
-use super::helpers::{self, Committees, at};
+use super::block::{
+    attesting_indices, is_valid_indexed_attestation, payload_attesting_indices,
+    verify_execution_payload_envelope,
+};
+use super::epoch::process_justification_and_finalization;
+use super::helpers::{self, Committees, PTC_SIZE, SLOTS_PER_EPOCH, at};
 use super::{Bls, ChainConfig, Invalid, ensure, state_transition};
 
 /// `on_block`: the parent is not in the store. A node that sees this fetches the gap.
@@ -46,6 +58,56 @@ pub const PARENT_PAYLOAD_UNVERIFIED: Invalid =
     Invalid("the block builds on a parent payload that has not been verified");
 /// `on_execution_payload_envelope`: the envelope's block is not in the store.
 pub const UNKNOWN_BLOCK: Invalid = Invalid("the envelope's block is unknown");
+/// `on_execution_payload_envelope`: the execution engine found the payload invalid.
+pub const PAYLOAD_INVALID: Invalid = Invalid("the execution engine rejected the payload");
+
+/// `PROPOSER_SCORE_BOOST`, a percentage of one slot's committee weight.
+const PROPOSER_SCORE_BOOST: u64 = 40;
+/// `REORG_HEAD_WEIGHT_THRESHOLD`, likewise.
+const REORG_HEAD_WEIGHT_THRESHOLD: u64 = 20;
+/// `PAYLOAD_TIMELY_THRESHOLD` and `DATA_AVAILABILITY_TIMELY_THRESHOLD`: half the PTC.
+const PTC_THRESHOLD: usize = 256;
+/// `ATTESTATION_DUE_BPS_GLOAS`, in basis points of a slot.
+pub const ATTESTATION_DUE_BPS: u64 = 2500;
+/// `PAYLOAD_DUE_BPS`.
+pub const PAYLOAD_DUE_BPS: u64 = 5000;
+/// `PAYLOAD_ATTESTATION_DUE_BPS`.
+pub const PAYLOAD_ATTESTATION_DUE_BPS: u64 = 7500;
+
+/// What an execution engine says of a payload (`verify_and_notify_new_payload`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadVerdict {
+    /// Executed and valid.
+    Valid,
+    /// Executed and invalid: the envelope is rejected.
+    Invalid,
+    /// Not judged — the engine is syncing, unreachable, or absent. The payload is admitted
+    /// optimistically.
+    Unknown,
+}
+
+/// The execution engine, as the capability fork choice asks. Like [`Bls`], it is passed
+/// in so that this crate links no client of anything.
+pub trait ExecutionEngine {
+    /// Asks the engine to execute `envelope`'s payload. `versioned_hashes` are those of the
+    /// blob commitments the block's bid made.
+    fn new_payload(
+        &self,
+        envelope: &ExecutionPayloadEnvelope,
+        versioned_hashes: &[Bytes32],
+    ) -> PayloadVerdict;
+}
+
+/// No engine: every payload is admitted optimistically. What a node that only follows
+/// passes.
+#[derive(Debug, Clone, Copy)]
+pub struct NoEngine;
+
+impl ExecutionEngine for NoEngine {
+    fn new_payload(&self, _: &ExecutionPayloadEnvelope, _: &[Bytes32]) -> PayloadVerdict {
+        PayloadVerdict::Unknown
+    }
+}
 
 /// A node's payload status. The order is the specification's numbering, which the head
 /// tiebreak compares.
@@ -60,7 +122,7 @@ pub enum PayloadStatus {
 }
 
 /// `ForkChoiceNode`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Node {
     root: Bytes32,
     status: PayloadStatus,
@@ -74,19 +136,49 @@ struct LatestMessage {
     payload_present: bool,
 }
 
+/// What the store knows of a block's payload (`store.payloads[root]`).
+#[derive(Debug, Clone)]
+enum Payload {
+    /// No envelope has been verified.
+    Unseen,
+    /// The anchor's: trusted with the checkpoint, its envelope never seen.
+    Trusted,
+    /// Verified, with the requests the next block must repeat when it builds on it.
+    Verified {
+        requests: ExecutionRequests,
+        /// The envelope arrived before `PAYLOAD_DUE_BPS` of its own slot.
+        timely: bool,
+        /// The engine did not judge it.
+        optimistic: bool,
+    },
+}
+
 /// What the store keeps per block.
 #[derive(Debug, Clone)]
 struct BlockEntry {
     slot: Slot,
     parent_root: Bytes32,
+    proposer_index: u64,
     /// `block.body.signed_execution_payload_bid.message.block_hash`.
     block_hash: Bytes32,
     /// `…message.parent_block_hash`.
     parent_block_hash: Bytes32,
     /// `store.block_states[root]`.
     state: BeaconState,
-    /// `root in store.payloads`.
-    payload_verified: bool,
+    payload: Payload,
+    /// `store.block_timeliness[root]`: before the attestation deadline, before the PTC's.
+    timeliness: [bool; 2],
+    /// `store.unrealized_justifications[root]`.
+    unrealized_justified: Checkpoint,
+    /// `store.payload_timeliness_vote[root]` and `payload_data_availability_vote[root]`,
+    /// by PTC position: `(payload_present, blob_data_available)`.
+    ptc_votes: Vec<Option<(bool, bool)>>,
+}
+
+impl BlockEntry {
+    const fn payload_verified(&self) -> bool {
+        !matches!(self.payload, Payload::Unseen)
+    }
 }
 
 /// The head `get_head` chose.
@@ -100,13 +192,34 @@ pub struct Head {
     pub payload_status: PayloadStatus,
 }
 
+/// The three block hashes `engine_forkchoiceUpdated` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionHead {
+    /// The execution block the head node ends in.
+    pub head: Bytes32,
+    /// The justified block's parent payload: the newest execution block a justified
+    /// beacon block is known to rest on.
+    pub safe: Bytes32,
+    /// `finalized_block_bid.parent_block_hash`.
+    pub finalized: Bytes32,
+}
+
 /// `Store`.
 #[derive(Debug)]
 pub struct Store {
+    /// `get_current_slot(store)`.
+    current_slot: Slot,
     justified: Checkpoint,
     finalized: Checkpoint,
+    unrealized_justified: Checkpoint,
+    unrealized_finalized: Checkpoint,
+    proposer_boost_root: Bytes32,
+    equivocating: HashSet<u64>,
     blocks: HashMap<Bytes32, BlockEntry>,
     latest_messages: HashMap<u64, LatestMessage>,
+    /// Votes for the current slot, which count from the next (`validate_on_attestation`'s
+    /// last assertion, as a queue instead of a rejection).
+    queued_messages: Vec<(u64, LatestMessage)>,
 }
 
 impl Store {
@@ -129,16 +242,26 @@ impl Store {
         let entry = BlockEntry {
             slot: header.slot,
             parent_root: header.parent_root,
+            proposer_index: header.proposer_index.0,
             block_hash: anchor_state.latest_execution_payload_bid.block_hash,
             parent_block_hash: anchor_state.latest_execution_payload_bid.parent_block_hash,
+            payload: Payload::Trusted,
+            timeliness: [true, true],
+            unrealized_justified: checkpoint,
+            ptc_votes: vec![None; at(PTC_SIZE)],
             state: anchor_state,
-            payload_verified: true,
         };
         Self {
+            current_slot: entry.state.slot,
             justified: checkpoint,
             finalized: checkpoint,
+            unrealized_justified: checkpoint,
+            unrealized_finalized: checkpoint,
+            proposer_boost_root: ZERO_HASH,
+            equivocating: HashSet::new(),
             blocks: HashMap::from([(root, entry)]),
             latest_messages: HashMap::new(),
+            queued_messages: Vec::new(),
         }
     }
 
@@ -154,6 +277,12 @@ impl Store {
         self.justified
     }
 
+    /// `get_current_slot(store)`.
+    #[must_use]
+    pub const fn current_slot(&self) -> Slot {
+        self.current_slot
+    }
+
     /// Whether the block is in the store.
     #[must_use]
     pub fn contains(&self, root: &Bytes32) -> bool {
@@ -165,13 +294,40 @@ impl Store {
     pub fn is_payload_verified(&self, root: &Bytes32) -> bool {
         self.blocks
             .get(root)
-            .is_some_and(|entry| entry.payload_verified)
+            .is_some_and(BlockEntry::payload_verified)
     }
 
     /// The slot of a block in the store.
     #[must_use]
     pub fn slot_of(&self, root: &Bytes32) -> Option<Slot> {
         self.blocks.get(root).map(|entry| entry.slot)
+    }
+
+    /// `store.block_states[root]`.
+    #[must_use]
+    pub fn state(&self, root: &Bytes32) -> Option<&BeaconState> {
+        self.blocks.get(root).map(|entry| &entry.state)
+    }
+
+    /// `store.payloads[root].execution_requests`: what a block building on this block's
+    /// payload must carry. `None` when no envelope was verified here — the anchor's
+    /// included, which was trusted and never seen.
+    #[must_use]
+    pub fn payload_requests(&self, root: &Bytes32) -> Option<&ExecutionRequests> {
+        match &self.blocks.get(root)?.payload {
+            Payload::Verified { requests, .. } => Some(requests),
+            Payload::Unseen | Payload::Trusted => None,
+        }
+    }
+
+    /// Whether the block's envelope was verified here before `PAYLOAD_DUE_BPS` of its slot:
+    /// what a PTC member reports as `payload_present`.
+    #[must_use]
+    pub fn is_payload_timely(&self, root: &Bytes32) -> bool {
+        matches!(
+            self.blocks.get(root).map(|entry| &entry.payload),
+            Some(Payload::Verified { timely: true, .. })
+        )
     }
 
     /// How many blocks the store holds.
@@ -184,6 +340,28 @@ impl Store {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()
+    }
+
+    /// `on_tick`, at slot granularity: a new slot ends the proposer boost and lets the
+    /// votes cast for earlier slots count; a new epoch realizes the unrealized checkpoints.
+    /// A slot that is not ahead changes nothing — the wall clock may step back, the store
+    /// does not.
+    pub fn on_tick(&mut self, slot: Slot) {
+        if slot <= self.current_slot {
+            return;
+        }
+        let new_epoch = helpers::epoch_at(slot) > helpers::epoch_at(self.current_slot);
+        self.current_slot = slot;
+        self.proposer_boost_root = ZERO_HASH;
+        if new_epoch {
+            self.update_checkpoints(self.unrealized_justified, self.unrealized_finalized);
+        }
+        let queued = core::mem::take(&mut self.queued_messages);
+        let (due, later): (Vec<_>, Vec<_>) = queued
+            .into_iter()
+            .partition(|(_, message)| message.slot < slot);
+        self.queued_messages = later;
+        self.update_latest_messages(due);
     }
 
     /// `get_parent_payload_status`: `None` when the parent is not held.
@@ -231,8 +409,35 @@ impl Store {
             .map(|ancestor| ancestor.root)
     }
 
+    /// `get_shuffling_dependent_root`.
+    fn shuffling_dependent_root(&self, root: Bytes32, epoch: u64) -> Option<Bytes32> {
+        let lookahead_start =
+            helpers::start_slot(epoch.saturating_sub(helpers::MIN_SEED_LOOKAHEAD));
+        let node = Node {
+            root,
+            status: PayloadStatus::Pending,
+        };
+        self.ancestor(node, Slot(lookahead_start.0.saturating_sub(1)))
+            .map(|ancestor| ancestor.root)
+    }
+
+    /// `update_checkpoints`. A checkpoint whose block is not held — one from before the
+    /// anchor — cannot become the root of the head walk, and is left alone.
+    fn update_checkpoints(&mut self, justified: Checkpoint, finalized: Checkpoint) {
+        if justified.epoch > self.justified.epoch && self.blocks.contains_key(&justified.root) {
+            self.justified = justified;
+        }
+        if finalized.epoch > self.finalized.epoch && self.blocks.contains_key(&finalized.root) {
+            self.finalized = finalized;
+            self.prune();
+        }
+    }
+
     /// `on_block`: runs the state transition on the parent's state and, if it holds,
     /// admits the block and the votes it carries. Returns the block's root.
+    ///
+    /// `time_into_slot_ms` is how far into the store's current slot the block arrived; it
+    /// decides the block's timeliness, and with it the proposer boost.
     ///
     /// # Errors
     ///
@@ -244,7 +449,7 @@ impl Store {
         config: &ChainConfig,
         bls: &impl Bls,
         signed_block: &SignedBeaconBlock,
-        current_slot: Slot,
+        time_into_slot_ms: u64,
     ) -> Result<Bytes32, Invalid> {
         let block = &signed_block.message;
         let root = helpers::root(block);
@@ -253,11 +458,11 @@ impl Store {
         }
         let parent = self.blocks.get(&block.parent_root).ok_or(UNKNOWN_PARENT)?;
         let bid = &block.body.signed_execution_payload_bid.message;
-        if bid.parent_block_hash == parent.block_hash && !parent.payload_verified {
+        if bid.parent_block_hash == parent.block_hash && !parent.payload_verified() {
             return Err(PARENT_PAYLOAD_UNVERIFIED);
         }
         ensure!(
-            current_slot >= block.slot,
+            self.current_slot >= block.slot,
             "the block is from a future slot"
         );
         ensure!(
@@ -273,30 +478,190 @@ impl Store {
         let mut state = parent.state.clone();
         state_transition(config, bls, &mut state, signed_block)?;
 
+        // `compute_pulled_up_tip`, on a copy: what this block's chain will justify and
+        // finalize at the next epoch boundary.
+        let mut pulled_up = state.clone();
+        let (unrealized_justified, unrealized_finalized) =
+            match process_justification_and_finalization(&mut pulled_up) {
+                Ok(()) => (
+                    pulled_up.current_justified_checkpoint,
+                    pulled_up.finalized_checkpoint,
+                ),
+                Err(_) => (
+                    state.current_justified_checkpoint,
+                    state.finalized_checkpoint,
+                ),
+            };
+        drop(pulled_up);
+
+        let head_before = self.head().root;
         let justified = state.current_justified_checkpoint;
         let finalized = state.finalized_checkpoint;
+        // `record_block_timeliness`.
+        let is_current_slot = self.current_slot == block.slot;
+        let before = |bps: u64| {
+            is_current_slot && time_into_slot_ms < config.slot_duration_ms * bps / 10_000
+        };
+        let timeliness = [
+            before(ATTESTATION_DUE_BPS),
+            before(PAYLOAD_ATTESTATION_DUE_BPS),
+        ];
         self.blocks.insert(
             root,
             BlockEntry {
                 slot: block.slot,
                 parent_root: block.parent_root,
+                proposer_index: block.proposer_index.0,
                 block_hash: bid.block_hash,
                 parent_block_hash: bid.parent_block_hash,
                 state,
-                payload_verified: false,
+                payload: Payload::Unseen,
+                timeliness,
+                unrealized_justified,
+                ptc_votes: vec![None; at(PTC_SIZE)],
             },
         );
+        self.notify_ptc_messages(signed_block, root);
         self.record_block_votes(signed_block, root);
-
-        // `update_checkpoints`.
-        if justified.epoch > self.justified.epoch && self.blocks.contains_key(&justified.root) {
-            self.justified = justified;
+        for slashing in &signed_block.message.body.attester_slashings {
+            self.on_attester_slashing(slashing);
         }
-        if finalized.epoch > self.finalized.epoch && self.blocks.contains_key(&finalized.root) {
-            self.finalized = finalized;
-            self.prune();
+
+        // `update_proposer_boost_root`.
+        let epoch = helpers::epoch_at(self.current_slot);
+        if timeliness[0]
+            && self.proposer_boost_root == ZERO_HASH
+            && self.shuffling_dependent_root(head_before, epoch)
+                == self.shuffling_dependent_root(root, epoch)
+        {
+            self.proposer_boost_root = root;
+        }
+
+        self.update_checkpoints(justified, finalized);
+        // The rest of `compute_pulled_up_tip`.
+        if unrealized_justified.epoch > self.unrealized_justified.epoch {
+            self.unrealized_justified = unrealized_justified;
+        }
+        if unrealized_finalized.epoch > self.unrealized_finalized.epoch {
+            self.unrealized_finalized = unrealized_finalized;
+        }
+        if helpers::epoch_at(block.slot) < epoch {
+            self.update_checkpoints(unrealized_justified, unrealized_finalized);
         }
         Ok(root)
+    }
+
+    /// `notify_ptc_messages`: the payload attestations a block carries are its proposer's
+    /// record of the PTC's votes on the parent.
+    fn notify_ptc_messages(&mut self, signed_block: &SignedBeaconBlock, root: Bytes32) {
+        let Some(entry) = self.blocks.get(&root) else {
+            return;
+        };
+        let mut votes: Vec<(u64, PayloadAttestationData)> = Vec::new();
+        for attestation in &signed_block.message.body.payload_attestations {
+            if let Ok(indices) = payload_attesting_indices(&entry.state, attestation) {
+                votes.extend(indices.into_iter().map(|index| (index, attestation.data)));
+            }
+        }
+        for (validator_index, data) in votes {
+            let _ = self.record_ptc_vote(validator_index, &data);
+        }
+    }
+
+    /// The body of `on_payload_attestation_message` both sources share: the vote is placed
+    /// at every position the validator holds in the block's PTC.
+    fn record_ptc_vote(
+        &mut self,
+        validator_index: u64,
+        data: &PayloadAttestationData,
+    ) -> Result<(), Invalid> {
+        let entry = self
+            .blocks
+            .get_mut(&data.beacon_block_root)
+            .ok_or(Invalid("the payload attestation's block is unknown"))?;
+        // A PTC vote only speaks for the block of its own slot.
+        if data.slot != entry.slot {
+            return Ok(());
+        }
+        let positions: Vec<usize> = helpers::ptc(&entry.state, data.slot)?
+            .iter()
+            .enumerate()
+            .filter(|(_, member)| member.0 == validator_index)
+            .map(|(position, _)| position)
+            .collect();
+        ensure!(
+            !positions.is_empty(),
+            "the payload attester is not in the PTC"
+        );
+        for position in positions {
+            entry.ptc_votes[position] = Some((data.payload_present, data.blob_data_available));
+        }
+        Ok(())
+    }
+
+    /// `on_payload_attestation_message` for a message from the wire: it must be for the
+    /// current slot and carry its validator's signature.
+    ///
+    /// # Errors
+    ///
+    /// [`Invalid`] when the block is unknown, the slot is not the current one, the
+    /// validator is not in the PTC, or the signature does not verify.
+    pub fn on_payload_attestation_message(
+        &mut self,
+        bls: &impl Bls,
+        validator_index: u64,
+        data: &PayloadAttestationData,
+        signature: &[u8; 96],
+    ) -> Result<(), Invalid> {
+        let entry = self
+            .blocks
+            .get(&data.beacon_block_root)
+            .ok_or(Invalid("the payload attestation's block is unknown"))?;
+        ensure!(
+            data.slot == entry.slot,
+            "the payload attestation is not for its block's slot"
+        );
+        ensure!(
+            data.slot == self.current_slot,
+            "the payload attestation is not for the current slot"
+        );
+        let pubkey = helpers::validator(&entry.state, validator_index)?.pubkey;
+        let domain = helpers::domain(
+            &entry.state,
+            helpers::DOMAIN_PTC_ATTESTER,
+            helpers::epoch_at(data.slot),
+        );
+        ensure!(
+            bls.verify(&pubkey, &helpers::signing_root(data, domain), signature),
+            "the payload attestation's signature is invalid"
+        );
+        self.record_ptc_vote(validator_index, data)
+    }
+
+    /// `on_attester_slashing` for a slashing a valid block carried: its signatures were
+    /// checked by the transition.
+    fn on_attester_slashing(&mut self, slashing: &AttesterSlashing) {
+        let (first, second) = (&slashing.attestation_1, &slashing.attestation_2);
+        // `is_slashable_attestation_data`.
+        let double =
+            first.data != second.data && first.data.target.epoch == second.data.target.epoch;
+        let surround = first.data.source.epoch < second.data.source.epoch
+            && second.data.target.epoch < first.data.target.epoch;
+        if !(double || surround) {
+            return;
+        }
+        let others: HashSet<u64> = second
+            .attesting_indices
+            .iter()
+            .map(|index| index.0)
+            .collect();
+        self.equivocating.extend(
+            first
+                .attesting_indices
+                .iter()
+                .map(|index| index.0)
+                .filter(|index| others.contains(index)),
+        );
     }
 
     /// The attestations a block carries move latest messages (`on_attestation` with
@@ -332,9 +697,15 @@ impl Store {
             };
             messages.extend(attesters.into_iter().map(|index| (index, message)));
         }
+        self.update_latest_messages(messages);
+    }
 
-        // `update_latest_messages`.
+    /// `update_latest_messages`.
+    fn update_latest_messages(&mut self, messages: Vec<(u64, LatestMessage)>) {
         for (index, message) in messages {
+            if self.equivocating.contains(&index) {
+                continue;
+            }
             let newer = self
                 .latest_messages
                 .get(&index)
@@ -345,7 +716,7 @@ impl Store {
         }
     }
 
-    /// `validate_on_attestation` for a vote taken from a block.
+    /// `validate_on_attestation`, less its timing assertions.
     fn is_vote_placeable(
         &self,
         block_root: Bytes32,
@@ -361,40 +732,184 @@ impl Store {
             && block.slot <= slot
             && index <= 1
             && (block.slot != slot || index == 0)
-            && (index == 0 || block.payload_verified)
+            && (index == 0 || block.payload_verified())
             && self.checkpoint_block(block_root, target.epoch) == Some(target.root)
     }
 
-    /// `on_execution_payload_envelope`, up to the execution engine and data availability
-    /// (see [`verify_execution_payload_envelope`]).
+    /// `on_attestation` for an attestation from the wire. Returns its attesters. The vote
+    /// counts from the slot after its own.
+    ///
+    /// The committees are read from the attested block's state instead of the target's
+    /// checkpoint state, so an attestation whose block is more than an epoch older than its
+    /// target — a chain with an epoch of empty slots — is refused rather than misjudged.
     ///
     /// # Errors
     ///
-    /// [`Invalid`] when the envelope's block is unknown or the envelope is not the payload
-    /// that block committed to.
+    /// [`Invalid`] when the attestation cannot be placed in the store, is not for the
+    /// current or previous epoch, or its signature does not verify.
+    pub fn on_attestation(
+        &mut self,
+        bls: &impl Bls,
+        attestation: &Attestation,
+    ) -> Result<Vec<u64>, Invalid> {
+        let data = &attestation.data;
+        let current_epoch = helpers::epoch_at(self.current_slot);
+        ensure!(
+            data.target.epoch == current_epoch || data.target.epoch + 1 == current_epoch,
+            "the attestation is not for the current or previous epoch"
+        );
+        ensure!(
+            data.slot <= self.current_slot,
+            "the attestation is from a future slot"
+        );
+        ensure!(
+            self.is_vote_placeable(data.beacon_block_root, data.slot, data.index, data.target),
+            "the attestation does not fit the store"
+        );
+        let state = &self.blocks[&data.beacon_block_root].state;
+        ensure!(
+            helpers::current_epoch(state) + 1 >= data.target.epoch,
+            "the attested block is too old to give its target's committees"
+        );
+        let committees = Committees::new(state, data.target.epoch);
+        let attesters = attesting_indices(&committees, attestation)?;
+        ensure!(
+            is_valid_indexed_attestation(bls, state, &attesters, data, &attestation.signature),
+            "the attestation's signature is invalid"
+        );
+        let message = LatestMessage {
+            slot: data.slot,
+            root: data.beacon_block_root,
+            payload_present: data.index == 1,
+        };
+        let messages: Vec<_> = attesters.iter().map(|index| (*index, message)).collect();
+        if data.slot < self.current_slot {
+            self.update_latest_messages(messages);
+        } else {
+            self.queued_messages.extend(messages);
+        }
+        Ok(attesters)
+    }
+
+    /// `on_execution_payload_envelope`, with data availability taken as given (see
+    /// [`verify_execution_payload_envelope`]). `timely` says the envelope arrived before
+    /// `PAYLOAD_DUE_BPS` of its block's slot.
+    ///
+    /// # Errors
+    ///
+    /// [`Invalid`] when the envelope's block is unknown, the envelope is not the payload
+    /// that block committed to, or the engine found the payload invalid.
     pub fn on_execution_payload_envelope(
         &mut self,
         config: &ChainConfig,
         bls: &impl Bls,
+        engine: &impl ExecutionEngine,
         signed_envelope: &SignedExecutionPayloadEnvelope,
+        timely: bool,
     ) -> Result<(), Invalid> {
+        let envelope = &signed_envelope.message;
         let entry = self
             .blocks
-            .get_mut(&signed_envelope.message.beacon_block_root)
+            .get_mut(&envelope.beacon_block_root)
             .ok_or(UNKNOWN_BLOCK)?;
-        if entry.payload_verified {
+        if entry.payload_verified() {
             return Ok(());
         }
         verify_execution_payload_envelope(config, bls, &entry.state, signed_envelope)?;
-        entry.payload_verified = true;
+        let versioned_hashes: Vec<Bytes32> = entry
+            .state
+            .latest_execution_payload_bid
+            .blob_kzg_commitments
+            .iter()
+            .map(|commitment| {
+                // `kzg_commitment_to_versioned_hash`.
+                let mut hash = helpers::sha256(&[commitment]);
+                hash[0] = 0x01;
+                hash
+            })
+            .collect();
+        let optimistic = match engine.new_payload(envelope, &versioned_hashes) {
+            PayloadVerdict::Valid => false,
+            PayloadVerdict::Unknown => true,
+            PayloadVerdict::Invalid => return Err(PAYLOAD_INVALID),
+        };
+        entry.payload = Payload::Verified {
+            requests: envelope.execution_requests.clone(),
+            timely,
+            optimistic,
+        };
         Ok(())
+    }
+
+    /// Whether the chain ending in `head` rests on a payload the engine did not judge. Such
+    /// a head may be followed; it must not be attested to or built on.
+    #[must_use]
+    pub fn is_optimistic(&self, head: &Head) -> bool {
+        let mut node = Node {
+            root: head.root,
+            status: head.payload_status,
+        };
+        while let Some(entry) = self.blocks.get(&node.root) {
+            if node.status == PayloadStatus::Full
+                && matches!(
+                    entry.payload,
+                    Payload::Verified {
+                        optimistic: true,
+                        ..
+                    }
+                )
+            {
+                return true;
+            }
+            let Some(status) = self.parent_status(entry) else {
+                break;
+            };
+            node = Node {
+                root: entry.parent_root,
+                status,
+            };
+        }
+        false
+    }
+
+    /// The engine judged the execution block `head` ends in valid, and with it every
+    /// ancestor: nothing on that chain is optimistic any longer.
+    pub fn on_valid_execution_head(&mut self, head: &Head) {
+        let mut root = head.root;
+        while let Some(entry) = self.blocks.get_mut(&root) {
+            if let Payload::Verified { optimistic, .. } = &mut entry.payload {
+                *optimistic = false;
+            }
+            root = entry.parent_root;
+        }
+    }
+
+    /// What `engine_forkchoiceUpdated` is told for `head`. `None` when the head is not in
+    /// the store.
+    #[must_use]
+    pub fn execution_head(&self, head: &Head) -> Option<ExecutionHead> {
+        let entry = self.blocks.get(&head.root)?;
+        let parent_hash = |root: &Bytes32| {
+            self.blocks
+                .get(root)
+                .map_or(ZERO_HASH, |entry| entry.parent_block_hash)
+        };
+        Some(ExecutionHead {
+            head: if head.payload_status == PayloadStatus::Full {
+                entry.block_hash
+            } else {
+                entry.parent_block_hash
+            },
+            safe: parent_hash(&self.justified.root),
+            finalized: parent_hash(&self.finalized.root),
+        })
     }
 
     /// Drops every block that does not descend from the finalized checkpoint, and the
     /// votes for them.
     fn prune(&mut self) {
         let finalized = self.finalized;
-        let keep: Vec<Bytes32> = self
+        let keep: HashSet<Bytes32> = self
             .blocks
             .keys()
             .filter(|root| self.checkpoint_block(**root, finalized.epoch) == Some(finalized.root))
@@ -404,23 +919,75 @@ impl Store {
         let blocks = &self.blocks;
         self.latest_messages
             .retain(|_, message| blocks.contains_key(&message.root));
+        self.queued_messages
+            .retain(|(_, message)| blocks.contains_key(&message.root));
     }
 
     /// `is_previous_slot_payload_decision`.
-    fn is_previous_slot_payload_decision(&self, node: Node, current_slot: Slot) -> bool {
+    fn is_previous_slot_payload_decision(&self, node: Node) -> bool {
         node.status != PayloadStatus::Pending
-            && self.slot_of(&node.root).map(|slot| slot.0 + 1) == Some(current_slot.0)
+            && self.slot_of(&node.root).map(|slot| slot.0 + 1) == Some(self.current_slot.0)
     }
 
-    /// `get_payload_status_tiebreaker`. With no proposer boost, `should_extend_payload`
-    /// reduces to "the payload has been verified".
-    fn tiebreaker(&self, node: Node, current_slot: Slot) -> u8 {
-        if !self.is_previous_slot_payload_decision(node, current_slot) {
+    /// `payload_timeliness` (`data_availability == false`) and `payload_data_availability`
+    /// (`true`): whether more than half the PTC voted `expected`. A payload not verified
+    /// here is neither timely nor available, whatever the PTC says.
+    fn ptc_view(&self, root: &Bytes32, data_availability: bool, expected: bool) -> bool {
+        let Some(entry) = self.blocks.get(root) else {
+            return !expected;
+        };
+        if !entry.payload_verified() {
+            return !expected;
+        }
+        let matching = entry
+            .ptc_votes
+            .iter()
+            .flatten()
+            .filter(|(present, available)| {
+                (if data_availability {
+                    *available
+                } else {
+                    *present
+                }) == expected
+            })
+            .count();
+        matching > PTC_THRESHOLD
+    }
+
+    /// `should_build_on_full`: whether the proposer of `slot` builds on `head` with its
+    /// payload.
+    #[must_use]
+    pub fn should_build_on_full(&self, head: &Head, slot: Slot) -> bool {
+        if head.slot.0 + 1 != slot.0 {
+            return head.payload_status == PayloadStatus::Full;
+        }
+        head.payload_status == PayloadStatus::Full
+            && !self.ptc_view(&head.root, false, false)
+            && !self.ptc_view(&head.root, true, false)
+    }
+
+    /// `should_extend_payload`.
+    fn should_extend_payload(&self, root: &Bytes32) -> bool {
+        if !self.is_payload_verified(root) {
+            return false;
+        }
+        if self.ptc_view(root, false, true) && self.ptc_view(root, true, true) {
+            return true;
+        }
+        let Some(boosted) = self.blocks.get(&self.proposer_boost_root) else {
+            return true;
+        };
+        boosted.parent_root != *root || self.parent_status(boosted) == Some(PayloadStatus::Full)
+    }
+
+    /// `get_payload_status_tiebreaker`.
+    fn tiebreaker(&self, node: Node) -> u8 {
+        if !self.is_previous_slot_payload_decision(node) {
             return node.status as u8;
         }
         if node.status == PayloadStatus::Empty {
             1
-        } else if self.is_payload_verified(&node.root) {
+        } else if self.should_extend_payload(&node.root) {
             2
         } else {
             0
@@ -443,17 +1010,56 @@ impl Store {
         })
     }
 
-    /// `get_weight`, without proposer boost: the effective balance of the justified
-    /// state's active, unslashed validators whose latest message supports `node`.
-    fn weight(&self, node: Node, current_slot: Slot, voters: &[(Node, u64)]) -> u64 {
-        if self.is_previous_slot_payload_decision(node, current_slot) {
-            return 0;
-        }
+    /// `get_attestation_score`: the balance among `voters` whose vote supports `node`.
+    fn attestation_score(&self, node: Node, voters: &[(Node, u64)]) -> u64 {
         voters
             .iter()
             .filter(|(supported, _)| self.is_ancestor(*supported, node))
             .map(|(_, balance)| *balance)
             .sum()
+    }
+
+    /// `should_apply_proposer_boost`, given the weight of one slot's committee in the
+    /// justified state.
+    fn should_apply_proposer_boost(&self, voters: &[(Node, u64)], committee_weight: u64) -> bool {
+        let Some(block) = self.blocks.get(&self.proposer_boost_root) else {
+            return false;
+        };
+        let Some(parent) = self.blocks.get(&block.parent_root) else {
+            return true;
+        };
+        if parent.slot.0 + 1 < block.slot.0 {
+            return true;
+        }
+        // `is_head_weak(parent)`: its support, with the equivocators of its slot's
+        // committees counted for it.
+        let parent_node = Node {
+            root: block.parent_root,
+            status: PayloadStatus::Pending,
+        };
+        let mut weight = self.attestation_score(parent_node, voters);
+        if !self.equivocating.is_empty()
+            && let Some(justified) = self.blocks.get(&self.justified.root)
+        {
+            let committees = Committees::new(&parent.state, helpers::epoch_at(parent.slot));
+            weight += (0..committees.per_slot)
+                .flat_map(|index| committees.committee(parent.slot, index))
+                .filter(|index| self.equivocating.contains(index))
+                .filter_map(|index| justified.state.validators.get(at(*index)))
+                .map(|validator| validator.effective_balance)
+                .sum::<u64>();
+        }
+        if weight >= committee_weight * REORG_HEAD_WEIGHT_THRESHOLD / 100 {
+            return true;
+        }
+        // A weak parent from the previous slot: boost only if its proposer did not
+        // equivocate early.
+        !self.blocks.iter().any(|(root, other)| {
+            other.timeliness[1]
+                && other.proposer_index == parent.proposer_index
+                && other.slot.0 + 1 == block.slot.0
+                && *root != block.parent_root
+        })
     }
 
     /// `get_node_children`.
@@ -483,51 +1089,125 @@ impl Store {
             .collect()
     }
 
+    /// `filter_node_tree`: collects into `viable` the nodes under `node` that lead to a
+    /// leaf whose justified and finalized checkpoints agree with the store's.
+    fn filter_node_tree(&self, node: Node, viable: &mut HashSet<Node>) -> bool {
+        let children = self.children(node);
+        if !children.is_empty() {
+            let mut any = false;
+            for child in children {
+                any |= self.filter_node_tree(child, viable);
+            }
+            if any {
+                viable.insert(node);
+            }
+            return any;
+        }
+        let Some(entry) = self.blocks.get(&node.root) else {
+            return false;
+        };
+        let current_epoch = helpers::epoch_at(self.current_slot);
+        // `get_voting_source`.
+        let voting_source = if current_epoch > helpers::epoch_at(entry.slot) {
+            entry.unrealized_justified
+        } else {
+            entry.state.current_justified_checkpoint
+        };
+        let correct_justified = self.justified.epoch == 0
+            || voting_source.epoch == self.justified.epoch
+            || voting_source.epoch + 2 >= current_epoch;
+        let correct_finalized = self.finalized.epoch == 0
+            || self.checkpoint_block(node.root, self.finalized.epoch) == Some(self.finalized.root);
+        if correct_justified && correct_finalized {
+            viable.insert(node);
+            return true;
+        }
+        false
+    }
+
     /// `get_head`.
     #[must_use]
-    pub fn head(&self, current_slot: Slot) -> Head {
-        // Who votes, for what, with how much: fixed for the whole descent.
-        let voters: Vec<(Node, u64)> = self
-            .blocks
-            .get(&self.justified.root)
-            .map(|justified| {
-                let state = &justified.state;
-                let epoch = helpers::current_epoch(state);
-                self.latest_messages
-                    .iter()
-                    .filter_map(|(index, message)| {
-                        let validator = state.validators.get(at(*index))?;
-                        if !helpers::is_active(validator, epoch) || validator.slashed {
-                            return None;
-                        }
-                        Some((self.supported_node(message)?, validator.effective_balance))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
+    pub fn head(&self) -> Head {
+        let justified_root = self.justified.root;
+        let head_of = |node: Node| Head {
+            root: node.root,
+            slot: self.slot_of(&node.root).unwrap_or_default(),
+            payload_status: node.status,
+        };
         let mut head = Node {
-            root: self.justified.root,
+            root: justified_root,
             status: PayloadStatus::Pending,
         };
-        loop {
-            let best = self.children(head).into_iter().max_by_key(|child| {
-                (
-                    self.weight(*child, current_slot, &voters),
-                    child.root,
-                    self.tiebreaker(*child, current_slot),
-                )
+        let mut viable = HashSet::new();
+        if !self.filter_node_tree(head, &mut viable) {
+            return head_of(Node {
+                root: justified_root,
+                status: PayloadStatus::Empty,
             });
+        }
+
+        // Who votes, for what, with how much, and what a slot's committee weighs: fixed
+        // for the whole descent.
+        let mut voters: Vec<(Node, u64)> = Vec::new();
+        let mut committee_weight = 0;
+        if let Some(justified) = self.blocks.get(&justified_root) {
+            let state = &justified.state;
+            let epoch = helpers::current_epoch(state);
+            let mut total = 0u64;
+            for (index, validator) in state.validators.iter().enumerate() {
+                if !helpers::is_active(validator, epoch) {
+                    continue;
+                }
+                // `get_total_active_balance` counts a slashed validator until it exits;
+                // `get_attestation_score` does not let it vote.
+                total += validator.effective_balance;
+                let index = index as u64;
+                if validator.slashed || self.equivocating.contains(&index) {
+                    continue;
+                }
+                if let Some(node) = self
+                    .latest_messages
+                    .get(&index)
+                    .and_then(|message| self.supported_node(message))
+                {
+                    voters.push((node, validator.effective_balance));
+                }
+            }
+            // `calculate_committee_fraction`'s committee weight.
+            committee_weight = total.max(helpers::EFFECTIVE_BALANCE_INCREMENT) / SLOTS_PER_EPOCH;
+        }
+        let boost = self
+            .should_apply_proposer_boost(&voters, committee_weight)
+            .then(|| {
+                let node = Node {
+                    root: self.proposer_boost_root,
+                    status: PayloadStatus::Pending,
+                };
+                (node, committee_weight * PROPOSER_SCORE_BOOST / 100)
+            });
+        // `get_weight`.
+        let weight = |node: Node| {
+            if self.is_previous_slot_payload_decision(node) {
+                return 0;
+            }
+            let boosted = boost
+                .filter(|(boosted, _)| self.is_ancestor(*boosted, node))
+                .map_or(0, |(_, score)| score);
+            self.attestation_score(node, &voters) + boosted
+        };
+
+        loop {
+            let best = self
+                .children(head)
+                .into_iter()
+                .filter(|child| viable.contains(child))
+                .max_by_key(|child| (weight(*child), child.root, self.tiebreaker(*child)));
             match best {
                 Some(child) => head = child,
                 None => break,
             }
         }
-        Head {
-            root: head.root,
-            slot: self.slot_of(&head.root).unwrap_or_default(),
-            payload_status: head.status,
-        }
+        head_of(head)
     }
 }
 
@@ -643,12 +1323,40 @@ mod tests {
             BlockEntry {
                 slot: Slot(slot),
                 parent_root: parent,
+                proposer_index: u64::from(root),
                 block_hash: [root; 32],
                 parent_block_hash: if on_full { parent_hash } else { [0xff; 32] },
                 state,
-                payload_verified: payload,
+                payload: if payload {
+                    Payload::Verified {
+                        requests: requests(),
+                        timely: true,
+                        optimistic: false,
+                    }
+                } else {
+                    Payload::Unseen
+                },
+                timeliness: [false, false],
+                unrealized_justified: Checkpoint::default(),
+                ptc_votes: vec![None; at(PTC_SIZE)],
             },
         );
+    }
+
+    fn requests() -> ExecutionRequests {
+        ExecutionRequests {
+            deposits: ProgressiveList::new(),
+            withdrawals: ProgressiveList::new(),
+            consolidations: ProgressiveList::new(),
+            builder_deposits: ProgressiveList::new(),
+            builder_exits: ProgressiveList::new(),
+        }
+    }
+
+    /// The head as the store sees it at `slot`.
+    fn head_at(store: &mut Store, slot: u64) -> Head {
+        store.current_slot = Slot(slot);
+        store.head()
     }
 
     fn vote(store: &mut Store, validator: u64, slot: u64, root: u8, payload_present: bool) {
@@ -668,7 +1376,7 @@ mod tests {
         add(&mut store, 1, 1, anchor, true, true);
         add(&mut store, 2, 2, [1; 32], true, false);
 
-        let head = store.head(Slot(10));
+        let head = head_at(&mut store, 10);
         assert_eq!(head.root, [2; 32]);
         assert_eq!(head.slot, Slot(2));
         // Block 2's payload was never verified, so only its empty node exists.
@@ -683,11 +1391,11 @@ mod tests {
         vote(&mut store, 0, 1, 1, false);
         vote(&mut store, 1, 1, 2, false);
         vote(&mut store, 2, 1, 2, false);
-        assert_eq!(store.head(Slot(10)).root, [2; 32]);
+        assert_eq!(head_at(&mut store, 10).root, [2; 32]);
 
         // A later vote moves a validator's whole weight.
         vote(&mut store, 1, 2, 1, false);
-        assert_eq!(store.head(Slot(10)).root, [1; 32]);
+        assert_eq!(head_at(&mut store, 10).root, [1; 32]);
     }
 
     #[test]
@@ -698,10 +1406,10 @@ mod tests {
         vote(&mut store, 0, 2, 1, false);
         vote(&mut store, 1, 2, 1, false);
         vote(&mut store, 2, 2, 1, true);
-        assert_eq!(store.head(Slot(10)).payload_status, PayloadStatus::Empty);
+        assert_eq!(head_at(&mut store, 10).payload_status, PayloadStatus::Empty);
 
         vote(&mut store, 1, 3, 1, true);
-        assert_eq!(store.head(Slot(10)).payload_status, PayloadStatus::Full);
+        assert_eq!(head_at(&mut store, 10).payload_status, PayloadStatus::Full);
     }
 
     #[test]
@@ -711,8 +1419,8 @@ mod tests {
         vote(&mut store, 0, 2, 1, false);
         // At slot 2 the decision about slot 1's payload is still open: votes do not count,
         // and a verified payload wins the tiebreak.
-        assert_eq!(store.head(Slot(2)).payload_status, PayloadStatus::Full);
-        assert_eq!(store.head(Slot(3)).payload_status, PayloadStatus::Empty);
+        assert_eq!(head_at(&mut store, 2).payload_status, PayloadStatus::Full);
+        assert_eq!(head_at(&mut store, 3).payload_status, PayloadStatus::Empty);
     }
 
     #[test]
@@ -725,7 +1433,7 @@ mod tests {
         for validator in 0..3 {
             vote(&mut store, validator, 3, 1, true);
         }
-        let head = store.head(Slot(10));
+        let head = head_at(&mut store, 10);
         assert_eq!(
             (head.root, head.payload_status),
             ([1; 32], PayloadStatus::Full)
@@ -755,8 +1463,7 @@ mod tests {
     /// A block at `slot` on `parent` whose bid builds on execution block `parent_hash`.
     fn block(slot: u64, parent: Bytes32, parent_hash: Bytes32) -> SignedBeaconBlock {
         use verity_types::gloas::{
-            BeaconBlock, BeaconBlockBody, ExecutionRequests, SignedExecutionPayloadBid,
-            SyncAggregate,
+            BeaconBlock, BeaconBlockBody, SignedExecutionPayloadBid, SyncAggregate,
         };
         let mut bid = state(0).latest_execution_payload_bid;
         bid.parent_block_hash = parent_hash;
@@ -785,13 +1492,7 @@ mod tests {
                         signature: [0u8; 96],
                     },
                     payload_attestations: ProgressiveList::new(),
-                    parent_execution_requests: ExecutionRequests {
-                        deposits: ProgressiveList::new(),
-                        withdrawals: ProgressiveList::new(),
-                        consolidations: ProgressiveList::new(),
-                        builder_deposits: ProgressiveList::new(),
-                        builder_exits: ProgressiveList::new(),
-                    },
+                    parent_execution_requests: requests(),
                 },
             },
             signature: [0u8; 96],
@@ -811,6 +1512,9 @@ mod tests {
         fn aggregate_pubkeys(&self, _: &[[u8; 48]]) -> Option<[u8; 48]> {
             None
         }
+        fn aggregate_signatures(&self, _: &[[u8; 96]]) -> Option<[u8; 96]> {
+            None
+        }
     }
 
     #[test]
@@ -819,29 +1523,165 @@ mod tests {
         let config = ChainConfig::default();
         add(&mut store, 1, 1, anchor, true, false);
 
+        store.on_tick(Slot(1));
+        let on_empty = block(2, [1; 32], [0xff; 32]);
+        assert_eq!(
+            store.on_block(&config, &NoBls, &on_empty, 0),
+            Err(Invalid("the block is from a future slot"))
+        );
+
+        store.on_tick(Slot(10));
         let orphan = block(2, [7; 32], [0; 32]);
         assert_eq!(
-            store.on_block(&config, &NoBls, &orphan, Slot(10)),
+            store.on_block(&config, &NoBls, &orphan, 0),
             Err(UNKNOWN_PARENT)
         );
         // Builds on block 1's payload, which was never verified here.
         let on_unseen_payload = block(2, [1; 32], [1; 32]);
         assert_eq!(
-            store.on_block(&config, &NoBls, &on_unseen_payload, Slot(10)),
+            store.on_block(&config, &NoBls, &on_unseen_payload, 0),
             Err(PARENT_PAYLOAD_UNVERIFIED)
         );
         // Builds on block 1 without its payload: admitted as far as the transition, which
         // refuses the signature.
-        let on_empty = block(2, [1; 32], [0xff; 32]);
-        assert_eq!(
-            store.on_block(&config, &NoBls, &on_empty, Slot(1)),
-            Err(Invalid("the block is from a future slot"))
-        );
-        assert!(
-            store
-                .on_block(&config, &NoBls, &on_empty, Slot(10))
-                .is_err()
-        );
+        assert!(store.on_block(&config, &NoBls, &on_empty, 0).is_err());
         assert!(!store.contains(&helpers::root(&on_empty.message)));
+    }
+
+    #[test]
+    fn should_boost_a_timely_block_until_the_slot_ends() {
+        let (mut store, anchor) = store();
+        add(&mut store, 1, 1, anchor, true, true);
+        add(&mut store, 2, 1, anchor, true, true);
+        // Nobody has voted: the tie goes to the greater root.
+        assert_eq!(head_at(&mut store, 1).root, [2; 32]);
+
+        // Block 1 was the slot's timely proposal: 40% of a committee's weight breaks the tie.
+        store.proposer_boost_root = [1; 32];
+        assert_eq!(store.head().root, [1; 32]);
+
+        store.on_tick(Slot(2));
+        assert_eq!(store.head().root, [2; 32]);
+    }
+
+    #[test]
+    fn should_build_on_a_previous_slot_payload_unless_the_ptc_saw_it_late_or_unavailable() {
+        let (mut store, anchor) = store();
+        add(&mut store, 1, 1, anchor, true, true);
+        let full = Head {
+            root: [1; 32],
+            slot: Slot(1),
+            payload_status: PayloadStatus::Full,
+        };
+        // No PTC vote yet: the verified payload is built on.
+        assert!(store.should_build_on_full(&full, Slot(2)));
+        // An older head follows its own status, whatever the PTC said.
+        assert!(store.should_build_on_full(&full, Slot(5)));
+        assert!(!store.should_build_on_full(
+            &Head {
+                payload_status: PayloadStatus::Empty,
+                ..full
+            },
+            Slot(2)
+        ));
+
+        let votes = |present: bool, available: bool| {
+            let mut votes = vec![None; at(PTC_SIZE)];
+            for vote in votes.iter_mut().take(PTC_THRESHOLD + 1) {
+                *vote = Some((present, available));
+            }
+            votes
+        };
+        let entry = store.blocks.get_mut(&[1; 32]).expect("block 1");
+        entry.ptc_votes = votes(false, true);
+        assert!(!store.should_build_on_full(&full, Slot(2)));
+        let entry = store.blocks.get_mut(&[1; 32]).expect("block 1");
+        entry.ptc_votes = votes(true, false);
+        assert!(!store.should_build_on_full(&full, Slot(2)));
+        let entry = store.blocks.get_mut(&[1; 32]).expect("block 1");
+        entry.ptc_votes = votes(true, true);
+        assert!(store.should_build_on_full(&full, Slot(2)));
+    }
+
+    #[test]
+    fn should_call_a_chain_optimistic_until_the_engine_judges_its_head() {
+        let (mut store, anchor) = store();
+        add(&mut store, 1, 1, anchor, true, true);
+        add(&mut store, 2, 2, [1; 32], true, true);
+        if let Some(Payload::Verified { optimistic, .. }) = store
+            .blocks
+            .get_mut(&[1; 32])
+            .map(|entry| &mut entry.payload)
+        {
+            *optimistic = true;
+        }
+        let head = head_at(&mut store, 10);
+        assert_eq!(head.root, [2; 32]);
+        assert!(store.is_optimistic(&head));
+
+        // A chain that skips the unjudged payload does not rest on it.
+        add(&mut store, 3, 2, [1; 32], false, true);
+        let beside = Head {
+            root: [3; 32],
+            slot: Slot(2),
+            payload_status: PayloadStatus::Full,
+        };
+        assert!(!store.is_optimistic(&beside));
+
+        store.on_valid_execution_head(&head);
+        assert!(!store.is_optimistic(&head));
+    }
+
+    #[test]
+    fn should_name_the_execution_blocks_the_engine_is_told() {
+        let (mut store, anchor) = store();
+        add(&mut store, 1, 1, anchor, true, true);
+        let anchor_hash = store.blocks[&anchor].block_hash;
+        let mut head = head_at(&mut store, 10);
+        assert_eq!(head.payload_status, PayloadStatus::Full);
+        assert_eq!(
+            store.execution_head(&head).map(|hashes| hashes.head),
+            Some([1; 32])
+        );
+        // Without its payload, the head ends in the execution block it was built on.
+        head.payload_status = PayloadStatus::Empty;
+        assert_eq!(
+            store.execution_head(&head).map(|hashes| hashes.head),
+            Some(anchor_hash)
+        );
+    }
+
+    #[test]
+    fn should_count_a_vote_from_the_slot_after_its_own() {
+        let (mut store, anchor) = store();
+        add(&mut store, 1, 1, anchor, true, true);
+        add(&mut store, 2, 1, anchor, true, true);
+        vote(&mut store, 0, 1, 1, false);
+        store.current_slot = Slot(2);
+        let message = LatestMessage {
+            slot: Slot(2),
+            root: [2; 32],
+            payload_present: false,
+        };
+        store.queued_messages = vec![(1, message), (2, message)];
+        assert_eq!(store.head().root, [1; 32]);
+
+        store.on_tick(Slot(3));
+        assert_eq!(store.head().root, [2; 32]);
+        assert!(store.queued_messages.is_empty());
+    }
+
+    #[test]
+    fn should_discount_an_equivocating_validator() {
+        let (mut store, anchor) = store();
+        add(&mut store, 1, 1, anchor, true, true);
+        add(&mut store, 2, 1, anchor, true, true);
+        vote(&mut store, 0, 1, 2, false);
+        vote(&mut store, 1, 1, 2, false);
+        vote(&mut store, 2, 1, 1, false);
+        assert_eq!(head_at(&mut store, 10).root, [2; 32]);
+
+        store.equivocating.extend([0, 1]);
+        assert_eq!(store.head().root, [1; 32]);
     }
 }

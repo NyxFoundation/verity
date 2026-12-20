@@ -6110,16 +6110,20 @@ dependencies = [
 name = "verity-node"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "enr",
  "hex",
+ "hmac",
  "libssz",
  "libssz-merkle",
+ "libssz-types",
  "rand 0.10.2",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
  "serde_norway",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",

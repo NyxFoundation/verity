@@ -24,17 +24,23 @@
 //! # Nothing is relayed, deliberately
 //!
 //! Gossipsub forwards a message once the application accepts it. Accepting means the
-//! message passed the specification's gossip validation, and that needs BLS and the state
-//! transition, which Verity does not have for Gloas yet. So every message is reported as
-//! *ignored*: it is delivered to the caller and goes no further. A node that relayed what it
-//! cannot validate would be scored down by its peers for the invalid messages it carried,
-//! and would deserve it.
+//! message passed the specification's gossip validation, and the node behind this wire
+//! runs the state transition and fork choice on what it receives, not the per-topic
+//! gossip rules (first-seen, timing windows, the IGNORE/REJECT split). So every received
+//! message is reported as *ignored*: it is delivered to the caller and goes no further.
+//! A node that relayed what it has not gossip-validated would be scored down by its peers
+//! for the invalid messages it carried, and would deserve it.
+//!
+//! What the node originates is another matter: a validator's own block, payload envelope
+//! and votes are published ([`BeaconHandle::publish`]), on the attestation and
+//! sync-committee subnets as well as the global topics.
 //!
 //! # What is not here yet
 //!
-//! Discovery (peers are dialed by multiaddr), serving blocks (a node that cannot import a
-//! block has none to serve), the by-root protocols, attestation subnets, and data-column
-//! sidecars. Each is named so its absence is a decision rather than an oversight.
+//! Discovery (peers are dialed by multiaddr, so a subnet with no subscribed peer among
+//! them cannot be published to), serving blocks, the by-root protocols, subscribing to
+//! attestation subnets, and data-column sidecars. Each is named so its absence is a
+//! decision rather than an oversight.
 //!
 //! # Source
 //!

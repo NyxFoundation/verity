@@ -12,7 +12,8 @@
 //! - **`Goodbye` is an event, not a request to answer.** The protocol has no response; the
 //!   channel is dropped and the reason is reported.
 //! - **Every gossip message is reported `Ignore`** once delivered, so nothing is forwarded
-//!   (`super`, "Nothing is relayed, deliberately").
+//!   (`super`, "Nothing is relayed, deliberately"). What this node *originates* — a
+//!   validator's own block, envelope and votes — goes out through [`BeaconHandle::publish`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,12 +33,12 @@ use super::behaviour::{Behaviour, BehaviourEvent};
 use super::messages::{MetaData, Protocol, Request, Response, Status};
 use super::topic::{GossipKind, GossipTopic};
 use crate::config::MAX_PAYLOAD_SIZE;
-use crate::error::{BuildError, CommandError, RequestError};
+use crate::error::{BuildError, CommandError, PublishError, RequestError};
 use crate::service::{
     ConnectFailure, Direction, DisconnectReason, NetworkCounters, NetworkEvents, NetworkTask,
     event_channels,
 };
-use crate::wire::snappy::decompress_block;
+use crate::wire::snappy::{compress_block, decompress_block};
 
 /// The channel a `Status` request is answered on.
 pub type StatusChannel = request_response::ResponseChannel<Response>;
@@ -124,6 +125,11 @@ enum Command {
         channel: StatusChannel,
         status: Status,
     },
+    Publish {
+        kind: GossipKind,
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<(), PublishError>>,
+    },
     Disconnect {
         peer: PeerId,
     },
@@ -179,6 +185,21 @@ impl BeaconHandle {
         status: Status,
     ) -> Result<(), CommandError> {
         self.send(Command::RespondStatus { channel, status }).await
+    }
+
+    /// Publishes uncompressed SSZ bytes this node originated on a gossip channel of its
+    /// fork. A subnet the node is not subscribed to is reached through the peers that are.
+    pub async fn publish(&self, kind: GossipKind, payload: Vec<u8>) -> Result<(), PublishError> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(Command::Publish {
+                kind,
+                payload,
+                reply,
+            })
+            .await
+            .map_err(|_| PublishError::ServiceStopped)?;
+        response.await.map_err(|_| PublishError::ServiceStopped)?
     }
 
     /// Closes every connection to `peer`.
@@ -371,10 +392,30 @@ impl Service {
             Command::RespondStatus { channel, status } => {
                 self.respond(channel, Response::Status(status));
             }
+            Command::Publish {
+                kind,
+                payload,
+                reply,
+            } => {
+                let _ = reply.send(self.publish(kind, &payload));
+            }
             Command::Disconnect { peer } => {
                 let _ = self.swarm.disconnect_peer_id(peer);
             }
         }
+    }
+
+    fn publish(&mut self, kind: GossipKind, payload: &[u8]) -> Result<(), PublishError> {
+        if payload.len() > MAX_PAYLOAD_SIZE {
+            return Err(PublishError::PayloadTooLarge);
+        }
+        let topic = GossipTopic::new(kind, self.fork_digest);
+        self.swarm
+            .behaviour_mut()
+            .gossipsub
+            .publish(IdentTopic::new(topic.to_string()), compress_block(payload))
+            .map(|_| ())
+            .map_err(PublishError::from)
     }
 
     /// Sends a response. A response channel is a one-shot sender to the stream that

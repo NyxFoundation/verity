@@ -20,6 +20,9 @@ pub const EPOCHS_PER_SLASHINGS_VECTOR: usize = 8192;
 pub const JUSTIFICATION_BITS_LENGTH: usize = 4;
 /// Members of a sync committee.
 pub const SYNC_COMMITTEE_SIZE: usize = 512;
+/// Members of one of the four sync subcommittees a contribution covers:
+/// `SYNC_COMMITTEE_SIZE // SYNC_COMMITTEE_SUBNET_COUNT`.
+pub const SYNC_SUBCOMMITTEE_SIZE: usize = SYNC_COMMITTEE_SIZE / 4;
 /// Committees in a slot, which is the width of an attestation's `committee_bits`.
 pub const MAX_COMMITTEES_PER_SLOT: usize = 64;
 /// Length of a deposit's Merkle proof: `DEPOSIT_CONTRACT_TREE_DEPTH + 1`.

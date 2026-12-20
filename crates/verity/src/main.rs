@@ -34,7 +34,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use verity_node::beacon::{BeaconNode, BeaconNodeConfig, NetworkSpec};
+use verity_node::beacon::{
+    BeaconNode, BeaconNodeConfig, EngineConfig, NetworkSpec, ValidatorConfig,
+};
 use verity_node::{
     ASSIGNMENT_FILE_NAME, ConfigError, GOSSIP_DIGEST, GenesisFile, Multiaddr, Node, NodeConfig,
     assigned_validators, check_aggregate_subnets, check_committee_count, config::KEY_SUBDIRECTORY,
@@ -152,7 +154,8 @@ struct Args {
 /// The networks other than the lean one.
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Follow a Gloas beacon network from a finalized checkpoint (no validator duties).
+    /// Follow a Gloas beacon network from a finalized checkpoint and, given an execution
+    /// engine and validator keys, perform those validators' duties on it.
     Beacon(BeaconArgs),
 }
 
@@ -187,9 +190,47 @@ struct BeaconArgs {
     #[arg(long, value_name = "PATH")]
     node_key: Option<PathBuf>,
 
+    /// The execution engine's authenticated JSON-RPC endpoint (its `--authrpc` address).
+    /// Without it payloads are never executed: the node follows optimistically.
+    #[arg(long, value_name = "URL", requires = "jwt_secret")]
+    execution_endpoint: Option<String>,
+
+    /// File holding the JWT secret shared with the execution engine, as hex.
+    #[arg(long, value_name = "PATH", requires = "execution_endpoint")]
+    jwt_secret: Option<PathBuf>,
+
+    /// File holding one BLS secret key per line, as hex: the validators to perform duties
+    /// for. Devnet key handling — there is no keystore and no remote signer.
+    #[arg(long, value_name = "PATH", requires = "execution_endpoint")]
+    validator_keys: Option<PathBuf>,
+
+    /// File the slashing-protection record is kept in; created when absent. Defaults to
+    /// the keys file's path with `.protection` appended. Losing it while the keys stay in
+    /// use is how a validator gets slashed.
+    #[arg(long, value_name = "PATH", requires = "validator_keys")]
+    slashing_protection: Option<PathBuf>,
+
+    /// The execution address a proposed payload's fees go to, as hex.
+    #[arg(long, value_name = "ADDRESS", requires = "validator_keys", value_parser = parse_address)]
+    fee_recipient: Option<[u8; 20]>,
+
     /// Log at DEBUG instead of INFO.
     #[arg(short, long)]
     verbose: bool,
+}
+
+/// An execution address: 20 bytes of hex, with or without `0x`.
+fn parse_address(text: &str) -> Result<[u8; 20], String> {
+    let digits = text.strip_prefix("0x").unwrap_or(text);
+    let mut address = [0u8; 20];
+    if digits.len() != 40 || !digits.is_ascii() {
+        return Err("an address is 20 bytes of hex".to_string());
+    }
+    for (byte, pair) in address.iter_mut().zip(digits.as_bytes().chunks(2)) {
+        let pair = core::str::from_utf8(pair).map_err(|error| error.to_string())?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|error| error.to_string())?;
+    }
+    Ok(address)
 }
 
 #[tokio::main]
@@ -310,7 +351,36 @@ async fn run_beacon(args: BeaconArgs) -> Result<(), verity_node::error::NodeErro
             })?,
         );
     }
+    let engine = match (args.execution_endpoint, args.jwt_secret) {
+        (Some(endpoint), Some(jwt_secret)) => Some(EngineConfig {
+            endpoint,
+            jwt_secret,
+        }),
+        _ => None,
+    };
+    let validator = args.validator_keys.map(|keys| {
+        let mut graffiti = [0u8; 32];
+        graffiti[..6].copy_from_slice(b"verity");
+        ValidatorConfig {
+            slashing_protection: args.slashing_protection.unwrap_or_else(|| {
+                let mut path = keys.clone().into_os_string();
+                path.push(".protection");
+                PathBuf::from(path)
+            }),
+            keys,
+            fee_recipient: args.fee_recipient.unwrap_or_default(),
+            graffiti,
+        }
+    });
+    if validator
+        .as_ref()
+        .is_some_and(|validator| validator.fee_recipient == [0; 20])
+    {
+        tracing::warn!("no --fee-recipient: the fees of proposed payloads are burnt");
+    }
     let mut node = BeaconNode::start(BeaconNodeConfig {
+        engine,
+        validator,
         spec,
         checkpoint_sync_url: args.checkpoint_sync_url,
         tcp_port: args.listen_port,

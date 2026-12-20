@@ -85,8 +85,8 @@ rec_aggregation = { git = "https://github.com/leanEthereum/leanVM", rev = "e2592
 # --- BLS (beacon chain) ---------------------------------------------------------------------
 # The beacon chain's signature scheme, for the Gloas node (`docs/design/gloas-interop.md`).
 # supranational's `blst` is what every production beacon client verifies with; it is C and
-# assembly behind a `cc` build, which the tree already requires for RocksDB. Verification
-# only: Verity holds no BLS secret key.
+# assembly behind a `cc` build, which the tree already requires for RocksDB. Verification,
+# and signing for a beacon node given validator keys (`verity_node::beacon::signer`).
 blst = "0.3"
 
 # --- SSZ -----------------------------------------------------------------------------------
@@ -228,6 +228,9 @@ hex = "0.4"
 # it. This is for `verity-db`'s stored-type manifest digest, which hashes a description of the
 # schema rather than any consensus value.
 sha2 = "0.10"
+# The Engine API's JWT (HS256): both already in the tree behind libp2p.
+hmac = "0.12"
+base64 = "0.22"
 
 # --- Workspace members ---------------------------------------------------------------------
 # Declared here so a member's path appears in one place, like every external dependency.

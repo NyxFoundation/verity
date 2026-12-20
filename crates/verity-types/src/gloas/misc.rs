@@ -4,7 +4,7 @@
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::{SszBitvector, SszVector};
 
-use super::preset::SYNC_COMMITTEE_SIZE;
+use super::preset::{SYNC_COMMITTEE_SIZE, SYNC_SUBCOMMITTEE_SIZE};
 use super::{BlsPubkey, BlsSignature, Gwei, Version};
 use crate::primitives::{Bytes32, Slot, ValidatorIndex};
 
@@ -77,6 +77,40 @@ pub struct SyncCommittee {
 pub struct SyncAggregate {
     pub sync_committee_bits: SszBitvector<SYNC_COMMITTEE_SIZE>,
     pub sync_committee_signature: BlsSignature,
+}
+
+/// One sync committee member's signature over the head block root (Altair `validator.md`).
+#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct SyncCommitteeMessage {
+    pub slot: Slot,
+    pub beacon_block_root: Bytes32,
+    pub validator_index: ValidatorIndex,
+    pub signature: BlsSignature,
+}
+
+/// The messages of one sync subcommittee, aggregated.
+#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct SyncCommitteeContribution {
+    pub slot: Slot,
+    pub beacon_block_root: Bytes32,
+    pub subcommittee_index: u64,
+    pub aggregation_bits: SszBitvector<SYNC_SUBCOMMITTEE_SIZE>,
+    pub signature: BlsSignature,
+}
+
+/// A contribution and the proof that its sender was selected to aggregate it.
+#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct ContributionAndProof {
+    pub aggregator_index: ValidatorIndex,
+    pub contribution: SyncCommitteeContribution,
+    pub selection_proof: BlsSignature,
+}
+
+/// What the `sync_committee_contribution_and_proof` topic carries.
+#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct SignedContributionAndProof {
+    pub message: ContributionAndProof,
+    pub signature: BlsSignature,
 }
 
 /// The roots that replaced `historical_roots` at Capella.

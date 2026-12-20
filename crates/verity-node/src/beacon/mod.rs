@@ -1,39 +1,50 @@
-//! A Gloas beacon node that follows the chain: checkpoint anchor, sync, import, head.
+//! A Gloas beacon node: checkpoint anchor, sync, import, head — and validator duties.
 //!
 //! # What this is
 //!
-//! The second stage of Verity's Gloas support (`docs/design/gloas-interop.md`). It starts
-//! from a finalized Gloas state fetched over the Beacon API, syncs forward from it by range,
-//! and then follows gossip: every block runs the Gloas state transition with its BLS checks,
-//! every payload envelope is matched against the bid its block committed to, fork choice
-//! picks the head, and finality advances as the chain's does. `Status` reports that head
-//! and that finalized checkpoint.
+//! Verity's Gloas node (`docs/design/gloas-interop.md`). It starts from a finalized Gloas
+//! state fetched over the Beacon API, syncs forward from it by range, and then follows
+//! gossip: every block runs the Gloas state transition with its BLS checks, every payload
+//! envelope is matched against the bid its block committed to and put to the execution
+//! engine, fork choice picks the head, and finality advances as the chain's does.
+//!
+//! Given an execution engine (`engine`) and validator keys (`signer`), it also performs
+//! those validators' duties (`duties`): it proposes blocks with self-built payloads,
+//! attests, votes in the payload-timeliness committee and signs sync-committee messages.
+//! Without an engine it follows optimistically and signs nothing.
 //!
 //! # What this is not
 //!
-//! A validator, or a node others can rely on:
+//! A node others can rely on, or one to run where blobs are:
 //!
-//! - there is no execution engine behind it, so a payload is checked for consistency with
-//!   the beacon chain and never *executed*; and no data column is fetched;
-//! - because of that, gossip is still never relayed (`verity_p2p::beacon`) — forwarding a
-//!   message says "I validated this", and this node has not, fully;
-//! - blocks are not served: the by-range protocols stay outbound-only.
+//! - no data column is fetched or published, so availability is never checked and a
+//!   proposal that carries blobs cannot be backed by its sidecars;
+//! - gossip is still never relayed (`verity_p2p::beacon`), blocks are not served — the
+//!   by-range protocols stay outbound-only — and there is no discovery;
+//! - a validator's aggregation duties are not performed
+//!   (`verity_chain::gloas::validator`).
 //!
 //! # Tasks
 //!
-//! The chain task (`chain`) is the single writer of the fork-choice store. [`BeaconNode`]
-//! runs one more task that owns the peer table and reads network events; a conversation
-//! with a peer (handshake, then a range sync) and each gossip import run in tasks of their
-//! own and reach the chain only through its handle.
+//! The chain task (`chain`) is the single writer of the fork-choice store, and the only
+//! caller of the engine for anything the store depends on. [`BeaconNode`] runs one more
+//! task that owns the peer table and reads network events; a conversation with a peer
+//! (handshake, then a range sync) and each gossip import run in tasks of their own and
+//! reach the chain only through its handle. The duty task is driven by the slot clock and
+//! reaches the chain the same way.
 
 pub mod anchor;
 pub mod chain;
 pub mod config;
+pub mod duties;
+pub mod engine;
 pub mod enr;
 pub mod range;
+pub mod signer;
 
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -49,21 +60,34 @@ use verity_p2p::beacon::{
 };
 use verity_p2p::multiaddr::Protocol;
 use verity_p2p::{Multiaddr, PeerId, identity::Keypair};
-use verity_types::Slot;
 use verity_types::gloas::{
-    ForkDigest, PayloadAttestationMessage, SignedAggregateAndProof, SignedBeaconBlock,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    ExecutionAddress, ForkDigest, PayloadAttestationMessage, SignedAggregateAndProof,
+    SignedBeaconBlock, SignedContributionAndProof, SignedExecutionPayloadBid,
+    SignedExecutionPayloadEnvelope,
 };
+use verity_types::{Bytes32, Slot};
 
 pub use anchor::{Anchor, fetch_anchor};
 pub use chain::{ChainHandle, ChainView};
 pub use config::NetworkSpec;
+
+use chain::Clock;
+use duties::Duties;
+use engine::EngineClient;
+use signer::Signer;
 
 use crate::error::{ConfigError, NodeError};
 use config::epoch_of;
 
 /// How often every connected peer is pinged.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How many times one sync asks the peer where its head is now and goes on to it. A peer
+/// that keeps naming a head it does not serve is given up on.
+const SYNC_ROUNDS: usize = 8;
+
+/// How long to wait before asking again for a head the peer named and could not yet serve.
+const SYNC_RETRY: Duration = Duration::from_millis(500);
 
 /// How long shutdown waits for goodbyes to be written before closing connections anyway.
 const GOODBYE_GRACE: Duration = Duration::from_millis(500);
@@ -86,6 +110,32 @@ pub struct BeaconNodeConfig {
     pub peers: Vec<Multiaddr>,
     /// The node's libp2p identity.
     pub keypair: Keypair,
+    /// The execution engine. Without one the node follows optimistically.
+    pub engine: Option<EngineConfig>,
+    /// The validators to perform duties for. Needs an engine.
+    pub validator: Option<ValidatorConfig>,
+}
+
+/// Where the execution engine is, and the secret that authenticates to it.
+#[derive(Debug)]
+pub struct EngineConfig {
+    /// The engine's authenticated JSON-RPC endpoint.
+    pub endpoint: String,
+    /// File holding the JWT secret as hex.
+    pub jwt_secret: PathBuf,
+}
+
+/// What validator duties need.
+#[derive(Debug)]
+pub struct ValidatorConfig {
+    /// File holding one BLS secret key per line, as hex.
+    pub keys: PathBuf,
+    /// File the slashing-protection record is kept in. Created when absent.
+    pub slashing_protection: PathBuf,
+    /// Where a proposed payload's fees go.
+    pub fee_recipient: ExecutionAddress,
+    /// What a proposed block carries as graffiti.
+    pub graffiti: Bytes32,
 }
 
 /// What the node has exchanged, for logs and tests. Every counter only grows.
@@ -109,6 +159,8 @@ pub struct BeaconCounters {
     pub syncs_failed: AtomicU64,
     /// Gossip blocks and envelopes the chain task rejected.
     pub gossip_rejected: AtomicU64,
+    /// Gossip votes — aggregates, PTC messages, sync contributions — the chain task took.
+    pub gossip_votes: AtomicU64,
     /// Gossip messages decoded, all kinds.
     pub gossip_decoded: AtomicU64,
     /// Gossip blocks decoded.
@@ -136,6 +188,7 @@ pub struct BeaconNode {
     listening: watch::Receiver<Vec<Multiaddr>>,
     shutdown: watch::Sender<bool>,
     peers: JoinHandle<()>,
+    duties: Option<JoinHandle<()>>,
     network: verity_p2p::NetworkTask,
 }
 
@@ -157,7 +210,8 @@ impl BeaconNode {
             .map_or(0, |elapsed| {
                 u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
             });
-        let current_epoch = epoch_of(config.spec.slot_at(anchor.genesis_time, now_ms));
+        let current_slot = config.spec.slot_at(anchor.genesis_time, now_ms);
+        let current_epoch = epoch_of(current_slot);
         if current_epoch >= config.spec.next_fork_epoch {
             return Err(NodeError::Config(ConfigError::UnsupportedSetting {
                 setting: "fork schedule",
@@ -219,11 +273,44 @@ impl BeaconNode {
             .map_err(NodeError::Network)?;
         tracing::info!(peer_id = %handle.local_peer_id(), "beacon network started");
 
+        let engine = match &config.engine {
+            Some(engine) => Some(
+                EngineClient::new(engine.endpoint.clone(), &engine.jwt_secret)
+                    .map_err(NodeError::Config)?,
+            ),
+            None => None,
+        };
+        let signer = match (&config.validator, &engine) {
+            (Some(validator), Some(_)) => Some(
+                Signer::load(
+                    &validator.keys,
+                    &validator.slashing_protection,
+                    &anchor_state,
+                    current_slot,
+                )
+                .map_err(NodeError::Config)?,
+            ),
+            (Some(_), None) => {
+                return Err(NodeError::Config(ConfigError::UnsupportedSetting {
+                    setting: "validator keys",
+                    reason: "a validator needs an execution engine: a payload nobody executed \
+                             must not be voted for or built on"
+                        .to_string(),
+                }));
+            }
+            (None, _) => None,
+        };
+
         // The chain task stops by itself when the last handle to it is dropped.
-        let (chain, _chain_task) =
-            chain::spawn(Store::new(anchor_state), &config.spec, anchor.genesis_time);
+        let (chain, _chain_task) = chain::spawn(
+            Store::new(anchor_state),
+            &config.spec,
+            anchor.genesis_time,
+            engine.clone(),
+        );
 
         let counters = Arc::new(BeaconCounters::default());
+        let syncing = Arc::new(Mutex::new(()));
         let (listening_tx, listening) = watch::channel(Vec::new());
         let (shutdown, shutdown_rx) = watch::channel(false);
         let task = PeerTask {
@@ -234,9 +321,26 @@ impl BeaconNode {
             chain: chain.clone(),
             counters: Arc::clone(&counters),
             connected: HashSet::new(),
-            syncing: Arc::new(Mutex::new(())),
+            syncing: Arc::clone(&syncing),
             listening: listening_tx,
             shutdown: shutdown_rx,
+        };
+
+        let duties = match (signer, engine, config.validator) {
+            (Some(signer), Some(engine), Some(validator)) => {
+                let duties = Duties {
+                    clock: Clock::new(anchor.genesis_time, config.spec.clone()),
+                    chain: chain.clone(),
+                    network: handle.clone(),
+                    engine,
+                    signer,
+                    fee_recipient: validator.fee_recipient,
+                    graffiti: validator.graffiti,
+                    syncing,
+                };
+                Some(tokio::spawn(duties.run(shutdown.subscribe())))
+            }
+            _ => None,
         };
 
         Ok(Self {
@@ -249,6 +353,7 @@ impl BeaconNode {
             listening,
             shutdown,
             peers: tokio::spawn(task.run()),
+            duties,
             network: network_task,
         })
     }
@@ -314,6 +419,9 @@ impl BeaconNode {
     /// Says goodbye to every peer and stops.
     pub async fn shutdown(self) {
         let _ = self.shutdown.send(true);
+        if let Some(duties) = self.duties {
+            let _ = duties.await;
+        }
         let _ = self.peers.await;
         self.network.abort();
     }
@@ -404,8 +512,8 @@ impl PeerTask {
         }
     }
 
-    /// Blocks and payload envelopes go to the chain task; the other topics are decoded and
-    /// counted, as nothing reads them yet.
+    /// Blocks, payload envelopes and votes go to the chain task; a builder's bid is decoded
+    /// and counted, as this node takes none.
     fn on_gossip(&self, kind: GossipKind, source: PeerId, payload: &[u8]) {
         let conversation = self.conversation();
         match kind {
@@ -425,11 +533,55 @@ impl PeerTask {
                 BeaconCounters::bump(&self.counters.gossip_envelopes);
                 tokio::spawn(conversation.on_gossip_envelope(source, envelope));
             }
-            GossipKind::ExecutionPayloadBid
-            | GossipKind::PayloadAttestationMessage
-            | GossipKind::AggregateAndProof => {
-                observe_gossip(&self.counters, kind, source, payload);
+            GossipKind::PayloadAttestationMessage => {
+                let Ok(message) = PayloadAttestationMessage::from_ssz_bytes(payload) else {
+                    return undecodable(&self.counters, kind, source, payload);
+                };
+                BeaconCounters::bump(&self.counters.gossip_decoded);
+                tokio::spawn(async move {
+                    let result = conversation.chain.offer_payload_attestation(message).await;
+                    conversation.on_gossip_vote(kind, result);
+                });
             }
+            GossipKind::AggregateAndProof => {
+                let Ok(signed) = SignedAggregateAndProof::from_ssz_bytes(payload) else {
+                    return undecodable(&self.counters, kind, source, payload);
+                };
+                BeaconCounters::bump(&self.counters.gossip_decoded);
+                tokio::spawn(async move {
+                    let aggregate = signed.message.aggregate;
+                    let result = conversation.chain.offer_attestation(aggregate).await;
+                    conversation.on_gossip_vote(kind, result);
+                });
+            }
+            GossipKind::SyncContribution => {
+                let Ok(signed) = SignedContributionAndProof::from_ssz_bytes(payload) else {
+                    return undecodable(&self.counters, kind, source, payload);
+                };
+                BeaconCounters::bump(&self.counters.gossip_decoded);
+                tokio::spawn(async move {
+                    let contribution = signed.message.contribution;
+                    let result = conversation.chain.offer_contribution(contribution).await;
+                    conversation.on_gossip_vote(kind, result);
+                });
+            }
+            GossipKind::ExecutionPayloadBid => {
+                match SignedExecutionPayloadBid::from_ssz_bytes(payload) {
+                    Ok(signed) => {
+                        BeaconCounters::bump(&self.counters.gossip_decoded);
+                        let bid = &signed.message;
+                        tracing::debug!(
+                            slot = bid.slot.0,
+                            builder = bid.builder_index,
+                            value = bid.value,
+                            "gossip payload bid"
+                        );
+                    }
+                    Err(_) => undecodable(&self.counters, kind, source, payload),
+                }
+            }
+            // Published on, never subscribed to: nothing arrives here.
+            GossipKind::Attestation(_) | GossipKind::SyncCommittee(_) => {}
         }
     }
 
@@ -521,6 +673,15 @@ impl Conversation {
         }
     }
 
+    /// What became of a vote from gossip. A refusal is routine — a vote for a block this
+    /// node has not seen, or one it already counted — and only worth a debug line.
+    fn on_gossip_vote(&self, kind: GossipKind, result: Result<(), verity_chain::gloas::Invalid>) {
+        match result {
+            Ok(()) => BeaconCounters::bump(&self.counters.gossip_votes),
+            Err(reason) => tracing::debug!(?kind, %reason, "gossip vote not taken"),
+        }
+    }
+
     /// A gossip payload envelope. One that arrives ahead of its block is kept by the chain
     /// task and applied when the block is; one that is lost is fetched by range when the
     /// next block turns out to build on it.
@@ -594,12 +755,42 @@ impl Conversation {
         }
     }
 
-    /// Range-syncs from `peer` up to `to_slot`, unless a sync is already running.
-    async fn sync(&self, peer: PeerId, to_slot: Slot) {
+    /// Range-syncs from `peer` up to `to_slot`, unless a sync is already running — and then
+    /// on to wherever the peer's head has moved meanwhile, until this node stands level
+    /// with it.
+    ///
+    /// The lock is what tells the duty task the head is not the tip (`duties`), so it must
+    /// not be released on reaching a head the peer named seconds ago: a sync of a few dozen
+    /// blocks takes slots, and a validator released there proposes on a stale parent.
+    async fn sync(&self, peer: PeerId, mut to_slot: Slot) {
         // A sync already in progress is covering the same history; let it.
         let Ok(_guard) = self.syncing.try_lock() else {
             return;
         };
+        for _ in 0..SYNC_ROUNDS {
+            if !self.sync_range(peer, to_slot).await {
+                return;
+            }
+            let head_slot = self.chain.view().head.slot;
+            match self
+                .handle
+                .request(peer, Request::Status(self.status()))
+                .await
+            {
+                Ok(Response::Status(theirs)) if theirs.head_slot > head_slot => {
+                    // The peer names a block before it can serve it by range.
+                    if theirs.head_slot == to_slot {
+                        tokio::time::sleep(SYNC_RETRY).await;
+                    }
+                    to_slot = theirs.head_slot;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// One range sync up to `to_slot`. Says whether it completed.
+    async fn sync_range(&self, peer: PeerId, to_slot: Slot) -> bool {
         let from_slot = self.chain.view().head.slot;
         match range::sync(&self.handle, &self.chain, peer, self.fork_digest, to_slot).await {
             Ok(report) => {
@@ -620,10 +811,12 @@ impl Conversation {
                     finalized_epoch = view.finalized.epoch,
                     "synced"
                 );
+                true
             }
             Err(error) => {
                 BeaconCounters::bump(&self.counters.syncs_failed);
                 tracing::warn!(%peer, %error, "range sync stopped");
+                false
             }
         }
     }
@@ -632,47 +825,4 @@ impl Conversation {
 fn undecodable(counters: &BeaconCounters, kind: GossipKind, source: PeerId, payload: &[u8]) {
     BeaconCounters::bump(&counters.gossip_undecodable);
     tracing::warn!(?kind, bytes = payload.len(), %source, "undecodable gossip");
-}
-
-/// Decodes one gossip message nothing imports yet into the container its topic promises,
-/// and says what it was.
-fn observe_gossip(counters: &BeaconCounters, kind: GossipKind, source: PeerId, payload: &[u8]) {
-    let decoded = match kind {
-        // Imported by the chain task (`PeerTask::on_gossip`), not observed here.
-        GossipKind::BeaconBlock | GossipKind::ExecutionPayload => return,
-        GossipKind::ExecutionPayloadBid => {
-            SignedExecutionPayloadBid::from_ssz_bytes(payload).map(|signed| {
-                let bid = &signed.message;
-                tracing::debug!(
-                    slot = bid.slot.0,
-                    builder = bid.builder_index,
-                    value = bid.value,
-                    "gossip payload bid"
-                );
-            })
-        }
-        GossipKind::PayloadAttestationMessage => PayloadAttestationMessage::from_ssz_bytes(payload)
-            .map(|message| {
-                tracing::debug!(
-                    slot = message.data.slot.0,
-                    validator = message.validator_index.0,
-                    payload_present = message.data.payload_present,
-                    "gossip payload attestation"
-                );
-            }),
-        GossipKind::AggregateAndProof => {
-            SignedAggregateAndProof::from_ssz_bytes(payload).map(|signed| {
-                let aggregate = &signed.message.aggregate;
-                tracing::debug!(
-                    slot = aggregate.data.slot.0,
-                    aggregator = signed.message.aggregator_index.0,
-                    "gossip aggregate"
-                );
-            })
-        }
-    };
-    match decoded {
-        Ok(()) => BeaconCounters::bump(&counters.gossip_decoded),
-        Err(_) => undecodable(counters, kind, source, payload),
-    }
 }

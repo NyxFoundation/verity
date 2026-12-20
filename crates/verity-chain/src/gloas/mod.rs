@@ -15,31 +15,43 @@
 //! state. The transition therefore takes a [`Bls`] and asks it. `verity-chain` still links no
 //! cryptography; the node passes `verity-crypto`'s implementation in.
 //!
+//! # Execution is a capability too
+//!
+//! `verify_execution_payload_envelope` checks everything a consensus client can check by
+//! itself; whether the payload *executes* is asked of an [`ExecutionEngine`], passed in as
+//! [`Bls`] is. A payload the engine could not judge is admitted optimistically, and the
+//! store says which heads rest on one — those may be followed and must not be voted for.
+//!
+//! # Validator duties
+//!
+//! [`validator`] derives what a validator signs — attestations, sync-committee messages,
+//! PTC votes, blocks and their payload envelopes — from the store, and holds the pool a
+//! proposer fills its block from. It signs nothing: keys stay with the caller.
+//!
 //! # What is deliberately absent
 //!
-//! - **Execution validity.** `verify_execution_payload_envelope` checks everything a
-//!   consensus client can check by itself and stops where the specification calls the
-//!   execution engine. There is no Engine API client yet.
 //! - **Data availability.** `is_data_available` is taken as true; no column is fetched.
+//!   A validator on this module reports blob data as unavailable whenever a payload
+//!   commits to any, and must not be run on a network that carries blobs.
 //! - **Scale.** A state is hashed whole each slot and one is kept per unfinalized block.
 //!   That is exact and fits a devnet; a mainnet-sized registry needs tree caching and
 //!   structural sharing, which arrive with the storage port.
-//!
-//! The first two are why a node built on this module follows the chain and must not attest
-//! or propose on it (`docs/design/gloas-interop.md`).
 
 pub mod block;
 pub mod config;
 pub mod epoch;
 pub mod fork_choice;
 pub mod helpers;
+pub mod validator;
 
 use libssz_merkle::{HashTreeRoot, Sha2Hasher};
 use verity_types::Slot;
 use verity_types::gloas::{BeaconState, BlsPubkey, BlsSignature, SignedBeaconBlock};
 
 pub use config::ChainConfig;
-pub use fork_choice::{Head, PayloadStatus, Store};
+pub use fork_choice::{
+    ExecutionEngine, ExecutionHead, Head, NoEngine, PayloadStatus, PayloadVerdict, Store,
+};
 
 /// Why a block, an envelope, or a message is invalid: the specification assertion that
 /// failed, named.
@@ -78,6 +90,9 @@ pub trait Bls {
     ) -> bool;
     /// `eth_aggregate_pubkeys`.
     fn aggregate_pubkeys(&self, pubkeys: &[BlsPubkey]) -> Option<BlsPubkey>;
+    /// `bls.Aggregate`. The transition never calls it; a proposer does, to fold the votes
+    /// it has seen into the aggregates its block carries.
+    fn aggregate_signatures(&self, signatures: &[BlsSignature]) -> Option<BlsSignature>;
 }
 
 /// `process_slots`: advances `state` through empty slots up to `slot`, running the epoch

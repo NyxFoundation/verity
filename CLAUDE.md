@@ -96,35 +96,62 @@ rust-libp2p, RocksDB, snap) are never the subject of a harness. Facts that are e
 
 Moving Verity onto the beacon chain's Gloas fork in stages, **additive** to the lean client
 (which is untouched and still passes). Stage 1 is wire-level interop with Lighthouse;
-stage 2 follows the chain: BLS, the Gloas state transition, a compact fork choice, range
-sync and gossip import, with head and finality agreeing with Lighthouse. The design record
-is `docs/design/gloas-interop.md`; read it before extending this. Facts that break interop
-silently when wrong:
+stage 2 follows the chain: BLS, the Gloas state transition, fork choice, range sync and
+gossip import, with head and finality agreeing with Lighthouse; stage 3 adds the Engine API
+and validator duties. The design record is `docs/design/gloas-interop.md`; read it before
+extending this. Facts that break interop silently when wrong:
 
-- **Layout**: containers in `verity_types::gloas`, the transition and fork choice in
-  `verity_chain::gloas` (pure; BLS passed in as the `Bls` trait), `blst` behind
-  `verity_crypto::bls`, beacon wire in `verity_p2p::beacon`, runtime in `verity_node::beacon`
-  (`chain.rs` is the single-writer chain task), started by the `verity beacon` subcommand
-  (`--network-config`, `--checkpoint-sync-url`, `--peer`, `--listen-port`, `--enr-address`).
+- **Layout**: containers in `verity_types::gloas`; the transition, fork choice and the
+  pure derivation of validator duties (`validator.rs`: what is owed, what is signed, the
+  vote pool) in `verity_chain::gloas`, with BLS and the execution engine passed in as the
+  `Bls` and `ExecutionEngine` traits; `blst` behind `verity_crypto::bls`; beacon wire in
+  `verity_p2p::beacon`; runtime in `verity_node::beacon` — `chain.rs` is the single-writer
+  chain task, `engine.rs` the Engine API client, `duties.rs` the slot-clock duty task,
+  `signer.rs` the keys and slashing protection. Started by the `verity beacon` subcommand
+  (`--network-config`, `--checkpoint-sync-url`, `--peer`, `--listen-port`, `--enr-address`,
+  and for a validator `--execution-endpoint`, `--jwt-secret`, `--validator-keys`,
+  `--slashing-protection`, `--fee-recipient`).
 - **Joining is checkpoint sync from a Gloas state only** (owner instruction). No pre-Gloas
   container exists and none should be added. Mainnet preset only.
 - **Spec revision is consensus-specs v1.7.0-beta.5**, what Lighthouse tracks — not `master`.
-- **It is a follower, not a validator.** There is no Engine API, so payloads are checked
-  against the beacon state and never executed, and no data column is fetched. For that
-  reason gossip is still never relayed, by-range protocols are outbound-only, and the node
-  must not attest or propose until execution is verified.
-- **Fork choice omits** proposer boost, the proposer-head helpers, unrealized justification,
-  PTC vote tracking and equivocation discounting. Do not read their absence as a bug, and do
-  not build a validator on this store before they exist.
-- **Devnet scale only**: every block keeps its post-state in memory, nothing is persisted.
+- **Engine API shapes come from the Lighthouse and geth sources**, not a published text:
+  `engine_newPayloadV5` (payload with `blockAccessList` and `slotNumber`, versioned hashes,
+  parent beacon block root, EIP-7685 request list with types 0x00–0x04),
+  `engine_forkchoiceUpdatedV4` (attributes with `slotNumber` and `targetGasLimit`, and a
+  third `custodyColumns` parameter sent as null), `engine_getPayloadV6`. Re-read both
+  sources when either image moves.
+- **Without an engine the node only follows.** Every payload is then admitted
+  optimistically, and no duty is performed on an optimistic head. `--validator-keys`
+  without `--execution-endpoint` is refused.
+- **Duties are gated three ways**: no range sync running, head within an epoch of the
+  clock, head not optimistic. The sync lock is held until the node is level with the
+  peer's *current* head (it re-asks `Status`); releasing it earlier makes a restarting node
+  propose on a half-synced head (seen twice on the devnet: the block is orphaned).
+- **Slashing protection is a file, and it is load-bearing**: `<keys>.protection` by
+  default, one line per validator (`index block_slot source_epoch target_epoch`), synced
+  before each signature. A validator it has never seen signs nothing for the slot and
+  epoch of first sight. It is not EIP-3076 and imports none. Keys are raw hex secret keys,
+  one per line — devnet key handling.
+- **It is a devnet validator, not an honest mainnet one.** It does not aggregate
+  (attestations or sync contributions), takes no builder bid, publishes no data-column
+  sidecar (a proposed payload with blobs will be voted unavailable), never re-orgs as
+  proposer, still relays no gossip and serves no blocks, and has no discovery — it
+  publishes attestations to whichever connected peers subscribe to the subnet.
+- **Fork choice omits** `get_proposer_head`, checkpoint states (weights come from the
+  justified block's state) and data availability. Do not read their absence as a bug.
+- **Devnet scale only**: every block keeps its post-state in memory; the only thing
+  persisted is the slashing-protection record.
 - **Untested against real blocks**: deposits, exits, slashings, consolidations, builder
-  flows, sync-committee rotation. The consensus-spec vectors are not wired in yet.
+  flows, sync-committee rotation. The consensus-spec vectors are not wired in yet — that
+  now includes the fork-choice rules a validator's votes depend on.
 - **`MetaData.custody_group_count` must be ≥ 4** or Lighthouse bans the peer 20 s after the
   handshake. The fork digest needs `BLOB_SCHEDULE` (EIP-7892), not just the fork version.
 - **Conformance** is checked against a live Lighthouse: `VERITY_GLOAS_VECTORS=<dir>
   cargo test -p verity-types --test gloas_devnet_vectors` (skips without the variable), and
-  by running `verity beacon` beside it and comparing `finality_checkpoints` and the head
-  root (steps in the design record). A state-root mismatch stops the sync loudly.
+  by running `verity beacon` beside it — as a follower comparing `finality_checkpoints` and
+  the head root, and as a validator by taking over one participant's keys and checking its
+  blocks are canonical and its attestations included (steps in the design record). A
+  state-root mismatch stops the sync loudly.
 
 ## Devnet interop (2026-09-11)
 

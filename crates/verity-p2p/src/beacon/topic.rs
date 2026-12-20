@@ -1,8 +1,10 @@
 //! The gossip topic grammar: `/eth2/{fork_digest}/{name}/ssz_snappy`.
 //!
-//! The fork digest is rendered as eight lowercase hex digits with no `0x`. Only the global
-//! topics a node needs to observe a Gloas chain are named; attestation subnets and
-//! data-column subnets are not subscribed (`super`, "What is not here yet").
+//! The fork digest is rendered as eight lowercase hex digits with no `0x`. The global topics
+//! a node needs to follow a Gloas chain and to fill a block are subscribed
+//! ([`GossipKind::ALL`]). The attestation and sync-committee subnets are named so that a
+//! validator can publish its own messages on them; they are not subscribed, and
+//! data-column subnets are not named at all (`super`, "What is not here yet").
 
 use std::fmt;
 
@@ -26,30 +28,41 @@ pub enum GossipKind {
     PayloadAttestationMessage,
     /// `SignedAggregateAndProof`.
     AggregateAndProof,
+    /// `SignedContributionAndProof` — a sync subcommittee's aggregated messages.
+    SyncContribution,
+    /// `SingleAttestation` on `beacon_attestation_{subnet_id}`. Publish-only.
+    Attestation(u8),
+    /// `SyncCommitteeMessage` on `sync_committee_{subnet_id}`. Publish-only.
+    SyncCommittee(u8),
 }
 
 impl GossipKind {
-    /// Every kind, in subscription order.
-    pub const ALL: [Self; 5] = [
+    /// Every subscribed kind, in subscription order.
+    pub const ALL: [Self; 6] = [
         Self::BeaconBlock,
         Self::ExecutionPayload,
         Self::ExecutionPayloadBid,
         Self::PayloadAttestationMessage,
         Self::AggregateAndProof,
+        Self::SyncContribution,
     ];
 
     /// The `name` segment.
     #[must_use]
-    pub const fn name(self) -> &'static str {
+    pub fn name(self) -> String {
         match self {
-            Self::BeaconBlock => "beacon_block",
-            Self::ExecutionPayload => "execution_payload",
-            Self::ExecutionPayloadBid => "execution_payload_bid",
-            Self::PayloadAttestationMessage => "payload_attestation_message",
-            Self::AggregateAndProof => "beacon_aggregate_and_proof",
+            Self::BeaconBlock => "beacon_block".to_string(),
+            Self::ExecutionPayload => "execution_payload".to_string(),
+            Self::ExecutionPayloadBid => "execution_payload_bid".to_string(),
+            Self::PayloadAttestationMessage => "payload_attestation_message".to_string(),
+            Self::AggregateAndProof => "beacon_aggregate_and_proof".to_string(),
+            Self::SyncContribution => "sync_committee_contribution_and_proof".to_string(),
+            Self::Attestation(subnet) => format!("beacon_attestation_{subnet}"),
+            Self::SyncCommittee(subnet) => format!("sync_committee_{subnet}"),
         }
     }
 
+    /// Only the subscribed kinds parse: nothing arrives on a topic that was never joined.
     fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.name() == name)
     }
@@ -134,6 +147,14 @@ mod tests {
         assert_eq!(
             GossipTopic::new(GossipKind::ExecutionPayload, DIGEST).to_string(),
             "/eth2/254fa0bf/execution_payload/ssz_snappy"
+        );
+        assert_eq!(
+            GossipTopic::new(GossipKind::Attestation(17), DIGEST).to_string(),
+            "/eth2/254fa0bf/beacon_attestation_17/ssz_snappy"
+        );
+        assert_eq!(
+            GossipTopic::new(GossipKind::SyncCommittee(3), DIGEST).to_string(),
+            "/eth2/254fa0bf/sync_committee_3/ssz_snappy"
         );
     }
 

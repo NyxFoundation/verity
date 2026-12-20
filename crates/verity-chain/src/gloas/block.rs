@@ -578,6 +578,24 @@ fn expected_withdrawals(state: &BeaconState) -> Result<ExpectedWithdrawals, Inva
     })
 }
 
+/// The withdrawals the payload of the block being built on `state` must pay out:
+/// `prepare_execution_payload`'s choice between the withdrawals a full parent leaves due
+/// and the ones an empty parent left unpaid. `state` has been advanced to the block's slot;
+/// `parent_requests` is given when the block builds on its parent's payload.
+pub(super) fn payload_withdrawals(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    state: &BeaconState,
+    parent_requests: Option<&ExecutionRequests>,
+) -> Result<Vec<Withdrawal>, Invalid> {
+    let Some(requests) = parent_requests else {
+        return Ok(state.payload_expected_withdrawals.to_vec());
+    };
+    let mut state = state.clone();
+    apply_parent_execution_payload(config, bls, &mut state, requests)?;
+    Ok(expected_withdrawals(&state)?.withdrawals)
+}
+
 fn process_withdrawals(state: &mut BeaconState) -> Result<(), Invalid> {
     // Nothing is withdrawn on top of an empty parent: its payload, which would have paid
     // the previous set out, never happened.
@@ -813,7 +831,7 @@ fn process_proposer_slashing(
 }
 
 /// `is_valid_indexed_attestation`.
-fn is_valid_indexed_attestation(
+pub(super) fn is_valid_indexed_attestation(
     bls: &impl Bls,
     state: &BeaconState,
     indices: &[u64],
@@ -970,7 +988,9 @@ fn is_attestation_same_slot(state: &BeaconState, data: &AttestationData) -> Resu
     Ok(data.beacon_block_root == slot_root && data.beacon_block_root != previous_root)
 }
 
-fn process_attestation(
+/// `process_attestation`. Every check precedes the first write, so a refused attestation
+/// leaves `state` as it was — which is what lets a proposer try candidates one by one.
+pub(super) fn process_attestation(
     bls: &impl Bls,
     state: &mut BeaconState,
     attestation: &Attestation,
