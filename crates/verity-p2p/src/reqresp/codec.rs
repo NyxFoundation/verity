@@ -105,7 +105,7 @@ impl request_response::Codec for Codec {
 }
 
 /// Encodes one chunk payload: varint of the uncompressed length, then the framed bytes.
-fn encode_chunk_payload(payload: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn encode_chunk_payload(payload: &[u8]) -> io::Result<Vec<u8>> {
     let mut wire = Vec::new();
     write_varint(&mut wire, payload.len() as u64);
     wire.extend_from_slice(&compress_framed(payload)?);
@@ -122,7 +122,7 @@ const fn checked_declared_len(declared: u64, max: usize) -> Option<usize> {
 
 /// Reads one chunk payload, refusing a declared length above `max` before reading a
 /// single frame.
-async fn read_chunk_payload<T>(io: &mut T, max: usize) -> io::Result<Vec<u8>>
+pub(crate) async fn read_chunk_payload<T>(io: &mut T, max: usize) -> io::Result<Vec<u8>>
 where
     T: AsyncRead + Unpin + Send,
 {
@@ -131,7 +131,7 @@ where
 
 /// Reads one chunk while enforcing both its own cap and the bytes remaining in the complete
 /// response. Both checks happen on the declared length before framed decompression allocates.
-async fn read_chunk_payload_with_total<T>(
+pub(crate) async fn read_chunk_payload_with_total<T>(
     io: &mut T,
     max_chunk: usize,
     remaining_total: usize,
@@ -209,7 +209,7 @@ where
 }
 
 /// Reads the message chunk of an error response.
-async fn read_error_chunk<T>(io: &mut T, code: ErrorCode) -> io::Result<Response>
+pub(crate) async fn read_error_chunk<T>(io: &mut T, code: ErrorCode) -> io::Result<Response>
 where
     T: AsyncRead + Unpin + Send,
 {
@@ -269,7 +269,7 @@ fn encode_response(protocol: Protocol, response: &Response) -> io::Result<Vec<u8
 }
 
 /// Decodes an SSZ payload, mapping the failure onto the codec's error space.
-fn decode_ssz<V: SszDecode>(payload: &[u8]) -> io::Result<V> {
+pub(crate) fn decode_ssz<V: SszDecode>(payload: &[u8]) -> io::Result<V> {
     V::from_ssz_bytes(payload)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("ssz: {e:?}")))
 }

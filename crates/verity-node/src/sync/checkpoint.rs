@@ -155,14 +155,7 @@ impl core::fmt::Display for AnchorFailure {
 /// checkpoint start and cannot have one stops.
 pub async fn fetch_anchor(url: &str, genesis: &State) -> Result<CheckpointAnchor, CheckpointError> {
     let base = url.trim_end_matches('/');
-    install_crypto_provider();
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .map_err(|error| CheckpointError::Rejected {
-            url: base.to_string(),
-            reason: error.to_string(),
-        })?;
+    let client = http_client(base)?;
 
     let state_bytes = fetch(
         &client,
@@ -190,6 +183,18 @@ pub async fn fetch_anchor(url: &str, genesis: &State) -> Result<CheckpointAnchor
     Ok(CheckpointAnchor { state, block })
 }
 
+/// The HTTP client every checkpoint fetch uses: one request timeout, one crypto provider.
+pub(crate) fn http_client(base: &str) -> Result<reqwest::Client, CheckpointError> {
+    install_crypto_provider();
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|error| CheckpointError::Rejected {
+            url: base.to_string(),
+            reason: error.to_string(),
+        })
+}
+
 /// Installs `ring` as the process's rustls provider, once.
 ///
 /// reqwest is built with `rustls-no-provider`, so nothing selects a provider on its behalf;
@@ -207,7 +212,7 @@ fn install_crypto_provider() {
 }
 
 /// One endpoint, retried while the failures are transient.
-async fn fetch(
+pub(crate) async fn fetch(
     client: &reqwest::Client,
     url: &str,
     max_size: usize,
@@ -310,7 +315,11 @@ async fn read_bounded_body(
 }
 
 /// Decodes a payload, or refuses the server for good.
-fn decode<T: SszDecode>(bytes: &[u8], url: &str, what: &str) -> Result<T, CheckpointError> {
+pub(crate) fn decode<T: SszDecode>(
+    bytes: &[u8],
+    url: &str,
+    what: &str,
+) -> Result<T, CheckpointError> {
     T::from_ssz_bytes(bytes).map_err(|_| CheckpointError::Rejected {
         url: url.to_string(),
         reason: format!(

@@ -40,6 +40,7 @@
 //! inputs run out. Duty products are drained to the end: they are the one thing in the
 //! pipeline no peer can give back.
 
+pub mod beacon;
 pub mod bootstrap;
 pub mod chain;
 pub mod clock;

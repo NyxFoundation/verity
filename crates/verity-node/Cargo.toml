@@ -20,6 +20,7 @@ publish = false
 enr.workspace = true
 hex.workspace = true
 libssz.workspace = true
+libssz-merkle.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

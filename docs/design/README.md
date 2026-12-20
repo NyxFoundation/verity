@@ -1,6 +1,6 @@
 ---
 title: Design Documents
-last_updated: 2026-08-26
+last_updated: 2026-12-20
 tags:
   - design
   - index
@@ -24,6 +24,7 @@ elaborates one axis of it.
 | [Sync Pipeline](sync.md) | The sync mode lifecycle, the block-fetch pipeline, and peer management |
 | [Storage Schema](storage.md) | What `verity-db` persists, how it is keyed, which transitions commit together, and what stays in memory |
 | [Key Management](key-management.md) | The crash-safe XMSS no-reuse guarantee, key material loading, and preparation scheduling |
+| [Gloas Interop](gloas-interop.md) | How Verity joins a Gloas beacon network in stages, what the first (wire-level) stage does and deliberately does not do, and how it is checked against Lighthouse |
 | [Verification Tooling](model-check.md) | Which verification technique applies to which zone, classified by assurance strength |
 
 Each document states its own status and the upstream revision it was read at. Where two

@@ -20,12 +20,21 @@
 //! number the sync service uses is a constant in the code, because `docs/design/sync.md` puts
 //! the thresholds outside the design's commitments. An operator can choose where the node
 //! starts; the rate at which it catches up is not a choice the wire format leaves open.
+//!
+//! # `verity beacon`
+//!
+//! The subcommand joins a Gloas beacon network instead — the network Lighthouse and the
+//! other beacon clients are on. It is a separate grammar because it is a separate network:
+//! `config.yaml` there is the beacon chain's, the anchor comes from the Beacon API, and the
+//! transport is TCP as well as QUIC. What it does and, more to the point, does not do yet is
+//! stated in `verity_node::beacon`.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use verity_node::beacon::{BeaconNode, BeaconNodeConfig, NetworkSpec};
 use verity_node::{
     ASSIGNMENT_FILE_NAME, ConfigError, GOSSIP_DIGEST, GenesisFile, Multiaddr, Node, NodeConfig,
     assigned_validators, check_aggregate_subnets, check_committee_count, config::KEY_SUBDIRECTORY,
@@ -34,11 +43,20 @@ use verity_node::{
 
 /// A lean consensus node.
 #[derive(Debug, Parser)]
-#[command(name = "verity", version, about = "The Verity lean consensus client")]
+#[command(
+    name = "verity",
+    version,
+    about = "The Verity lean consensus client",
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
+)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Path to the genesis file (`config.yaml`).
-    #[arg(long, value_name = "PATH")]
-    genesis: PathBuf,
+    #[arg(long, value_name = "PATH", required = true)]
+    genesis: Option<PathBuf>,
 
     /// Directory the chain database lives in.
     #[arg(long, value_name = "DIR", default_value = "verity-data")]
@@ -131,12 +149,64 @@ struct Args {
     verbose: bool,
 }
 
+/// The networks other than the lean one.
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Join a Gloas beacon network from a finalized checkpoint (wire level only).
+    Beacon(BeaconArgs),
+}
+
+/// A Gloas beacon node.
+#[derive(Debug, clap::Args)]
+struct BeaconArgs {
+    /// Path to the network's `config.yaml` — the file `--testnet-dir` holds for other clients.
+    #[arg(long, value_name = "PATH")]
+    network_config: PathBuf,
+
+    /// Base URL of a beacon node to fetch the finalized Gloas state and block from. Required:
+    /// this node starts from a Gloas checkpoint and from nowhere else.
+    #[arg(long, value_name = "URL")]
+    checkpoint_sync_url: String,
+
+    /// TCP port to listen on, on every interface. QUIC listens on the next UDP port up, the
+    /// convention beacon clients share.
+    #[arg(long, value_name = "PORT", default_value_t = 9000)]
+    listen_port: u16,
+
+    /// The IPv4 address peers reach this node at. When given, the node signs and logs its
+    /// ENR, the form other clients take a peer in (Lighthouse: `POST /lighthouse/add_peer`).
+    #[arg(long, value_name = "IPV4")]
+    enr_address: Option<std::net::Ipv4Addr>,
+
+    /// Peer to dial at startup, as a multiaddr ending in `/p2p/<peer id>` or an ENR.
+    /// Repeatable. There is no discovery: a node given no peer waits to be dialed.
+    #[arg(long = "peer", value_name = "MULTIADDR|ENR")]
+    peer: Vec<String>,
+
+    /// File holding this node's secp256k1 secret as hex. Omit for a fresh identity each run.
+    #[arg(long, value_name = "PATH")]
+    node_key: Option<PathBuf>,
+
+    /// Log at DEBUG instead of INFO.
+    #[arg(short, long)]
+    verbose: bool,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = Args::parse();
-    init_logging(args.verbose);
+    let mut args = Args::parse();
+    let result = match args.command.take() {
+        Some(Command::Beacon(beacon)) => {
+            init_logging(beacon.verbose);
+            run_beacon(beacon).await
+        }
+        None => {
+            init_logging(args.verbose);
+            run(args).await
+        }
+    };
 
-    match run(args).await {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(%error, "verity stopped with an error");
@@ -147,7 +217,9 @@ async fn main() -> ExitCode {
 
 /// Starts the node and runs it until interrupted or a fatal runtime error occurs.
 async fn run(args: Args) -> Result<(), verity_node::error::NodeError> {
-    let genesis = GenesisFile::read(&args.genesis)?;
+    // clap enforces the flag whenever no subcommand is given, which is the only way here.
+    let genesis_path = args.genesis.clone().unwrap_or_default();
+    let genesis = GenesisFile::read(&genesis_path)?;
     let committee_count = genesis.committee_count()?;
 
     if let Some(count) = args.attestation_committee_count {
@@ -200,6 +272,52 @@ async fn run(args: Args) -> Result<(), verity_node::error::NodeError> {
             .metrics_port
             .map(|port| SocketAddr::new(args.http_address, port)),
         version: env!("CARGO_PKG_VERSION").to_string(),
+    })
+    .await?;
+
+    let runtime_error = tokio::select! {
+        interrupt = tokio::signal::ctrl_c() => {
+            if let Err(error) = interrupt {
+                tracing::error!(%error, "cannot listen for an interrupt; stopping");
+            }
+            tracing::info!("interrupted; shutting down");
+            None
+        }
+        error = node.wait_for_runtime_error() => Some(error),
+    };
+
+    node.shutdown().await;
+    match runtime_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Starts a beacon node and runs it until interrupted or its network task stops.
+async fn run_beacon(args: BeaconArgs) -> Result<(), verity_node::error::NodeError> {
+    let spec = NetworkSpec::read(&args.network_config)?;
+    let keypair = match &args.node_key {
+        Some(path) => read_node_key(path)?,
+        None => Keypair::generate_secp256k1(),
+    };
+    let mut peers = Vec::new();
+    for entry in &args.peer {
+        peers.push(
+            parse_bootnode(entry).map_err(|reason| ConfigError::MalformedBootnode {
+                source: "--peer".to_string(),
+                entry: entry.clone(),
+                reason,
+            })?,
+        );
+    }
+    let mut node = BeaconNode::start(BeaconNodeConfig {
+        spec,
+        checkpoint_sync_url: args.checkpoint_sync_url,
+        tcp_port: args.listen_port,
+        quic_port: args.listen_port.saturating_add(1),
+        enr_address: args.enr_address,
+        peers,
+        keypair,
     })
     .await?;
 

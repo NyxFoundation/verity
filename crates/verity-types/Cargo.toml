@@ -17,6 +17,7 @@ libssz.workspace = true
 libssz-derive.workspace = true
 libssz-merkle.workspace = true
 libssz-types.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

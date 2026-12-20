@@ -1,0 +1,593 @@
+//! The beacon network service: one long-lived task that owns the swarm.
+//!
+//! The shape is the lean service's — commands in, events out, lifecycle events on a queue
+//! that cannot be starved by gossip — and the connection vocabulary ([`Direction`],
+//! [`DisconnectReason`], [`ConnectFailure`]) is shared with it. Three things are specific to
+//! this network:
+//!
+//! - **`Ping` and `MetaData` are answered here.** Both are about the wire itself — a
+//!   sequence number and the node's advertised subnets — so no data owner needs to be
+//!   asked, and a peer's liveness check never waits on another task. `Status` is about the
+//!   chain, so it leaves as an event carrying its response channel.
+//! - **`Goodbye` is an event, not a request to answer.** The protocol has no response; the
+//!   channel is dropped and the reason is reported.
+//! - **Every gossip message is reported `Ignore`** once delivered, so nothing is forwarded
+//!   (`super`, "Nothing is relayed, deliberately").
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use futures::StreamExt;
+use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance};
+use libp2p::request_response::{self, OutboundRequestId};
+use libp2p::swarm::SwarmEvent;
+use libp2p::{Multiaddr, PeerId, Swarm, SwarmBuilder, identify, noise, tcp, yamux};
+use tokio::sync::{mpsc, oneshot};
+use verity_types::gloas::ForkDigest;
+
+use super::BeaconConfig;
+use super::behaviour::{Behaviour, BehaviourEvent};
+use super::messages::{MetaData, Protocol, Request, Response, Status};
+use super::topic::{GossipKind, GossipTopic};
+use crate::config::MAX_PAYLOAD_SIZE;
+use crate::error::{BuildError, CommandError, RequestError};
+use crate::service::{
+    ConnectFailure, Direction, DisconnectReason, NetworkCounters, NetworkEvents, NetworkTask,
+    event_channels,
+};
+use crate::wire::snappy::decompress_block;
+
+/// The channel a `Status` request is answered on.
+pub type StatusChannel = request_response::ResponseChannel<Response>;
+
+/// The event stream [`spawn`] returns.
+pub type BeaconEvents = NetworkEvents<BeaconEvent>;
+
+/// What the network task reports.
+#[derive(Debug)]
+pub enum BeaconEvent {
+    /// The node is listening on this address.
+    NewListenAddr(Multiaddr),
+    /// The first connection to a peer was established.
+    PeerConnected {
+        /// The peer.
+        peer: PeerId,
+        /// Who dialed. The dialer is the side that sends `Status` first.
+        direction: Direction,
+    },
+    /// The last connection to a peer closed.
+    PeerDisconnected {
+        /// The peer.
+        peer: PeerId,
+        /// Who had dialed.
+        direction: Direction,
+        /// Why it closed, as far as the transport knows.
+        reason: DisconnectReason,
+    },
+    /// A connection attempt failed.
+    ConnectionFailed {
+        /// The peer, when known.
+        peer: Option<PeerId>,
+        /// Who was dialing.
+        direction: Direction,
+        /// How it failed.
+        failure: ConnectFailure,
+    },
+    /// The peer identified itself. Untrusted text, for logs.
+    PeerIdentified {
+        /// The peer.
+        peer: PeerId,
+        /// Its agent string, e.g. `Lighthouse/v8.4.0-…`.
+        agent: String,
+    },
+    /// The peer said goodbye.
+    Goodbye {
+        /// The peer.
+        peer: PeerId,
+        /// Its reason code.
+        reason: u64,
+    },
+    /// The peer sent its status and awaits ours.
+    StatusRequest {
+        /// The peer.
+        peer: PeerId,
+        /// Its status.
+        status: Status,
+        /// Where the answer goes.
+        channel: StatusChannel,
+    },
+    /// A gossip message on a subscribed topic of this fork: uncompressed SSZ, undecoded
+    /// and unvalidated.
+    Gossip {
+        /// The channel it arrived on.
+        kind: GossipKind,
+        /// The peer that forwarded it.
+        source: PeerId,
+        /// The payload.
+        payload: Vec<u8>,
+    },
+}
+
+enum Command {
+    Dial {
+        address: Multiaddr,
+        reply: oneshot::Sender<Result<(), CommandError>>,
+    },
+    Request {
+        peer: PeerId,
+        request: Request,
+        reply: oneshot::Sender<Result<Response, RequestError>>,
+    },
+    RespondStatus {
+        channel: StatusChannel,
+        status: Status,
+    },
+    Disconnect {
+        peer: PeerId,
+    },
+}
+
+/// A cloneable handle to the network task.
+#[derive(Clone)]
+pub struct BeaconHandle {
+    commands: mpsc::Sender<Command>,
+    local_peer_id: PeerId,
+    counters: Arc<NetworkCounters>,
+}
+
+impl BeaconHandle {
+    /// This node's peer ID.
+    #[must_use]
+    pub fn local_peer_id(&self) -> PeerId {
+        self.local_peer_id
+    }
+
+    /// The task's counters: mesh size and what was dropped.
+    #[must_use]
+    pub fn counters(&self) -> Arc<NetworkCounters> {
+        Arc::clone(&self.counters)
+    }
+
+    /// Dials `address`. Success means the dial started; the outcome arrives as an event.
+    pub async fn dial(&self, address: Multiaddr) -> Result<(), CommandError> {
+        let (reply, response) = oneshot::channel();
+        self.send(Command::Dial { address, reply }).await?;
+        response.await.map_err(|_| CommandError::ServiceStopped)?
+    }
+
+    /// Sends `request` to `peer` and waits for the response, the peer's error, or a
+    /// transport failure.
+    pub async fn request(&self, peer: PeerId, request: Request) -> Result<Response, RequestError> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(Command::Request {
+                peer,
+                request,
+                reply,
+            })
+            .await
+            .map_err(|_| RequestError::ServiceStopped)?;
+        response.await.map_err(|_| RequestError::ServiceStopped)?
+    }
+
+    /// Answers a peer's `Status` with ours.
+    pub async fn respond_status(
+        &self,
+        channel: StatusChannel,
+        status: Status,
+    ) -> Result<(), CommandError> {
+        self.send(Command::RespondStatus { channel, status }).await
+    }
+
+    /// Closes every connection to `peer`.
+    pub async fn disconnect(&self, peer: PeerId) -> Result<(), CommandError> {
+        self.send(Command::Disconnect { peer }).await
+    }
+
+    async fn send(&self, command: Command) -> Result<(), CommandError> {
+        self.commands
+            .send(command)
+            .await
+            .map_err(|_| CommandError::ServiceStopped)
+    }
+}
+
+/// Builds the swarm, starts its task, and waits until the first listen address is bound.
+pub async fn spawn(
+    config: BeaconConfig,
+) -> Result<(BeaconHandle, BeaconEvents, NetworkTask), BuildError> {
+    if config.command_buffer == 0 {
+        return Err(BuildError::InvalidCommandCapacity(config.command_buffer));
+    }
+    if config.event_buffer == 0 {
+        return Err(BuildError::InvalidEventCapacity(config.event_buffer));
+    }
+    if config.listen.is_empty() {
+        return Err(BuildError::Listen("no listen address given".to_string()));
+    }
+    let mut swarm = build_swarm(&config)?;
+    let local_peer_id = *swarm.local_peer_id();
+
+    for address in &config.listen {
+        swarm
+            .listen_on(address.clone())
+            .map_err(|e| BuildError::Listen(format!("{address}: {e}")))?;
+    }
+    for kind in GossipKind::ALL {
+        let topic = GossipTopic::new(kind, config.fork_digest);
+        swarm
+            .behaviour_mut()
+            .gossipsub
+            .subscribe(&IdentTopic::new(topic.to_string()))
+            .map_err(|e| BuildError::Behaviour(format!("subscribing {topic}: {e:?}")))?;
+    }
+    for peer in &config.peers {
+        swarm
+            .dial(peer.clone())
+            .map_err(|e| BuildError::Bootnode(format!("{peer}: {e}")))?;
+    }
+
+    let (command_tx, command_rx) = mpsc::channel(config.command_buffer);
+    let (event_tx, control_tx, event_rx) = event_channels(config.event_buffer);
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let counters = Arc::new(NetworkCounters::default());
+
+    let service = Service {
+        swarm,
+        commands: command_rx,
+        events: event_tx,
+        control_events: control_tx,
+        pending: HashMap::new(),
+        fork_digest: config.fork_digest,
+        metadata: config.metadata,
+        counters: Arc::clone(&counters),
+        ready: Some(ready_tx),
+    };
+    let task = tokio::spawn(service.run());
+
+    match ready_rx.await {
+        Ok(Ok(())) => Ok((
+            BeaconHandle {
+                commands: command_tx,
+                local_peer_id,
+                counters,
+            },
+            event_rx,
+            task,
+        )),
+        Ok(Err(reason)) => {
+            let _ = task.await;
+            Err(BuildError::Listen(reason))
+        }
+        Err(_) => match task.await {
+            Ok(Err(error)) => Err(error),
+            Ok(Ok(())) | Err(_) => Err(BuildError::Listen(
+                "network task stopped before binding a listen address".to_string(),
+            )),
+        },
+    }
+}
+
+/// TCP with noise and yamux, and QUIC: the two transports beacon nodes listen on. Which
+/// one a connection uses is decided by the address dialed.
+fn build_swarm(config: &BeaconConfig) -> Result<Swarm<Behaviour>, BuildError> {
+    let swarm = SwarmBuilder::with_existing_identity(config.keypair.clone())
+        .with_tokio()
+        .with_tcp(
+            tcp::Config::default().nodelay(true),
+            noise::Config::new,
+            yamux::Config::default,
+        )
+        .map_err(|e| BuildError::Behaviour(e.to_string()))?
+        .with_quic()
+        .with_behaviour(|key| {
+            Behaviour::new(key.public())
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })
+        })
+        .map_err(|e| BuildError::Behaviour(e.to_string()))?
+        // Keepalive is application-level here (`Ping`, re-`Status`), so an idle connection
+        // is not evidence of a dead peer; the default zero idle timeout would tear down
+        // every connection between two exchanges.
+        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(24 * 60 * 60)))
+        .build();
+    Ok(swarm)
+}
+
+struct Service {
+    swarm: Swarm<Behaviour>,
+    commands: mpsc::Receiver<Command>,
+    events: mpsc::Sender<BeaconEvent>,
+    control_events: mpsc::UnboundedSender<BeaconEvent>,
+    pending:
+        HashMap<(Protocol, OutboundRequestId), oneshot::Sender<Result<Response, RequestError>>>,
+    fork_digest: ForkDigest,
+    metadata: MetaData,
+    counters: Arc<NetworkCounters>,
+    ready: Option<oneshot::Sender<Result<(), String>>>,
+}
+
+impl Service {
+    async fn run(mut self) -> Result<(), BuildError> {
+        let mut mesh_sample = tokio::time::interval(Duration::from_secs(1));
+        mesh_sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                command = self.commands.recv() => match command {
+                    Some(command) => self.handle_command(command),
+                    None => {
+                        self.fail_startup("network service stopped before listening".to_string());
+                        break;
+                    },
+                },
+                event = self.swarm.select_next_some() => self.handle_swarm_event(event)?,
+                _ = mesh_sample.tick() => {
+                    let peers = self.swarm.behaviour().gossipsub.all_mesh_peers().count();
+                    self.counters.mesh_peers.store(peers as u64, Ordering::Relaxed);
+                },
+            }
+        }
+        Ok(())
+    }
+
+    fn fail_startup(&mut self, reason: String) {
+        if let Some(ready) = self.ready.take() {
+            let _ = ready.send(Err(reason));
+        }
+    }
+
+    fn handle_command(&mut self, command: Command) {
+        match command {
+            Command::Dial { address, reply } => {
+                let result = self
+                    .swarm
+                    .dial(address)
+                    .map_err(|e| CommandError::Failed(e.to_string()));
+                let _ = reply.send(result);
+            }
+            Command::Request {
+                peer,
+                request,
+                reply,
+            } => {
+                let protocol = request.protocol();
+                let behaviour = self.swarm.behaviour_mut();
+                let id = match protocol {
+                    Protocol::Status => behaviour.status.send_request(&peer, request),
+                    Protocol::Goodbye => behaviour.goodbye.send_request(&peer, request),
+                    Protocol::Ping => behaviour.ping.send_request(&peer, request),
+                    Protocol::MetaData => behaviour.metadata.send_request(&peer, request),
+                    Protocol::BlocksByRange => {
+                        behaviour.blocks_by_range.send_request(&peer, request)
+                    }
+                    Protocol::EnvelopesByRange => {
+                        behaviour.envelopes_by_range.send_request(&peer, request)
+                    }
+                };
+                self.pending.insert((protocol, id), reply);
+            }
+            Command::RespondStatus { channel, status } => {
+                self.respond(channel, Response::Status(status));
+            }
+            Command::Disconnect { peer } => {
+                let _ = self.swarm.disconnect_peer_id(peer);
+            }
+        }
+    }
+
+    /// Sends a response. A response channel is a one-shot sender to the stream that
+    /// carried the request, so any of the per-protocol behaviours can complete it; a
+    /// failure means the peer already gave up, which obliges nothing.
+    fn respond(&mut self, channel: StatusChannel, response: Response) {
+        let _ = self
+            .swarm
+            .behaviour_mut()
+            .status
+            .send_response(channel, response);
+    }
+
+    fn handle_swarm_event(&mut self, event: SwarmEvent<BehaviourEvent>) -> Result<(), BuildError> {
+        match event {
+            SwarmEvent::NewListenAddr { address, .. } => {
+                if let Some(ready) = self.ready.take() {
+                    let _ = ready.send(Ok(()));
+                }
+                self.emit_control(BeaconEvent::NewListenAddr(address));
+            }
+            SwarmEvent::ListenerError { error, .. } if self.ready.is_some() => {
+                let reason = error.to_string();
+                self.fail_startup(reason.clone());
+                return Err(BuildError::Listen(reason));
+            }
+            SwarmEvent::ListenerClosed { reason, .. } => {
+                let reason = reason.map_or_else(
+                    |error| error.to_string(),
+                    |()| "network listener closed unexpectedly".to_string(),
+                );
+                self.fail_startup(reason.clone());
+                return Err(BuildError::Listen(reason));
+            }
+            SwarmEvent::ConnectionEstablished {
+                peer_id,
+                endpoint,
+                num_established,
+                ..
+            } if num_established.get() == 1 => {
+                self.emit_control(BeaconEvent::PeerConnected {
+                    peer: peer_id,
+                    direction: Direction::of(&endpoint),
+                });
+            }
+            SwarmEvent::ConnectionClosed {
+                peer_id,
+                endpoint,
+                num_established: 0,
+                cause,
+                ..
+            } => {
+                self.emit_control(BeaconEvent::PeerDisconnected {
+                    peer: peer_id,
+                    direction: Direction::of(&endpoint),
+                    reason: DisconnectReason::of(cause.as_ref()),
+                });
+            }
+            SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+                self.emit(BeaconEvent::ConnectionFailed {
+                    peer: peer_id,
+                    direction: Direction::Outbound,
+                    failure: ConnectFailure::of_dial(&error),
+                });
+            }
+            SwarmEvent::IncomingConnectionError { peer_id, error, .. } => {
+                self.emit(BeaconEvent::ConnectionFailed {
+                    peer: peer_id,
+                    direction: Direction::Inbound,
+                    failure: ConnectFailure::of_listen(&error),
+                });
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received {
+                peer_id,
+                info,
+                ..
+            })) => {
+                self.emit(BeaconEvent::PeerIdentified {
+                    peer: peer_id,
+                    agent: info.agent_version,
+                });
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(gossipsub::Event::Message {
+                propagation_source,
+                message_id,
+                message,
+            })) => {
+                self.handle_gossip(propagation_source, &message);
+                // Delivered above, never forwarded: this node cannot validate.
+                self.swarm
+                    .behaviour_mut()
+                    .gossipsub
+                    .report_message_validation_result(
+                        &message_id,
+                        &propagation_source,
+                        MessageAcceptance::Ignore,
+                    );
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Status(event)) => {
+                self.handle_reqresp(Protocol::Status, event);
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Goodbye(event)) => {
+                self.handle_reqresp(Protocol::Goodbye, event);
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Ping(event)) => {
+                self.handle_reqresp(Protocol::Ping, event);
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Metadata(event)) => {
+                self.handle_reqresp(Protocol::MetaData, event);
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::BlocksByRange(event)) => {
+                self.handle_reqresp(Protocol::BlocksByRange, event);
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::EnvelopesByRange(event)) => {
+                self.handle_reqresp(Protocol::EnvelopesByRange, event);
+            }
+            // Gossipsub's subscription bookkeeping, identify's other events, dial
+            // progress, and non-fatal listener errors after startup oblige nothing.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_gossip(&mut self, source: PeerId, message: &gossipsub::Message) {
+        let topic = GossipTopic::parse(message.topic.as_str())
+            .filter(|topic| topic.fork_digest == self.fork_digest);
+        let Some(topic) = topic else {
+            self.counters.gossip_invalid.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let Ok(payload) = decompress_block(&message.data, MAX_PAYLOAD_SIZE) else {
+            self.counters.gossip_invalid.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let event = BeaconEvent::Gossip {
+            kind: topic.kind,
+            source,
+            payload,
+        };
+        if self.events.try_send(event).is_err() {
+            self.counters.gossip_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn handle_reqresp(
+        &mut self,
+        protocol: Protocol,
+        event: request_response::Event<Request, Response>,
+    ) {
+        match event {
+            request_response::Event::Message {
+                peer,
+                message:
+                    request_response::Message::Request {
+                        request, channel, ..
+                    },
+                ..
+            } => self.handle_inbound(peer, request, channel),
+            request_response::Event::Message {
+                message:
+                    request_response::Message::Response {
+                        request_id,
+                        response,
+                    },
+                ..
+            } => {
+                if let Some(reply) = self.pending.remove(&(protocol, request_id)) {
+                    let _ = reply.send(Ok(response));
+                }
+            }
+            request_response::Event::OutboundFailure {
+                request_id, error, ..
+            } => {
+                if let Some(reply) = self.pending.remove(&(protocol, request_id)) {
+                    let _ = reply.send(Err(RequestError::from_outbound_failure(&error)));
+                }
+            }
+            request_response::Event::InboundFailure { .. }
+            | request_response::Event::ResponseSent { .. } => {}
+        }
+    }
+
+    fn handle_inbound(&mut self, peer: PeerId, request: Request, channel: StatusChannel) {
+        match request {
+            Request::Ping(_) => {
+                let pong = Response::Pong(self.metadata.seq_number);
+                self.respond(channel, pong);
+            }
+            Request::MetaData => {
+                let metadata = Response::MetaData(self.metadata.clone());
+                self.respond(channel, metadata);
+            }
+            Request::Status(status) => self.emit(BeaconEvent::StatusRequest {
+                peer,
+                status,
+                channel,
+            }),
+            // No response exists for a goodbye; dropping the channel closes the stream.
+            Request::Goodbye(reason) => self.emit_control(BeaconEvent::Goodbye { peer, reason }),
+            // Registered outbound-only, so a peer cannot open these streams; the arms
+            // exist because the match is exhaustive, and dropping the channel is the
+            // refusal.
+            Request::BlocksByRange(_) | Request::EnvelopesByRange(_) => {}
+        }
+    }
+
+    fn emit(&mut self, event: BeaconEvent) {
+        if self.events.try_send(event).is_err() {
+            self.counters.events_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn emit_control(&self, event: BeaconEvent) {
+        let _ = self.control_events.send(event);
+    }
+}

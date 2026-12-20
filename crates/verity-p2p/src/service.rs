@@ -53,7 +53,7 @@ pub enum Direction {
 }
 
 impl Direction {
-    fn of(endpoint: &ConnectedPoint) -> Self {
+    pub(crate) fn of(endpoint: &ConnectedPoint) -> Self {
         if endpoint.is_dialer() {
             Self::Outbound
         } else {
@@ -72,7 +72,7 @@ pub enum ConnectFailure {
 }
 
 impl ConnectFailure {
-    fn of_dial(error: &DialError) -> Self {
+    pub(crate) fn of_dial(error: &DialError) -> Self {
         let timed_out = match error {
             DialError::Transport(attempts) => attempts
                 .iter()
@@ -91,7 +91,7 @@ impl ConnectFailure {
         }
     }
 
-    fn of_listen(error: &ListenError) -> Self {
+    pub(crate) fn of_listen(error: &ListenError) -> Self {
         if error.to_string().to_lowercase().contains("timed out") {
             Self::Timeout
         } else {
@@ -117,7 +117,7 @@ impl DisconnectReason {
     /// The lean clients agree on this reading of libp2p's cause: a close with no error is the
     /// remote hanging up cleanly (this node never closes a connection itself), a keep-alive
     /// expiry is a timeout, a reset is the remote, and any other I/O failure is an error.
-    fn of(cause: Option<&ConnectionError>) -> Self {
+    pub(crate) fn of(cause: Option<&ConnectionError>) -> Self {
         match cause {
             None => Self::RemoteClose,
             Some(ConnectionError::KeepAliveTimeout) => Self::Timeout,
@@ -230,16 +230,16 @@ pub enum NetworkEvent {
 ///
 /// Lifecycle events are read before lossy traffic whenever both are ready. The separate
 /// queues keep gossip bounded while preserving listener and peer state under saturation.
-pub struct NetworkEvents {
-    control: mpsc::UnboundedReceiver<NetworkEvent>,
-    lossy: mpsc::Receiver<NetworkEvent>,
+pub struct NetworkEvents<E = NetworkEvent> {
+    control: mpsc::UnboundedReceiver<E>,
+    lossy: mpsc::Receiver<E>,
     control_closed: bool,
     lossy_closed: bool,
 }
 
-impl NetworkEvents {
+impl<E> NetworkEvents<E> {
     /// Receives the next event, prioritizing lifecycle control events.
-    pub async fn recv(&mut self) -> Option<NetworkEvent> {
+    pub async fn recv(&mut self) -> Option<E> {
         loop {
             tokio::select! {
                 biased;
@@ -261,10 +261,10 @@ impl NetworkEvents {
 /// handle. The node reads them into `verity-metrics`; the task itself records no metric.
 #[derive(Debug, Default)]
 pub struct NetworkCounters {
-    gossip_dropped: AtomicU64,
-    gossip_invalid: AtomicU64,
-    events_dropped: AtomicU64,
-    mesh_peers: AtomicU64,
+    pub(crate) gossip_dropped: AtomicU64,
+    pub(crate) gossip_invalid: AtomicU64,
+    pub(crate) events_dropped: AtomicU64,
+    pub(crate) mesh_peers: AtomicU64,
 }
 
 impl NetworkCounters {
@@ -451,13 +451,9 @@ pub async fn spawn(
     }
 }
 
-fn event_channels(
+pub(crate) fn event_channels<E>(
     capacity: usize,
-) -> (
-    mpsc::Sender<NetworkEvent>,
-    mpsc::UnboundedSender<NetworkEvent>,
-    NetworkEvents,
-) {
+) -> (mpsc::Sender<E>, mpsc::UnboundedSender<E>, NetworkEvents<E>) {
     let (lossy_tx, lossy) = mpsc::channel(capacity);
     let (control_tx, control) = mpsc::unbounded_channel();
     (

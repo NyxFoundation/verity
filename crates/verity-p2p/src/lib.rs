@@ -95,6 +95,7 @@
 //! mechanism and a devnet-sized network is fully connected by static configuration.
 //! Revisit trigger: joining a network whose peer set is not known at configuration time.
 
+pub mod beacon;
 pub mod behaviour;
 pub mod config;
 pub mod error;
@@ -123,4 +124,4 @@ pub use service::{
 
 // Re-exported so consumers can name addresses and peers without depending on libp2p
 // directly; the version is pinned once, in the workspace manifest.
-pub use libp2p::{Multiaddr, PeerId, identity};
+pub use libp2p::{Multiaddr, PeerId, identity, multiaddr};

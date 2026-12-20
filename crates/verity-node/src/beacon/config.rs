@@ -1,0 +1,330 @@
+//! The network configuration a beacon node is started with: `config.yaml`.
+//!
+//! The file is the one every beacon client reads (`--testnet-dir` in Lighthouse, the
+//! `network-configs` directory a devnet generator writes). It holds well over a hundred
+//! keys; this reader takes the handful that decide *which network this is on the wire* and
+//! ignores the rest, which belong to a state transition Verity does not run yet.
+
+use std::path::Path;
+
+use serde::Deserialize;
+use verity_types::gloas::preset::SLOTS_PER_EPOCH;
+use verity_types::gloas::{BlobParameters, Epoch, ForkDigest, Version, compute_fork_digest};
+use verity_types::{Bytes32, Slot};
+
+use crate::error::ConfigError;
+
+/// What `config.yaml` says about the network, as far as the wire needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkSpec {
+    /// `GLOAS_FORK_VERSION`.
+    pub gloas_fork_version: Version,
+    /// `GLOAS_FORK_EPOCH`.
+    pub gloas_fork_epoch: Epoch,
+    /// The version of the first fork after Gloas (`HEZE_FORK_VERSION`), when the file
+    /// names one.
+    pub next_fork_version: Option<Version>,
+    /// The epoch of the first fork after Gloas (`HEZE_FORK_EPOCH`), or `u64::MAX` when
+    /// none is scheduled. Verity has no types for it, so reaching it is a stop.
+    pub next_fork_epoch: Epoch,
+    /// `BLOB_SCHEDULE`, in file order.
+    pub blob_schedule: Vec<BlobParameters>,
+    /// What applies before the first schedule entry: `ELECTRA_FORK_EPOCH` and
+    /// `MAX_BLOBS_PER_BLOCK_ELECTRA`.
+    pub electra_blob_parameters: BlobParameters,
+    /// `SLOT_DURATION_MS`.
+    pub slot_duration_ms: u64,
+}
+
+impl NetworkSpec {
+    /// Reads and parses `path`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Unreadable`] or whatever [`Self::parse`] returns.
+    pub fn read(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|error| ConfigError::Unreadable {
+            path: path.to_path_buf(),
+            reason: error.to_string(),
+        })?;
+        Self::parse(&text).map_err(|error| match error {
+            ConfigError::Malformed { reason, .. } => ConfigError::Malformed {
+                path: path.to_path_buf(),
+                reason,
+            },
+            other => other,
+        })
+    }
+
+    /// Parses the text of a `config.yaml`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Malformed`] for a missing or ill-typed key, and
+    /// [`ConfigError::UnsupportedSetting`] for a preset other than mainnet — the container
+    /// shapes are compiled for that one (`verity_types::gloas`).
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let raw: RawConfig = serde_norway::from_str(text).map_err(malformed)?;
+
+        if raw.preset_base != "mainnet" {
+            return Err(ConfigError::UnsupportedSetting {
+                setting: "PRESET_BASE",
+                reason: format!(
+                    "this build holds the mainnet preset only, the file says {:?}",
+                    raw.preset_base
+                ),
+            });
+        }
+
+        let slot_duration_ms = match (&raw.slot_duration_ms, &raw.seconds_per_slot) {
+            (Some(ms), _) => ms.uint("SLOT_DURATION_MS")?,
+            (None, Some(seconds)) => seconds.uint("SECONDS_PER_SLOT")?.saturating_mul(1000),
+            (None, None) => {
+                return Err(malformed(
+                    "neither SLOT_DURATION_MS nor SECONDS_PER_SLOT is present",
+                ));
+            }
+        };
+        if slot_duration_ms == 0 {
+            return Err(malformed("the slot duration is zero"));
+        }
+
+        let mut blob_schedule = Vec::new();
+        for entry in raw.blob_schedule.unwrap_or_default() {
+            blob_schedule.push(BlobParameters {
+                epoch: entry.epoch.uint("BLOB_SCHEDULE.EPOCH")?,
+                max_blobs_per_block: entry
+                    .max_blobs_per_block
+                    .uint("BLOB_SCHEDULE.MAX_BLOBS_PER_BLOCK")?,
+            });
+        }
+
+        Ok(Self {
+            gloas_fork_version: raw.gloas_fork_version.version("GLOAS_FORK_VERSION")?,
+            gloas_fork_epoch: raw.gloas_fork_epoch.uint("GLOAS_FORK_EPOCH")?,
+            next_fork_version: match &raw.heze_fork_version {
+                Some(version) => Some(version.version("HEZE_FORK_VERSION")?),
+                None => None,
+            },
+            next_fork_epoch: match &raw.heze_fork_epoch {
+                Some(epoch) => epoch.uint("HEZE_FORK_EPOCH")?,
+                None => u64::MAX,
+            },
+            blob_schedule,
+            electra_blob_parameters: BlobParameters {
+                epoch: raw.electra_fork_epoch.uint("ELECTRA_FORK_EPOCH")?,
+                max_blobs_per_block: raw
+                    .max_blobs_per_block_electra
+                    .uint("MAX_BLOBS_PER_BLOCK_ELECTRA")?,
+            },
+            slot_duration_ms,
+        })
+    }
+
+    /// `get_blob_parameters`: the schedule entry with the greatest epoch not after `epoch`,
+    /// or the Electra values before the first one.
+    #[must_use]
+    pub fn blob_parameters(&self, epoch: Epoch) -> BlobParameters {
+        self.blob_schedule
+            .iter()
+            .filter(|entry| entry.epoch <= epoch)
+            .max_by_key(|entry| entry.epoch)
+            .copied()
+            .unwrap_or(self.electra_blob_parameters)
+    }
+
+    /// The Gloas fork digest in force at `epoch` on the chain with this genesis-validators
+    /// root.
+    #[must_use]
+    pub fn fork_digest(&self, genesis_validators_root: Bytes32, epoch: Epoch) -> ForkDigest {
+        compute_fork_digest(
+            self.gloas_fork_version,
+            genesis_validators_root,
+            self.blob_parameters(epoch),
+        )
+    }
+
+    /// The slot the wall clock is in, `now_ms` being milliseconds since the Unix epoch.
+    /// Before genesis this is slot 0.
+    #[must_use]
+    pub fn slot_at(&self, genesis_time: u64, now_ms: u64) -> Slot {
+        let genesis_ms = genesis_time.saturating_mul(1000);
+        Slot(now_ms.saturating_sub(genesis_ms) / self.slot_duration_ms)
+    }
+}
+
+/// `compute_epoch_at_slot`.
+#[must_use]
+pub const fn epoch_of(slot: Slot) -> Epoch {
+    slot.0 / SLOTS_PER_EPOCH as u64
+}
+
+fn malformed(reason: impl ToString) -> ConfigError {
+    ConfigError::Malformed {
+        path: std::path::PathBuf::new(),
+        reason: reason.to_string(),
+    }
+}
+
+/// The keys this reader takes, and no others.
+///
+/// A typed subset rather than a generic YAML value, and that is forced: generated configs
+/// write `DEPOSIT_CONTRACT_ADDRESS` as an unquoted 160-bit hex integer, which no YAML
+/// value type holds. Naming the wanted keys lets every other one be skipped unread.
+#[derive(Debug, Deserialize)]
+struct RawConfig {
+    #[serde(rename = "PRESET_BASE")]
+    preset_base: String,
+    #[serde(rename = "GLOAS_FORK_VERSION")]
+    gloas_fork_version: Scalar,
+    #[serde(rename = "GLOAS_FORK_EPOCH")]
+    gloas_fork_epoch: Scalar,
+    #[serde(rename = "HEZE_FORK_VERSION")]
+    heze_fork_version: Option<Scalar>,
+    #[serde(rename = "HEZE_FORK_EPOCH")]
+    heze_fork_epoch: Option<Scalar>,
+    #[serde(rename = "ELECTRA_FORK_EPOCH")]
+    electra_fork_epoch: Scalar,
+    #[serde(rename = "MAX_BLOBS_PER_BLOCK_ELECTRA")]
+    max_blobs_per_block_electra: Scalar,
+    #[serde(rename = "SLOT_DURATION_MS")]
+    slot_duration_ms: Option<Scalar>,
+    #[serde(rename = "SECONDS_PER_SLOT")]
+    seconds_per_slot: Option<Scalar>,
+    #[serde(rename = "BLOB_SCHEDULE")]
+    blob_schedule: Option<Vec<RawBlobEntry>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBlobEntry {
+    #[serde(rename = "EPOCH")]
+    epoch: Scalar,
+    #[serde(rename = "MAX_BLOBS_PER_BLOCK")]
+    max_blobs_per_block: Scalar,
+}
+
+/// A number, written bare or quoted. Generators disagree on the quoting.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Scalar {
+    Number(u64),
+    Text(String),
+}
+
+impl Scalar {
+    fn uint(&self, key: &str) -> Result<u64, ConfigError> {
+        match self {
+            Self::Number(number) => Some(*number),
+            Self::Text(text) => text.trim().parse().ok(),
+        }
+        .ok_or_else(|| malformed(format!("{key} is not an unsigned integer")))
+    }
+
+    /// A four-byte version. `0x80000038` unquoted is a YAML integer and quoted is a
+    /// string; both spellings occur in the wild and both mean the same big-endian bytes.
+    fn version(&self, key: &str) -> Result<Version, ConfigError> {
+        match self {
+            Self::Number(number) => Some(*number),
+            Self::Text(text) => text
+                .trim()
+                .strip_prefix("0x")
+                .filter(|digits| digits.len() == 8)
+                .and_then(|digits| u64::from_str_radix(digits, 16).ok()),
+        }
+        .and_then(|number| u32::try_from(number).ok())
+        .map(u32::to_be_bytes)
+        .ok_or_else(|| malformed(format!("{key} is not a four-byte version")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DEVNET: &str = "
+PRESET_BASE: 'mainnet'
+DEPOSIT_CONTRACT_ADDRESS: 0x00000000219ab540356cBB839Cbe05303d7705Fa
+ELECTRA_FORK_VERSION: 0x60000038
+ELECTRA_FORK_EPOCH: 0
+GLOAS_FORK_VERSION: 0x80000038
+GLOAS_FORK_EPOCH: 0
+HEZE_FORK_VERSION: 0x90000038
+HEZE_FORK_EPOCH: 18446744073709551615
+SLOT_DURATION_MS: 6000
+MAX_BLOBS_PER_BLOCK_ELECTRA: 9
+BLOB_SCHEDULE:
+  - EPOCH: 0
+    MAX_BLOBS_PER_BLOCK: 21
+";
+
+    #[test]
+    fn should_read_the_keys_the_wire_needs_from_a_generated_config() {
+        let spec = NetworkSpec::parse(DEVNET).expect("a devnet config");
+        assert_eq!(spec.gloas_fork_version, [0x80, 0x00, 0x00, 0x38]);
+        assert_eq!(spec.gloas_fork_epoch, 0);
+        assert_eq!(spec.next_fork_version, Some([0x90, 0x00, 0x00, 0x38]));
+        assert_eq!(spec.next_fork_epoch, u64::MAX);
+        assert_eq!(spec.slot_duration_ms, 6000);
+        assert_eq!(spec.blob_parameters(5).max_blobs_per_block, 21);
+    }
+
+    #[test]
+    fn should_accept_a_quoted_version_and_seconds_per_slot() {
+        let text = DEVNET
+            .replace("0x80000038", "\"0x80000038\"")
+            .replace("SLOT_DURATION_MS: 6000", "SECONDS_PER_SLOT: 12");
+        let spec = NetworkSpec::parse(&text).expect("the other spelling");
+        assert_eq!(spec.gloas_fork_version, [0x80, 0x00, 0x00, 0x38]);
+        assert_eq!(spec.slot_duration_ms, 12_000);
+    }
+
+    #[test]
+    fn should_pick_the_latest_schedule_entry_not_after_the_epoch() {
+        let mut spec = NetworkSpec::parse(DEVNET).expect("a devnet config");
+        spec.blob_schedule = vec![
+            BlobParameters {
+                epoch: 20,
+                max_blobs_per_block: 48,
+            },
+            BlobParameters {
+                epoch: 10,
+                max_blobs_per_block: 24,
+            },
+        ];
+        assert_eq!(spec.blob_parameters(9), spec.electra_blob_parameters);
+        assert_eq!(spec.blob_parameters(10).max_blobs_per_block, 24);
+        assert_eq!(spec.blob_parameters(19).max_blobs_per_block, 24);
+        assert_eq!(spec.blob_parameters(20).max_blobs_per_block, 48);
+    }
+
+    #[test]
+    fn should_refuse_a_preset_the_containers_were_not_compiled_for() {
+        let text = DEVNET.replace("'mainnet'", "'minimal'");
+        assert!(matches!(
+            NetworkSpec::parse(&text),
+            Err(ConfigError::UnsupportedSetting {
+                setting: "PRESET_BASE",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn should_name_the_key_when_one_is_missing() {
+        let text = DEVNET.replace("GLOAS_FORK_EPOCH: 0", "");
+        let Err(ConfigError::Malformed { reason, .. }) = NetworkSpec::parse(&text) else {
+            panic!("a config without the Gloas epoch was accepted");
+        };
+        assert!(reason.contains("GLOAS_FORK_EPOCH"), "{reason}");
+    }
+
+    #[test]
+    fn should_place_the_wall_clock_in_a_slot() {
+        let spec = NetworkSpec::parse(DEVNET).expect("a devnet config");
+        assert_eq!(spec.slot_at(100, 99_000), Slot(0));
+        assert_eq!(spec.slot_at(100, 100_000), Slot(0));
+        assert_eq!(spec.slot_at(100, 106_000), Slot(1));
+        assert_eq!(epoch_of(Slot(63)), 1);
+        assert_eq!(epoch_of(Slot(64)), 2);
+    }
+}

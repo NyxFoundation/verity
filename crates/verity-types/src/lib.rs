@@ -24,6 +24,7 @@ pub mod attestation;
 pub mod block;
 pub mod checkpoint;
 pub mod config;
+pub mod gloas;
 pub mod primitives;
 pub mod state;
 pub mod validator;

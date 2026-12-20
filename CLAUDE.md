@@ -19,7 +19,7 @@ Owner-ratified ground rules for the first Rust code. Do not re-open these withou
 - **Crates**: start with a single `verity-consensus` crate (no chain/validator split). Proposer selection lives chain-side as a pure function next to STF/fork choice. Shared types stay a module until a second crate exists.
 - **Dependencies**:
   - XMSS: [`leansig`](https://github.com/leanEthereum/leanSig) as a git dependency on branch `devnet4`, with the revision pinned in `Cargo.lock` (see below for why the manifest cannot hold it), for per-validator sign / verify. Aggregation and aggregate-proof verification come from [`leanVM`](https://github.com/leanEthereum/leanVM) (renamed upstream from `leanMultisig` on 2026-08-14; the old URL redirects) — both sit behind `verity-crypto`'s one capability contract, so a doc naming only one of them is incomplete, not contradictory.
-  - SSZ: `libssz` 0.2.2 (lambdaclass). [NyxFoundation/leanSSZ](https://github.com/NyxFoundation/leanSSZ) (proven Lean SSZ, C ABI PoC complete) is deliberately NOT adopted initially — it is the future Lean-adoption candidate for SSZ.
+  - SSZ: `libssz` 0.3.0 (lambdaclass; bumped from 0.2.2 on 2026-12-20 because 0.2.2 merkleizes EIP-7688 progressive containers with the subtree and remainder swapped — every Gloas root came out wrong — and 0.3.0 adds `#[ssz(progressive_container)]`). [NyxFoundation/leanSSZ](https://github.com/NyxFoundation/leanSSZ) (proven Lean SSZ, C ABI PoC complete) is deliberately NOT adopted initially — it is the future Lean-adoption candidate for SSZ.
   - Networking: upstream `rust-libp2p` (QUIC, gossipsub, reqresp). Fork only if a concrete need materializes, as lambdaclass did for ethlambda.
   - Storage: **RocksDB** behind a backend trait with an in-memory sibling implementation (ethlambda's `StorageBackend` split). Decided 2026-08-10 — see **Storage** below.
   - **leanSig pins Plonky3 to nothing — `Cargo.lock` is load-bearing here.** leanSig's manifest declares `p3-* = { git = ".../Plonky3.git" }` with neither rev nor branch, so a fresh resolve floats to Plonky3's default-branch HEAD. That HEAD (v0.6.0) moved to `num-bigint` 0.5 while leanSig's code is written against 0.4, so leanSig stops compiling with no change on our side. The pin that holds it is `3f67d136c71bec40f180c85d0bb2b654acddef22` (v0.5.1) — the rev ethlambda locks against the same leanSig rev.
@@ -91,6 +91,28 @@ rust-libp2p, RocksDB, snap) are never the subject of a harness. Facts that are e
   `seen + retention`, which overflows near `u64::MAX`. It now compares the subtraction only after
   establishing `current > seen`; `attestation_retention_is_total_at_the_slot_boundary` proves the
   boundary behavior.
+
+## Gloas interop (2026-12-20, branch `gloas`)
+
+Stage 1 of moving Verity onto the beacon chain's Gloas fork: wire-level interop with
+Lighthouse, **additive** to the lean client (which is untouched and still passes). The
+design record is `docs/design/gloas-interop.md`; read it before extending this. Facts that
+break interop silently when wrong:
+
+- **Layout**: containers in `verity_types::gloas`, beacon wire in `verity_p2p::beacon`,
+  runtime in `verity_node::beacon`, started by the `verity beacon` subcommand
+  (`--network-config`, `--checkpoint-sync-url`, `--peer`, `--listen-port`, `--enr-address`).
+- **Joining is checkpoint sync from a Gloas state only** (owner instruction). No pre-Gloas
+  container exists and none should be added. Mainnet preset only.
+- **Spec revision is consensus-specs v1.7.0-beta.5**, what Lighthouse tracks — not `master`.
+- **Nothing unverified is believed**: `Status` stays at the anchor, gossip is decoded and
+  never relayed, by-range blocks are structurally checked and discarded, by-range protocols
+  are outbound-only. There is no BLS, state transition, or fork choice yet; do not move the
+  head or relay until there is.
+- **`MetaData.custody_group_count` must be ≥ 4** or Lighthouse bans the peer 20 s after the
+  handshake. The fork digest needs `BLOB_SCHEDULE` (EIP-7892), not just the fork version.
+- **Conformance** is checked against a live Lighthouse: `VERITY_GLOAS_VECTORS=<dir>
+  cargo test -p verity-types --test gloas_devnet_vectors` (skips without the variable).
 
 ## Devnet interop (2026-09-11)
 
