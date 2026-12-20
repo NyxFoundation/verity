@@ -82,6 +82,13 @@ backend = { git = "https://github.com/leanEthereum/leanVM", rev = "e2592df4e30fd
 leansig_wrapper = { git = "https://github.com/leanEthereum/leanVM", rev = "e2592df4e30fdddbbf8ae26a333116c68cec7026", version = "0.1.0" }
 rec_aggregation = { git = "https://github.com/leanEthereum/leanVM", rev = "e2592df4e30fdddbbf8ae26a333116c68cec7026", version = "0.1.0" }
 
+# --- BLS (beacon chain) ---------------------------------------------------------------------
+# The beacon chain's signature scheme, for the Gloas node (`docs/design/gloas-interop.md`).
+# supranational's `blst` is what every production beacon client verifies with; it is C and
+# assembly behind a `cc` build, which the tree already requires for RocksDB. Verification
+# only: Verity holds no BLS secret key.
+blst = "0.3"
+
 # --- SSZ -----------------------------------------------------------------------------------
 # lambdaclass' implementation. NyxFoundation/leanSSZ (proven in Lean, C ABI PoC complete) is the
 # future Lean-adoption candidate and is deliberately not adopted yet.

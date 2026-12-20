@@ -20,6 +20,7 @@ publish = false
 # converted at the boundary. `serde_norway` reads one file, lean-quickstart's key manifest.
 [dependencies]
 backend.workspace = true
+blst.workspace = true
 leansig.workspace = true
 leansig_wrapper.workspace = true
 libssz.workspace = true

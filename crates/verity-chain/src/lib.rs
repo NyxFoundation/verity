@@ -15,6 +15,7 @@
 pub mod block_production;
 pub mod error;
 pub mod fork_choice;
+pub mod gloas;
 pub mod justification;
 pub mod merkle;
 pub mod proposer;

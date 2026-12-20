@@ -2,12 +2,13 @@
 //!
 //! The file is the one every beacon client reads (`--testnet-dir` in Lighthouse, the
 //! `network-configs` directory a devnet generator writes). It holds well over a hundred
-//! keys; this reader takes the handful that decide *which network this is on the wire* and
-//! ignores the rest, which belong to a state transition Verity does not run yet.
+//! keys; this reader takes the ones that decide *which network this is on the wire* and the
+//! ones the Gloas state transition reads ([`ChainConfig`]), and ignores the rest.
 
 use std::path::Path;
 
 use serde::Deserialize;
+use verity_chain::gloas::ChainConfig;
 use verity_types::gloas::preset::SLOTS_PER_EPOCH;
 use verity_types::gloas::{BlobParameters, Epoch, ForkDigest, Version, compute_fork_digest};
 use verity_types::{Bytes32, Slot};
@@ -34,6 +35,8 @@ pub struct NetworkSpec {
     pub electra_blob_parameters: BlobParameters,
     /// `SLOT_DURATION_MS`.
     pub slot_duration_ms: u64,
+    /// What the state transition reads. A key the file leaves out keeps its mainnet value.
+    pub chain: ChainConfig,
 }
 
 impl NetworkSpec {
@@ -99,9 +102,87 @@ impl NetworkSpec {
             });
         }
 
+        let gloas_fork_epoch = raw.gloas_fork_epoch.uint("GLOAS_FORK_EPOCH")?;
+        let max_blobs_per_block_electra = raw
+            .max_blobs_per_block_electra
+            .uint("MAX_BLOBS_PER_BLOCK_ELECTRA")?;
+        let mut chain = ChainConfig {
+            gloas_fork_epoch,
+            slot_duration_ms,
+            blob_schedule: blob_schedule.clone(),
+            max_blobs_per_block_electra,
+            ..ChainConfig::default()
+        };
+        if let Some(version) = &raw.genesis_fork_version {
+            chain.genesis_fork_version = version.version("GENESIS_FORK_VERSION")?;
+        }
+        if let Some(version) = &raw.capella_fork_version {
+            chain.capella_fork_version = version.version("CAPELLA_FORK_VERSION")?;
+        }
+        for (key, value, field) in [
+            (
+                "SHARD_COMMITTEE_PERIOD",
+                &raw.shard_committee_period,
+                &mut chain.shard_committee_period,
+            ),
+            (
+                "MIN_VALIDATOR_WITHDRAWABILITY_DELAY",
+                &raw.min_validator_withdrawability_delay,
+                &mut chain.min_validator_withdrawability_delay,
+            ),
+            (
+                "MIN_BUILDER_WITHDRAWABILITY_DELAY",
+                &raw.min_builder_withdrawability_delay,
+                &mut chain.min_builder_withdrawability_delay,
+            ),
+            (
+                "EJECTION_BALANCE",
+                &raw.ejection_balance,
+                &mut chain.ejection_balance,
+            ),
+            (
+                "INACTIVITY_SCORE_BIAS",
+                &raw.inactivity_score_bias,
+                &mut chain.inactivity_score_bias,
+            ),
+            (
+                "INACTIVITY_SCORE_RECOVERY_RATE",
+                &raw.inactivity_score_recovery_rate,
+                &mut chain.inactivity_score_recovery_rate,
+            ),
+            (
+                "MIN_PER_EPOCH_CHURN_LIMIT_ELECTRA",
+                &raw.min_per_epoch_churn_limit_electra,
+                &mut chain.min_per_epoch_churn_limit_electra,
+            ),
+            (
+                "CHURN_LIMIT_QUOTIENT_GLOAS",
+                &raw.churn_limit_quotient_gloas,
+                &mut chain.churn_limit_quotient_gloas,
+            ),
+            (
+                "CONSOLIDATION_CHURN_LIMIT_QUOTIENT",
+                &raw.consolidation_churn_limit_quotient,
+                &mut chain.consolidation_churn_limit_quotient,
+            ),
+            (
+                "MAX_PER_EPOCH_ACTIVATION_CHURN_LIMIT_GLOAS",
+                &raw.max_per_epoch_activation_churn_limit_gloas,
+                &mut chain.max_per_epoch_activation_churn_limit_gloas,
+            ),
+        ] {
+            if let Some(value) = value {
+                *field = value.uint(key)?;
+            }
+        }
+        // Both are divisors in the transition.
+        if chain.churn_limit_quotient_gloas == 0 || chain.consolidation_churn_limit_quotient == 0 {
+            return Err(malformed("a churn limit quotient is zero"));
+        }
+
         Ok(Self {
             gloas_fork_version: raw.gloas_fork_version.version("GLOAS_FORK_VERSION")?,
-            gloas_fork_epoch: raw.gloas_fork_epoch.uint("GLOAS_FORK_EPOCH")?,
+            gloas_fork_epoch,
             next_fork_version: match &raw.heze_fork_version {
                 Some(version) => Some(version.version("HEZE_FORK_VERSION")?),
                 None => None,
@@ -113,11 +194,10 @@ impl NetworkSpec {
             blob_schedule,
             electra_blob_parameters: BlobParameters {
                 epoch: raw.electra_fork_epoch.uint("ELECTRA_FORK_EPOCH")?,
-                max_blobs_per_block: raw
-                    .max_blobs_per_block_electra
-                    .uint("MAX_BLOBS_PER_BLOCK_ELECTRA")?,
+                max_blobs_per_block: max_blobs_per_block_electra,
             },
             slot_duration_ms,
+            chain,
         })
     }
 
@@ -193,6 +273,30 @@ struct RawConfig {
     seconds_per_slot: Option<Scalar>,
     #[serde(rename = "BLOB_SCHEDULE")]
     blob_schedule: Option<Vec<RawBlobEntry>>,
+    #[serde(rename = "GENESIS_FORK_VERSION")]
+    genesis_fork_version: Option<Scalar>,
+    #[serde(rename = "CAPELLA_FORK_VERSION")]
+    capella_fork_version: Option<Scalar>,
+    #[serde(rename = "SHARD_COMMITTEE_PERIOD")]
+    shard_committee_period: Option<Scalar>,
+    #[serde(rename = "MIN_VALIDATOR_WITHDRAWABILITY_DELAY")]
+    min_validator_withdrawability_delay: Option<Scalar>,
+    #[serde(rename = "MIN_BUILDER_WITHDRAWABILITY_DELAY")]
+    min_builder_withdrawability_delay: Option<Scalar>,
+    #[serde(rename = "EJECTION_BALANCE")]
+    ejection_balance: Option<Scalar>,
+    #[serde(rename = "INACTIVITY_SCORE_BIAS")]
+    inactivity_score_bias: Option<Scalar>,
+    #[serde(rename = "INACTIVITY_SCORE_RECOVERY_RATE")]
+    inactivity_score_recovery_rate: Option<Scalar>,
+    #[serde(rename = "MIN_PER_EPOCH_CHURN_LIMIT_ELECTRA")]
+    min_per_epoch_churn_limit_electra: Option<Scalar>,
+    #[serde(rename = "CHURN_LIMIT_QUOTIENT_GLOAS")]
+    churn_limit_quotient_gloas: Option<Scalar>,
+    #[serde(rename = "CONSOLIDATION_CHURN_LIMIT_QUOTIENT")]
+    consolidation_churn_limit_quotient: Option<Scalar>,
+    #[serde(rename = "MAX_PER_EPOCH_ACTIVATION_CHURN_LIMIT_GLOAS")]
+    max_per_epoch_activation_churn_limit_gloas: Option<Scalar>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -266,6 +370,20 @@ BLOB_SCHEDULE:
         assert_eq!(spec.next_fork_epoch, u64::MAX);
         assert_eq!(spec.slot_duration_ms, 6000);
         assert_eq!(spec.blob_parameters(5).max_blobs_per_block, 21);
+    }
+
+    #[test]
+    fn should_keep_mainnet_values_for_transition_keys_the_file_leaves_out() {
+        let spec = NetworkSpec::parse(DEVNET).expect("a devnet config");
+        assert_eq!(spec.chain.slot_duration_ms, 6000);
+        assert_eq!(spec.chain.max_blobs_per_block(5), 21);
+        assert_eq!(spec.chain.shard_committee_period, 256);
+
+        let text =
+            format!("{DEVNET}SHARD_COMMITTEE_PERIOD: 64\nGENESIS_FORK_VERSION: 0x10000038\n");
+        let spec = NetworkSpec::parse(&text).expect("a devnet config");
+        assert_eq!(spec.chain.shard_committee_period, 64);
+        assert_eq!(spec.chain.genesis_fork_version, [0x10, 0x00, 0x00, 0x38]);
     }
 
     #[test]

@@ -87,6 +87,7 @@ mod tests {
                 max_blobs_per_block: 9,
             },
             slot_duration_ms: 12_000,
+            chain: verity_chain::gloas::ChainConfig::default(),
         }
     }
 

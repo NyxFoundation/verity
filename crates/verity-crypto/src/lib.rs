@@ -38,6 +38,7 @@
 //! `0588c2d215a955a516378677a92db2a5666802f3`.
 
 pub mod aggregate;
+pub mod bls;
 pub mod containers;
 pub mod error;
 pub mod key;

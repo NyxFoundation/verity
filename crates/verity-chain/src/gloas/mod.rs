@@ -1,0 +1,143 @@
+//! The Gloas beacon chain: state transition and fork choice over `verity_types::gloas`.
+//!
+//! # What this is
+//!
+//! A transcription of `ethereum/consensus-specs` at tag `v1.7.0-beta.5` — the Gloas
+//! `beacon-chain.md` and `fork-choice.md`, and the functions they inherit unchanged from
+//! phase0 through Fulu — as pure functions over the container shapes. Like the lean
+//! transition beside it, nothing here reads a clock, a socket, or a database. Where this
+//! text and the specification disagree, the specification wins.
+//!
+//! # Signatures are a capability, not a dependency
+//!
+//! The beacon transition cannot verify first and transition after, the way the lean one
+//! does: a deposit with a bad signature is *skipped*, not rejected, so the answer steers the
+//! state. The transition therefore takes a [`Bls`] and asks it. `verity-chain` still links no
+//! cryptography; the node passes `verity-crypto`'s implementation in.
+//!
+//! # What is deliberately absent
+//!
+//! - **Execution validity.** `verify_execution_payload_envelope` checks everything a
+//!   consensus client can check by itself and stops where the specification calls the
+//!   execution engine. There is no Engine API client yet.
+//! - **Data availability.** `is_data_available` is taken as true; no column is fetched.
+//! - **Scale.** A state is hashed whole each slot and one is kept per unfinalized block.
+//!   That is exact and fits a devnet; a mainnet-sized registry needs tree caching and
+//!   structural sharing, which arrive with the storage port.
+//!
+//! The first two are why a node built on this module follows the chain and must not attest
+//! or propose on it (`docs/design/gloas-interop.md`).
+
+pub mod block;
+pub mod config;
+pub mod epoch;
+pub mod fork_choice;
+pub mod helpers;
+
+use libssz_merkle::{HashTreeRoot, Sha2Hasher};
+use verity_types::Slot;
+use verity_types::gloas::{BeaconState, BlsPubkey, BlsSignature, SignedBeaconBlock};
+
+pub use config::ChainConfig;
+pub use fork_choice::{Head, PayloadStatus, Store};
+
+/// Why a block, an envelope, or a message is invalid: the specification assertion that
+/// failed, named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Invalid(pub &'static str);
+
+impl core::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl core::error::Error for Invalid {}
+
+/// Returns `Err(Invalid(reason))` unless the condition holds: the specification's `assert`.
+macro_rules! ensure {
+    ($condition:expr, $reason:literal) => {
+        if !$condition {
+            return Err($crate::gloas::Invalid($reason));
+        }
+    };
+}
+pub(crate) use ensure;
+
+/// The BLS operations the transition asks for. Malformed input is `false` / `None`, never
+/// an error: that is what the specification's `bls` functions return for it.
+pub trait Bls {
+    /// `bls.Verify`.
+    fn verify(&self, pubkey: &BlsPubkey, message: &[u8; 32], signature: &BlsSignature) -> bool;
+    /// `bls.FastAggregateVerify`.
+    fn fast_aggregate_verify(
+        &self,
+        pubkeys: &[BlsPubkey],
+        message: &[u8; 32],
+        signature: &BlsSignature,
+    ) -> bool;
+    /// `eth_aggregate_pubkeys`.
+    fn aggregate_pubkeys(&self, pubkeys: &[BlsPubkey]) -> Option<BlsPubkey>;
+}
+
+/// `process_slots`: advances `state` through empty slots up to `slot`, running the epoch
+/// transition at each boundary crossed.
+///
+/// # Errors
+///
+/// [`Invalid`] when `slot` is not ahead of the state, or an epoch transition fails.
+pub fn process_slots(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    state: &mut BeaconState,
+    slot: Slot,
+) -> Result<(), Invalid> {
+    ensure!(
+        state.slot < slot,
+        "process_slots: the slot is not ahead of the state"
+    );
+    while state.slot < slot {
+        epoch::process_slot(state);
+        if (state.slot.0 + 1).is_multiple_of(helpers::SLOTS_PER_EPOCH) {
+            epoch::process_epoch(config, bls, state)?;
+        }
+        state.slot = Slot(state.slot.0 + 1);
+    }
+    Ok(())
+}
+
+/// `state_transition` with `validate_result = True`: slots, the proposer's signature, the
+/// block, and the state root the block commits to.
+///
+/// # Errors
+///
+/// [`Invalid`] naming the first assertion that failed. `state` is then partly advanced and
+/// must be discarded; callers transition a copy.
+pub fn state_transition(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    state: &mut BeaconState,
+    signed_block: &SignedBeaconBlock,
+) -> Result<(), Invalid> {
+    let block = &signed_block.message;
+    process_slots(config, bls, state, block.slot)?;
+
+    let proposer = helpers::validator(state, block.proposer_index.0)?;
+    let domain = helpers::domain(
+        state,
+        helpers::DOMAIN_BEACON_PROPOSER,
+        helpers::epoch_at(block.slot),
+    );
+    let root = helpers::signing_root(block, domain);
+    ensure!(
+        bls.verify(&proposer.pubkey, &root, &signed_block.signature),
+        "the proposer's block signature is invalid"
+    );
+
+    block::process_block(config, bls, state, block)?;
+    ensure!(
+        block.state_root == state.hash_tree_root(&Sha2Hasher),
+        "the block's state root is not the post-state's"
+    );
+    Ok(())
+}

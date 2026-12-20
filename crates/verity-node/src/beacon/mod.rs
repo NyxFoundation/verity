@@ -1,36 +1,33 @@
-//! A Gloas beacon node, as far as the wire: checkpoint anchor, handshake, observation.
+//! A Gloas beacon node that follows the chain: checkpoint anchor, sync, import, head.
 //!
 //! # What this is
 //!
-//! The first stage of Verity's Gloas support, and deliberately only the outermost one. It
-//! starts from a finalized Gloas state fetched over the Beacon API, joins the network with
-//! the right fork digest, and holds a conversation a beacon client accepts: `Status` in
-//! both directions, `Ping` and `MetaData` answered, blocks and payload envelopes requested
-//! by range and checked structurally, gossip received and decoded.
+//! The second stage of Verity's Gloas support (`docs/design/gloas-interop.md`). It starts
+//! from a finalized Gloas state fetched over the Beacon API, syncs forward from it by range,
+//! and then follows gossip: every block runs the Gloas state transition with its BLS checks,
+//! every payload envelope is matched against the bid its block committed to, fork choice
+//! picks the head, and finality advances as the chain's does. `Status` reports that head
+//! and that finalized checkpoint.
 //!
 //! # What this is not
 //!
-//! A consensus client. In the architecture's terms (`docs/src/reference/architecture.md`)
-//! this is I/O Edge code with an empty Runtime Shell behind it: there is no Gloas state
-//! transition, no fork choice, and no BLS verification in the tree, so nothing received is
-//! ever *believed*. The consequences are designed in rather than papered over:
+//! A validator, or a node others can rely on:
 //!
-//! - the node's `Status` never moves off its anchor, because a head it has not verified is
-//!   not its head;
-//! - gossip is decoded and counted, then dropped — and never relayed (`verity_p2p::beacon`);
-//! - blocks fetched by range are checked for what hashes can prove and then discarded.
+//! - there is no execution engine behind it, so a payload is checked for consistency with
+//!   the beacon chain and never *executed*; and no data column is fetched;
+//! - because of that, gossip is still never relayed (`verity_p2p::beacon`) — forwarding a
+//!   message says "I validated this", and this node has not, fully;
+//! - blocks are not served: the by-range protocols stay outbound-only.
 //!
-//! The lean pipeline beside this module — verification stage, single writer, sync service —
-//! is the shape the Gloas node grows into. Each stage arrives when the capability behind it
-//! does; this module is what exists until then, and it shrinks as they land.
+//! # Tasks
 //!
-//! # One task, no shared state
-//!
-//! [`BeaconNode`] runs one task that owns the peer table and reads network events. A
-//! conversation with a peer (handshake, then a range walk) runs in its own task and reports
-//! back through the counters; the anchor it reads is `Copy` and never changes.
+//! The chain task (`chain`) is the single writer of the fork-choice store. [`BeaconNode`]
+//! runs one more task that owns the peer table and reads network events; a conversation
+//! with a peer (handshake, then a range sync) and each gossip import run in tasks of their
+//! own and reach the chain only through its handle.
 
 pub mod anchor;
+pub mod chain;
 pub mod config;
 pub mod enr;
 pub mod range;
@@ -42,22 +39,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libssz::SszDecode;
-use libssz_merkle::{HashTreeRoot, Sha2Hasher};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
+use verity_chain::gloas::Store;
+use verity_chain::gloas::fork_choice::{PARENT_PAYLOAD_UNVERIFIED, UNKNOWN_PARENT};
 use verity_p2p::beacon::{
     BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, GOODBYE_CLIENT_SHUTDOWN,
     GOODBYE_IRRELEVANT_NETWORK, GossipKind, Request, Response, Status,
 };
 use verity_p2p::multiaddr::Protocol;
 use verity_p2p::{Multiaddr, PeerId, identity::Keypair};
+use verity_types::Slot;
 use verity_types::gloas::{
     ForkDigest, PayloadAttestationMessage, SignedAggregateAndProof, SignedBeaconBlock,
     SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
 };
-use verity_types::{Bytes32, Slot};
 
 pub use anchor::{Anchor, fetch_anchor};
+pub use chain::{ChainHandle, ChainView};
 pub use config::NetworkSpec;
 
 use crate::error::{ConfigError, NodeError};
@@ -102,12 +101,14 @@ pub struct BeaconCounters {
     pub metadata_received: AtomicU64,
     /// Peers turned away for being on another fork or network.
     pub irrelevant_peers: AtomicU64,
-    /// Blocks fetched by range, decoded, and linked back to the anchor.
-    pub blocks_walked: AtomicU64,
-    /// Payload envelopes fetched by range and matched to their blocks.
-    pub envelopes_walked: AtomicU64,
-    /// Range walks that stopped on an error.
-    pub walks_failed: AtomicU64,
+    /// Blocks fetched by range and imported.
+    pub blocks_synced: AtomicU64,
+    /// Payload envelopes fetched by range and imported.
+    pub envelopes_synced: AtomicU64,
+    /// Range syncs that stopped on an error.
+    pub syncs_failed: AtomicU64,
+    /// Gossip blocks and envelopes the chain task rejected.
+    pub gossip_rejected: AtomicU64,
     /// Gossip messages decoded, all kinds.
     pub gossip_decoded: AtomicU64,
     /// Gossip blocks decoded.
@@ -130,6 +131,7 @@ pub struct BeaconNode {
     fork_digest: ForkDigest,
     enr: Option<String>,
     handle: BeaconHandle,
+    chain: ChainHandle,
     counters: Arc<BeaconCounters>,
     listening: watch::Receiver<Vec<Multiaddr>>,
     shutdown: watch::Sender<bool>,
@@ -146,7 +148,7 @@ impl BeaconNode {
     /// the network has already left Gloas behind, and [`NodeError::Network`] when the swarm
     /// cannot bind or dial.
     pub async fn start(config: BeaconNodeConfig) -> Result<Self, NodeError> {
-        let anchor = fetch_anchor(&config.checkpoint_sync_url, &config.spec)
+        let (anchor, anchor_state) = fetch_anchor(&config.checkpoint_sync_url, &config.spec)
             .await
             .map_err(NodeError::Checkpoint)?;
 
@@ -217,6 +219,10 @@ impl BeaconNode {
             .map_err(NodeError::Network)?;
         tracing::info!(peer_id = %handle.local_peer_id(), "beacon network started");
 
+        // The chain task stops by itself when the last handle to it is dropped.
+        let (chain, _chain_task) =
+            chain::spawn(Store::new(anchor_state), &config.spec, anchor.genesis_time);
+
         let counters = Arc::new(BeaconCounters::default());
         let (listening_tx, listening) = watch::channel(Vec::new());
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -225,9 +231,10 @@ impl BeaconNode {
             events,
             anchor,
             fork_digest,
+            chain: chain.clone(),
             counters: Arc::clone(&counters),
             connected: HashSet::new(),
-            walked: Arc::new(Mutex::new((anchor.block_slot, anchor.block_root))),
+            syncing: Arc::new(Mutex::new(())),
             listening: listening_tx,
             shutdown: shutdown_rx,
         };
@@ -237,6 +244,7 @@ impl BeaconNode {
             fork_digest,
             enr,
             handle,
+            chain,
             counters,
             listening,
             shutdown,
@@ -249,6 +257,18 @@ impl BeaconNode {
     #[must_use]
     pub const fn anchor(&self) -> Anchor {
         self.anchor
+    }
+
+    /// The head and checkpoints the chain task last published.
+    #[must_use]
+    pub fn view(&self) -> ChainView {
+        self.chain.view()
+    }
+
+    /// A receiver that wakes when the head or a checkpoint moves.
+    #[must_use]
+    pub fn watch_view(&self) -> watch::Receiver<ChainView> {
+        self.chain.watch()
     }
 
     /// The fork digest the node is on.
@@ -305,14 +325,12 @@ struct PeerTask {
     events: BeaconEvents,
     anchor: Anchor,
     fork_digest: ForkDigest,
+    chain: ChainHandle,
     counters: Arc<BeaconCounters>,
     connected: HashSet<PeerId>,
-    /// How far a range walk has reached: the anchor at first, then the last block a walk
-    /// linked back to it. Locked for the length of a walk, so that two peers connecting
-    /// together do not each serve the same history, and so that a peer's periodic
-    /// re-`Status` continues from here instead of starting over. This is where the node has
-    /// *looked*, not what it believes: it never reaches `Status`.
-    walked: Arc<Mutex<(Slot, Bytes32)>>,
+    /// Held for the length of a range sync, so that two peers connecting together, or a
+    /// burst of gossip that does not link, start one sync and not several.
+    syncing: Arc<Mutex<()>>,
     listening: watch::Sender<Vec<Multiaddr>>,
     shutdown: watch::Receiver<bool>,
 }
@@ -372,7 +390,7 @@ impl PeerTask {
                 status,
                 channel,
             } => {
-                let ours = self.anchor.status(self.fork_digest);
+                let ours = self.conversation().status();
                 if self.handle.respond_status(channel, ours).await.is_ok() {
                     BeaconCounters::bump(&self.counters.statuses_answered);
                 }
@@ -382,7 +400,36 @@ impl PeerTask {
                 kind,
                 source,
                 payload,
-            } => observe_gossip(&self.counters, kind, source, &payload),
+            } => self.on_gossip(kind, source, &payload),
+        }
+    }
+
+    /// Blocks and payload envelopes go to the chain task; the other topics are decoded and
+    /// counted, as nothing reads them yet.
+    fn on_gossip(&self, kind: GossipKind, source: PeerId, payload: &[u8]) {
+        let conversation = self.conversation();
+        match kind {
+            GossipKind::BeaconBlock => {
+                let Ok(block) = SignedBeaconBlock::from_ssz_bytes(payload) else {
+                    return undecodable(&self.counters, kind, source, payload);
+                };
+                BeaconCounters::bump(&self.counters.gossip_decoded);
+                BeaconCounters::bump(&self.counters.gossip_blocks);
+                tokio::spawn(conversation.on_gossip_block(source, block));
+            }
+            GossipKind::ExecutionPayload => {
+                let Ok(envelope) = SignedExecutionPayloadEnvelope::from_ssz_bytes(payload) else {
+                    return undecodable(&self.counters, kind, source, payload);
+                };
+                BeaconCounters::bump(&self.counters.gossip_decoded);
+                BeaconCounters::bump(&self.counters.gossip_envelopes);
+                tokio::spawn(conversation.on_gossip_envelope(source, envelope));
+            }
+            GossipKind::ExecutionPayloadBid
+            | GossipKind::PayloadAttestationMessage
+            | GossipKind::AggregateAndProof => {
+                observe_gossip(&self.counters, kind, source, payload);
+            }
         }
     }
 
@@ -391,8 +438,9 @@ impl PeerTask {
             handle: self.handle.clone(),
             anchor: self.anchor,
             fork_digest: self.fork_digest,
+            chain: self.chain.clone(),
             counters: Arc::clone(&self.counters),
-            walked: Arc::clone(&self.walked),
+            syncing: Arc::clone(&self.syncing),
         }
     }
 
@@ -432,14 +480,66 @@ struct Conversation {
     handle: BeaconHandle,
     anchor: Anchor,
     fork_digest: ForkDigest,
+    chain: ChainHandle,
     counters: Arc<BeaconCounters>,
-    walked: Arc<Mutex<(Slot, Bytes32)>>,
+    syncing: Arc<Mutex<()>>,
 }
 
 impl Conversation {
+    /// What this node tells a peer about itself: the head and finalized checkpoint the
+    /// chain task holds, and the anchor as the earliest block it ever had.
+    fn status(&self) -> Status {
+        self.chain
+            .view()
+            .status(self.fork_digest, self.anchor.block_slot)
+    }
+
+    /// A gossip block: imported, or — when it does not link to what the store holds — the
+    /// cue to fetch the gap from the peer that forwarded it and then try once more. The
+    /// peer forwards a block before it can serve it by range, so the gap ends one slot
+    /// short of the block itself.
+    async fn on_gossip_block(self, source: PeerId, block: SignedBeaconBlock) {
+        let slot = block.message.slot;
+        let mut result = self.chain.offer_block(block.clone()).await;
+        if matches!(result, Err(reason) if reason == UNKNOWN_PARENT || reason == PARENT_PAYLOAD_UNVERIFIED)
+        {
+            tracing::debug!(slot = slot.0, %source, "gossip block does not link; syncing");
+            self.sync(source, Slot(slot.0.saturating_sub(1))).await;
+            result = self.chain.import_block(block).await;
+        }
+        match result {
+            Ok(_) => {}
+            // Still unlinked: a sync that was already running owns the gap and will reach
+            // this slot by range.
+            Err(reason) if reason == UNKNOWN_PARENT || reason == PARENT_PAYLOAD_UNVERIFIED => {
+                tracing::debug!(slot = slot.0, %reason, %source, "gossip block left to the running sync");
+            }
+            Err(reason) => {
+                BeaconCounters::bump(&self.counters.gossip_rejected);
+                tracing::warn!(slot = slot.0, %reason, %source, "gossip block rejected");
+            }
+        }
+    }
+
+    /// A gossip payload envelope. One that arrives ahead of its block is kept by the chain
+    /// task and applied when the block is; one that is lost is fetched by range when the
+    /// next block turns out to build on it.
+    async fn on_gossip_envelope(self, source: PeerId, envelope: SignedExecutionPayloadEnvelope) {
+        let block_root = envelope.message.beacon_block_root;
+        if let Err(reason) = self.chain.offer_envelope(envelope).await {
+            BeaconCounters::bump(&self.counters.gossip_rejected);
+            tracing::debug!(
+                block_root = %hex::encode(block_root),
+                %reason,
+                %source,
+                "gossip payload envelope not imported"
+            );
+        }
+    }
+
     /// Opens the handshake with a peer this node dialed.
     async fn open(self, peer: PeerId) {
-        let ours = self.anchor.status(self.fork_digest);
+        let ours = self.status();
         match self.handle.request(peer, Request::Status(ours)).await {
             Ok(Response::Status(theirs)) => {
                 if theirs.fork_digest == self.fork_digest {
@@ -489,86 +589,57 @@ impl Conversation {
             other => tracing::warn!(%peer, ?other, "metadata request failed"),
         }
 
-        // A walk already in progress is covering the same history; let it.
-        let Ok(mut walked) = self.walked.try_lock() else {
-            return;
-        };
-        if theirs.head_slot > walked.0 {
-            self.walk(peer, theirs, &mut walked).await;
+        if theirs.head_slot > self.chain.view().head.slot {
+            self.sync(peer, theirs.head_slot).await;
         }
     }
 
-    async fn walk(&self, peer: PeerId, theirs: Status, walked: &mut (Slot, Bytes32)) {
-        let (from_slot, from_root) = *walked;
-        let result = range::walk(
-            &self.handle,
-            peer,
-            self.fork_digest,
-            from_slot,
-            from_root,
-            theirs.head_slot,
-        )
-        .await;
-        match result {
+    /// Range-syncs from `peer` up to `to_slot`, unless a sync is already running.
+    async fn sync(&self, peer: PeerId, to_slot: Slot) {
+        // A sync already in progress is covering the same history; let it.
+        let Ok(_guard) = self.syncing.try_lock() else {
+            return;
+        };
+        let from_slot = self.chain.view().head.slot;
+        match range::sync(&self.handle, &self.chain, peer, self.fork_digest, to_slot).await {
             Ok(report) => {
-                if let Some(tip) = report.tip {
-                    *walked = tip;
-                }
                 self.counters
-                    .blocks_walked
+                    .blocks_synced
                     .fetch_add(report.blocks, Ordering::Relaxed);
                 self.counters
-                    .envelopes_walked
+                    .envelopes_synced
                     .fetch_add(report.envelopes, Ordering::Relaxed);
+                let view = self.chain.view();
                 tracing::info!(
                     %peer,
                     blocks = report.blocks,
                     envelopes = report.envelopes,
-                    tip_slot = report.tip.map(|(slot, _)| slot.0),
-                    tip_root = report.tip.map(|(_, root)| hex::encode(root)),
                     from_slot = from_slot.0,
-                    "walked the peer's chain: every block links back to the anchor and every \
-                     envelope is the payload its block's bid committed to (structure only; \
-                     nothing was verified or kept)"
+                    head_slot = view.head.slot.0,
+                    head_root = %hex::encode(view.head.root),
+                    finalized_epoch = view.finalized.epoch,
+                    "synced"
                 );
             }
             Err(error) => {
-                BeaconCounters::bump(&self.counters.walks_failed);
-                tracing::warn!(%peer, %error, "range walk stopped");
+                BeaconCounters::bump(&self.counters.syncs_failed);
+                tracing::warn!(%peer, %error, "range sync stopped");
             }
         }
     }
 }
 
-/// Decodes one gossip message into the container its topic promises, and says what it was.
+fn undecodable(counters: &BeaconCounters, kind: GossipKind, source: PeerId, payload: &[u8]) {
+    BeaconCounters::bump(&counters.gossip_undecodable);
+    tracing::warn!(?kind, bytes = payload.len(), %source, "undecodable gossip");
+}
+
+/// Decodes one gossip message nothing imports yet into the container its topic promises,
+/// and says what it was.
 fn observe_gossip(counters: &BeaconCounters, kind: GossipKind, source: PeerId, payload: &[u8]) {
     let decoded = match kind {
-        GossipKind::BeaconBlock => SignedBeaconBlock::from_ssz_bytes(payload).map(|signed| {
-            BeaconCounters::bump(&counters.gossip_blocks);
-            let block = &signed.message;
-            tracing::info!(
-                slot = block.slot.0,
-                root = %hex::encode(block.hash_tree_root(&Sha2Hasher)),
-                parent = %hex::encode(block.parent_root),
-                proposer = block.proposer_index.0,
-                attestations = block.body.attestations.len(),
-                %source,
-                "gossip block"
-            );
-        }),
-        GossipKind::ExecutionPayload => SignedExecutionPayloadEnvelope::from_ssz_bytes(payload)
-            .map(|signed| {
-                BeaconCounters::bump(&counters.gossip_envelopes);
-                let envelope = &signed.message;
-                tracing::info!(
-                    block_root = %hex::encode(envelope.beacon_block_root),
-                    block_number = envelope.payload.block_number,
-                    block_hash = %hex::encode(envelope.payload.block_hash),
-                    transactions = envelope.payload.transactions.len(),
-                    %source,
-                    "gossip payload envelope"
-                );
-            }),
+        // Imported by the chain task (`PeerTask::on_gossip`), not observed here.
+        GossipKind::BeaconBlock | GossipKind::ExecutionPayload => return,
         GossipKind::ExecutionPayloadBid => {
             SignedExecutionPayloadBid::from_ssz_bytes(payload).map(|signed| {
                 let bid = &signed.message;
@@ -602,9 +673,6 @@ fn observe_gossip(counters: &BeaconCounters, kind: GossipKind, source: PeerId, p
     };
     match decoded {
         Ok(()) => BeaconCounters::bump(&counters.gossip_decoded),
-        Err(_) => {
-            BeaconCounters::bump(&counters.gossip_undecodable);
-            tracing::warn!(?kind, bytes = payload.len(), %source, "undecodable gossip");
-        }
+        Err(_) => undecodable(counters, kind, source, payload),
     }
 }

@@ -94,25 +94,37 @@ rust-libp2p, RocksDB, snap) are never the subject of a harness. Facts that are e
 
 ## Gloas interop (2026-12-20, branch `gloas`)
 
-Stage 1 of moving Verity onto the beacon chain's Gloas fork: wire-level interop with
-Lighthouse, **additive** to the lean client (which is untouched and still passes). The
-design record is `docs/design/gloas-interop.md`; read it before extending this. Facts that
-break interop silently when wrong:
+Moving Verity onto the beacon chain's Gloas fork in stages, **additive** to the lean client
+(which is untouched and still passes). Stage 1 is wire-level interop with Lighthouse;
+stage 2 follows the chain: BLS, the Gloas state transition, a compact fork choice, range
+sync and gossip import, with head and finality agreeing with Lighthouse. The design record
+is `docs/design/gloas-interop.md`; read it before extending this. Facts that break interop
+silently when wrong:
 
-- **Layout**: containers in `verity_types::gloas`, beacon wire in `verity_p2p::beacon`,
-  runtime in `verity_node::beacon`, started by the `verity beacon` subcommand
+- **Layout**: containers in `verity_types::gloas`, the transition and fork choice in
+  `verity_chain::gloas` (pure; BLS passed in as the `Bls` trait), `blst` behind
+  `verity_crypto::bls`, beacon wire in `verity_p2p::beacon`, runtime in `verity_node::beacon`
+  (`chain.rs` is the single-writer chain task), started by the `verity beacon` subcommand
   (`--network-config`, `--checkpoint-sync-url`, `--peer`, `--listen-port`, `--enr-address`).
 - **Joining is checkpoint sync from a Gloas state only** (owner instruction). No pre-Gloas
   container exists and none should be added. Mainnet preset only.
 - **Spec revision is consensus-specs v1.7.0-beta.5**, what Lighthouse tracks — not `master`.
-- **Nothing unverified is believed**: `Status` stays at the anchor, gossip is decoded and
-  never relayed, by-range blocks are structurally checked and discarded, by-range protocols
-  are outbound-only. There is no BLS, state transition, or fork choice yet; do not move the
-  head or relay until there is.
+- **It is a follower, not a validator.** There is no Engine API, so payloads are checked
+  against the beacon state and never executed, and no data column is fetched. For that
+  reason gossip is still never relayed, by-range protocols are outbound-only, and the node
+  must not attest or propose until execution is verified.
+- **Fork choice omits** proposer boost, the proposer-head helpers, unrealized justification,
+  PTC vote tracking and equivocation discounting. Do not read their absence as a bug, and do
+  not build a validator on this store before they exist.
+- **Devnet scale only**: every block keeps its post-state in memory, nothing is persisted.
+- **Untested against real blocks**: deposits, exits, slashings, consolidations, builder
+  flows, sync-committee rotation. The consensus-spec vectors are not wired in yet.
 - **`MetaData.custody_group_count` must be ≥ 4** or Lighthouse bans the peer 20 s after the
   handshake. The fork digest needs `BLOB_SCHEDULE` (EIP-7892), not just the fork version.
 - **Conformance** is checked against a live Lighthouse: `VERITY_GLOAS_VECTORS=<dir>
-  cargo test -p verity-types --test gloas_devnet_vectors` (skips without the variable).
+  cargo test -p verity-types --test gloas_devnet_vectors` (skips without the variable), and
+  by running `verity beacon` beside it and comparing `finality_checkpoints` and the head
+  root (steps in the design record). A state-root mismatch stops the sync loudly.
 
 ## Devnet interop (2026-09-11)
 

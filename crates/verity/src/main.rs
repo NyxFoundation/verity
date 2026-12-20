@@ -152,7 +152,7 @@ struct Args {
 /// The networks other than the lean one.
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Join a Gloas beacon network from a finalized checkpoint (wire level only).
+    /// Follow a Gloas beacon network from a finalized checkpoint (no validator duties).
     Beacon(BeaconArgs),
 }
 

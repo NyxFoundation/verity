@@ -27,10 +27,10 @@ pub const MAX_STATE_SIZE: usize = 1024 * 1024 * 1024;
 /// A block is bounded by the gossip payload cap.
 pub const MAX_BLOCK_SIZE: usize = verity_p2p::MAX_PAYLOAD_SIZE;
 
-/// What the node knows about the chain: the finalized checkpoint it started from.
+/// Where the node started: the finalized checkpoint it was given.
 ///
-/// It does not move. Advancing it needs the state transition and fork choice; until those
-/// exist for Gloas, this is also the node's head, and its `Status` says so truthfully.
+/// It does not move. The chain task (`super::chain`) advances from it; this stays what the
+/// node reports as its earliest available block, and its `Status` until the first import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Anchor {
     /// When slot 0 began, in seconds since the Unix epoch.
@@ -133,13 +133,16 @@ impl Anchor {
 }
 
 /// Fetches the finalized state and block from the beacon node at `url` and derives the
-/// anchor.
+/// anchor. The state is returned with it: fork choice starts from that state.
 ///
 /// # Errors
 ///
 /// [`CheckpointError`] in every case; a node asked to start from a checkpoint it cannot have
 /// stops (`docs/design/sync.md`, Decision 1).
-pub async fn fetch_anchor(url: &str, spec: &NetworkSpec) -> Result<Anchor, CheckpointError> {
+pub async fn fetch_anchor(
+    url: &str,
+    spec: &NetworkSpec,
+) -> Result<(Anchor, BeaconState), CheckpointError> {
     let base = url.trim_end_matches('/');
     let client = http_client(base)?;
 
@@ -157,10 +160,11 @@ pub async fn fetch_anchor(url: &str, spec: &NetworkSpec) -> Result<Anchor, Check
     let block_bytes = fetch(&client, &block_url, MAX_BLOCK_SIZE).await?;
     let block = decode::<SignedBeaconBlock>(&block_bytes, &block_url, "Gloas block")?;
 
-    Anchor::new(&state, &block, spec).map_err(|reason| CheckpointError::Rejected {
+    let anchor = Anchor::new(&state, &block, spec).map_err(|reason| CheckpointError::Rejected {
         url: base.to_string(),
         reason,
-    })
+    })?;
+    Ok((anchor, state))
 }
 
 #[cfg(test)]
