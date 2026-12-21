@@ -70,7 +70,7 @@ use verity_p2p::beacon::{
     Response, Status, StatusChannel, VERDICT_WINDOW,
 };
 use verity_p2p::multiaddr::Protocol;
-use verity_p2p::{ErrorCode, Multiaddr, PeerId, identity::Keypair};
+use verity_p2p::{Multiaddr, PeerId, identity::Keypair};
 use verity_types::gloas::{ExecutionAddress, ForkDigest, SignedBeaconBlock};
 use verity_types::{Bytes32, Slot};
 
@@ -96,6 +96,37 @@ const METADATA_SEQ: u64 = 1;
 /// How many times one sync asks the peer where its head is now and goes on to it. A peer
 /// that keeps naming a head it does not serve is given up on.
 const SYNC_ROUNDS: usize = 8;
+
+/// How often, and how far apart, a by-root request for envelopes or columns is looked at
+/// again while less is held than it asks for: four seconds in all.
+///
+/// A peer asks for these the moment it has the block — Nimbus for the envelope within a
+/// few hundred milliseconds, Lighthouse for the columns as soon as this node hands it the
+/// block — and the proposer publishes them seconds later. "None held" is then a true
+/// answer that both score down: Nimbus drops a peer after a handful of empty envelope
+/// answers, Lighthouse disconnects at the third short column answer.
+const BY_ROOT_WAITS: usize = 8;
+const BY_ROOT_WAIT: Duration = Duration::from_millis(500);
+
+/// Asks `held` for `query` until it answers with `wanted` items or the wait is over, and
+/// returns the last answer whatever it holds.
+async fn settled<Q: Clone, C, F>(
+    query: Q,
+    wanted: usize,
+    held: impl Fn(Q) -> F,
+) -> (C, Vec<Vec<u8>>)
+where
+    F: Future<Output = (C, Vec<Vec<u8>>)>,
+{
+    for _ in 0..BY_ROOT_WAITS {
+        let answer = held(query.clone()).await;
+        if answer.1.len() >= wanted {
+            return answer;
+        }
+        tokio::time::sleep(BY_ROOT_WAIT).await;
+    }
+    held(query).await
+}
 
 /// How long to wait before asking again for a head the peer named and could not yet serve.
 const SYNC_RETRY: Duration = Duration::from_millis(500);
@@ -769,23 +800,28 @@ impl Conversation {
             let held = self.chain.envelopes(query).await.unwrap_or_default();
             (
                 &self.counters.envelopes_served,
-                held.iter().map(|envelope| envelope.to_ssz()).collect(),
+                held.iter()
+                    .map(|envelope| envelope.to_ssz())
+                    .collect::<Vec<_>>(),
             )
         };
         let columns = |query| async {
             let held = self.chain.columns(query).await.unwrap_or_default();
             (
                 &self.counters.columns_served,
-                held.iter().map(|sidecar| sidecar.to_ssz()).collect(),
+                held.iter()
+                    .map(|sidecar| sidecar.to_ssz())
+                    .collect::<Vec<_>>(),
             )
         };
         let protocol = request.protocol();
-        let columns_by_root = matches!(request, Request::ColumnsByRoot(_));
         let (served, payloads) = match request {
             Request::BlocksByRange(by) => blocks(range(by.start_slot, by.count)).await,
             Request::BlocksByRoot(roots) => blocks(BlocksQuery::Roots(roots.to_vec())).await,
             Request::EnvelopesByRange(by) => envelopes(range(by.start_slot, by.count)).await,
-            Request::EnvelopesByRoot(roots) => envelopes(BlocksQuery::Roots(roots.to_vec())).await,
+            Request::EnvelopesByRoot(roots) => {
+                settled(BlocksQuery::Roots(roots.to_vec()), roots.len(), envelopes).await
+            }
             Request::ColumnsByRange(by) => {
                 columns(ColumnsQuery::Range {
                     start: by.start_slot,
@@ -795,13 +831,19 @@ impl Conversation {
                 .await
             }
             Request::ColumnsByRoot(identifiers) => {
-                columns(ColumnsQuery::Roots(
+                let custody = self.chain.custody();
+                let kept = identifiers
+                    .iter()
+                    .flat_map(|identifier| identifier.columns.iter())
+                    .filter(|column| custody.binary_search(column).is_ok())
+                    .count();
+                let query = ColumnsQuery::Roots(
                     identifiers
                         .iter()
                         .map(|identifier| (identifier.block_root, identifier.columns.to_vec()))
                         .collect(),
-                ))
-                .await
+                );
+                settled(query, kept, columns).await
             }
             // The service raises the event for the six protocols above only.
             Request::Status(_) | Request::Goodbye(_) | Request::Ping(_) | Request::MetaData => {
@@ -810,18 +852,6 @@ impl Conversation {
         };
         served.fetch_add(payloads.len() as u64, Ordering::Relaxed);
         tracing::debug!(%peer, ?protocol, chunks = payloads.len(), "request served");
-        // Columns asked by root that are not here — a block whose columns are still on
-        // their way, most often — are said to be unavailable, not answered with nothing:
-        // Lighthouse scores an empty answer to this request down (ten points, a
-        // disconnect at the third) and an unavailable one not at all.
-        if columns_by_root && payloads.is_empty() {
-            let unavailable = Response::Error {
-                code: ErrorCode::ResourceUnavailable,
-                message: "no such column held".to_string(),
-            };
-            let _ = self.handle.respond(channel, unavailable).await;
-            return;
-        }
         let chunks = payloads
             .into_iter()
             .map(|payload| Chunk {

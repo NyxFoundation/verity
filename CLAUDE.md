@@ -151,11 +151,15 @@ extending this. Facts that break interop silently when wrong:
   paid per message that wait made the vote seconds late on a busy host.
 - **`Ping` carries the node's `MetaData` sequence number** (`METADATA_SEQ`). Prysm drops a
   peer whose ping names a lower number than its metadata; Lighthouse does not check.
-- **Beside other clients** (default-branch images, 2026-12-21): Prysm and Grandine work
-  as peers, for following and for validating. Lodestar bans Verity within a minute
-  because Verity does not serve `beacon_blocks_by_root`, and Nimbus drops it within
-  seconds for `execution_payload_envelopes_by_root`; both still accept its blocks through
-  Lighthouse. Teku left the chain before Verity joined. Details in the design record.
+- **Beside other clients** (default-branch images, 2026-12-21): Prysm, Grandine,
+  Lodestar and Nimbus work as peers, for following and for validating — the last two
+  only since blocks and envelopes are served (below). Teku left the chain before Verity
+  joined. Details in the design record.
+- **A by-root request for envelopes or columns is waited on, up to four seconds, while
+  less is held than it asks for.** Nimbus asks for the envelope before the proposer has
+  revealed it and drops a peer after a few empty answers; Lighthouse scores a short
+  column answer down and disconnects at the third. Do not answer `ResourceUnavailable`
+  instead: Lighthouse accepts it, Nimbus drops the peer at once.
 - **A proposer publishes its columns and envelope before verifying its own columns.**
   Verifying first cost 2.7 s for 21 blobs and the payload missed the PTC deadline.
 - **A blob devnet needs `supernode: true` on every Lighthouse participant.** With one

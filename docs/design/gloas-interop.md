@@ -288,6 +288,19 @@ the gossip it validated, and finds its peers by discovery.*
     behind than this node's finalized block cannot sync from it. A request is answered
     with nothing while the chain task's queue is full, there is no limit on how often a
     peer may ask, and the node itself still asks by range only.
+    - **By root, envelopes and columns are waited for, up to four seconds.** A peer asks
+      the moment it has the block: Nimbus for the envelope within a few hundred
+      milliseconds of the block, Lighthouse for the columns as soon as this node has
+      handed it the block by root. The proposer publishes both seconds later, so "none
+      held" is a true answer at that instant — and one both clients score down. Nimbus
+      drops a peer after a handful of empty envelope answers; Lighthouse takes ten
+      points for a column answer shorter than it expected
+      (`NotEnoughResponsesReturned`) and disconnects at the third. The request is
+      therefore looked at again every half second while less is held than it names
+      (for columns, than it names of this node's custody), and answered with what is
+      there when the wait ends. Answering `ResourceUnavailable` instead was tried:
+      Lighthouse does not score it for this protocol, but Nimbus drops the peer at
+      once.
 
 ## What the wire needs that is easy to get wrong
 
@@ -517,21 +530,44 @@ On 2026-12-21:
 - **Lodestar** (with two Lighthouse and a Teku that had left). Verity follows from
   Lodestar's finalized state and its record, imports Lodestar's blocks, payloads and
   columns, and all nine blocks it proposed were canonical on Lodestar with the payload
-  built on. But Lodestar bans Verity about a minute after each connection (`Goodbye` 251):
-  it asks the peer a message came from for the block by root, and Verity does not offer
-  `beacon_blocks_by_root`. Everything then reaches Verity through Lighthouse. Serving
-  blocks and envelopes by root is what staying connected to Lodestar and Nimbus needs.
+  built on. But Lodestar banned Verity about a minute after each connection (`Goodbye`
+  251): it asks the peer a message came from for the block by root, and Verity did not
+  offer `beacon_blocks_by_root`. Everything then reached Verity through Lighthouse.
+  Decision 20 is the answer to this and to Nimbus below.
 - **Nimbus** (with two Lighthouse, twelve-second slots — Nimbus refuses less on the mainnet
   preset). Verity follows from Nimbus's finalized state and record, and syncs by range from
-  it. Nimbus then closes the connection within seconds, each time: it asks for
-  `execution_payload_envelopes_by_root`, which Verity does not offer. As a validator, with
+  it. Nimbus then closed the connection within seconds, each time: it asks for
+  `execution_payload_envelopes_by_root`, which Verity did not offer. As a validator, with
   Lighthouse as its one lasting peer, the five blocks Verity proposed in 44 slots were
   canonical on Nimbus with the payload built on, and finalized epoch 4 agreed.
 - **Teku** left the others' chain within the first epoch of both devnets it was on, before
   Verity was started, and said `Goodbye` (bad score) to Lighthouse; nothing can be said
   about Verity beside it, except that Teku connected to Verity and took columns from it.
 
-Three things these runs found in Verity, all fixed:
+- **Lodestar and Nimbus again, with blocks and envelopes served** (decision 20; two
+  Lighthouse, twelve-second slots). As a follower for 25 minutes Verity kept one
+  unbroken connection to each, both listed it as connected, both Lighthouse nodes held
+  its score at zero, and it logged three warnings, all from its first seconds. It
+  answered 919 envelope requests and 142 column requests from Nimbus. Then as a
+  validator on 160–191, for 19 minutes: one unbroken connection to Lodestar and to
+  Nimbus, Lighthouse's score for it at zero, 5,274 envelopes served to Nimbus (which
+  asks up to fourteen times a second), all 14 blocks it proposed canonical on Lighthouse
+  and Lodestar, 32 of 32 and 30 of 30 attestations included, and finalized epoch 9 with
+  the same root on all three.
+  - What ended that run is not explained. Twenty minutes in, Verity logged nothing for
+    some twenty seconds of one slot and voted 34 seconds into it, and again eleven slots
+    later (174 of its sync messages refused as stale; the payload of the block it had
+    just proposed was not built on). At the same minute Nimbus lost every peer and
+    stopped logging, and Lighthouse was using ten cores. That reads as the docker host
+    running out of processor, but it was not shown to be, and the run was not repeated.
+  - With one of the two Lighthouse nodes replaced by Verity, the one left can end up
+    with Verity as its only peer: Lighthouse bans Lodestar (`NotEnoughResponsesReturned`)
+    and Nimbus within the hour. Verity relays only its own custody's columns, so that
+    Lighthouse then cannot complete a block's data and leaves the chain — seen once,
+    before the waiting above was added. A node that is to bridge supernodes must
+    custody every column.
+
+Three things the first runs found in Verity, all fixed:
 
 - `Ping` carried sequence number 0 while `MetaData` said 1. Prysm answers that with
   `invalid sequence number` and drops the peer at the fifth; Lighthouse does not look.

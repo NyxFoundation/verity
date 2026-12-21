@@ -216,7 +216,7 @@ pub enum Gossip {
 }
 
 /// Which sidecars a peer asks for.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ColumnsQuery {
     /// `columns` of the canonical blocks in `[start, start + count)`.
     Range {
@@ -232,7 +232,7 @@ pub enum ColumnsQuery {
 }
 
 /// Which blocks, or which blocks' payload envelopes, a peer asks for.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum BlocksQuery {
     /// Those of the canonical chain in `[start, start + count)`.
     Range {
