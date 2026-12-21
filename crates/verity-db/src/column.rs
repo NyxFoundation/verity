@@ -36,6 +36,18 @@ pub enum ColumnFamily {
     PendingVotes,
     /// Fixed ASCII key -> typed scalar or SSZ value. Identity and view pointers.
     Metadata,
+    /// `block_root` -> `SSZ(SignedBeaconBlock)`. The beacon node's finalized blocks.
+    BeaconBlocks,
+    /// `block_root` -> `SSZ(SignedExecutionPayloadEnvelope)`. The payloads the finalized
+    /// chain went on with.
+    BeaconEnvelopes,
+    /// `block_root ‖ column_be` -> `SSZ(DataColumnSidecar)`. The custody columns of those
+    /// payloads.
+    BeaconColumns,
+    /// `slot_be` -> `block_root`. The finalized block at each non-empty slot.
+    BeaconSlots,
+    /// Fixed ASCII key -> SSZ value. The beacon node's anchor and what it serves from.
+    BeaconMeta,
 }
 
 impl ColumnFamily {
@@ -57,6 +69,18 @@ impl ColumnFamily {
         Self::Metadata,
     ];
 
+    /// The tables of a Gloas beacon node's database (`crate::beacon`). A separate set, in
+    /// a separate directory: a lean database holds exactly [`ColumnFamily::ALL`] and a
+    /// beacon database exactly these, so neither's stored format moved when the other
+    /// arrived.
+    pub const BEACON: [Self; 5] = [
+        Self::BeaconBlocks,
+        Self::BeaconEnvelopes,
+        Self::BeaconColumns,
+        Self::BeaconSlots,
+        Self::BeaconMeta,
+    ];
+
     /// The on-disk column-family name.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -72,6 +96,11 @@ impl ColumnFamily {
             Self::KnownVotes => "known_votes",
             Self::PendingVotes => "pending_votes",
             Self::Metadata => "metadata",
+            Self::BeaconBlocks => "beacon_blocks",
+            Self::BeaconEnvelopes => "beacon_envelopes",
+            Self::BeaconColumns => "beacon_columns",
+            Self::BeaconSlots => "beacon_slots",
+            Self::BeaconMeta => "beacon_meta",
         }
     }
 
@@ -83,7 +112,11 @@ impl ColumnFamily {
     #[must_use]
     pub const fn compressed(self) -> bool {
         match self {
-            Self::BlockProofs => false,
+            // Cells are blob data and KZG proofs: as incompressible as a proof.
+            Self::BlockProofs | Self::BeaconColumns => false,
+            Self::BeaconBlocks | Self::BeaconEnvelopes | Self::BeaconSlots | Self::BeaconMeta => {
+                true
+            }
             Self::BlockHeaders
             | Self::BlockBodies
             | Self::StateSnapshots
@@ -109,10 +142,14 @@ impl ColumnFamily {
             | Self::BlockBodies
             | Self::StateSnapshots
             | Self::StateDiffs
-            | Self::StateRoots => Some(32),
-            Self::BlockProofs | Self::ForkChoiceBlocks => Some(40),
-            Self::CanonicalBlocks | Self::KnownVotes | Self::PendingVotes => Some(8),
-            Self::Metadata => None,
+            | Self::StateRoots
+            | Self::BeaconBlocks
+            | Self::BeaconEnvelopes => Some(32),
+            Self::BlockProofs | Self::ForkChoiceBlocks | Self::BeaconColumns => Some(40),
+            Self::CanonicalBlocks | Self::KnownVotes | Self::PendingVotes | Self::BeaconSlots => {
+                Some(8)
+            }
+            Self::Metadata | Self::BeaconMeta => None,
         }
     }
 }

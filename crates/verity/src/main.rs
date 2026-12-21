@@ -166,10 +166,18 @@ struct BeaconArgs {
     #[arg(long, value_name = "PATH")]
     network_config: PathBuf,
 
-    /// Base URL of a beacon node to fetch the finalized Gloas state and block from. Required:
-    /// this node starts from a Gloas checkpoint and from nowhere else.
-    #[arg(long, value_name = "URL")]
-    checkpoint_sync_url: String,
+    /// Base URL of a beacon node to fetch the finalized Gloas state and block from. Needed
+    /// the first time: this node starts from a Gloas checkpoint and from nowhere else.
+    /// With a `--data-dir` that already holds a finalized state the node resumes from
+    /// that state and does not ask.
+    #[arg(long, value_name = "URL", required_unless_present = "data_dir")]
+    checkpoint_sync_url: Option<String>,
+
+    /// Directory the finalized chain is kept in: blocks, payloads and data columns, to
+    /// serve them, and the finalized state, to restart from. Without it the node keeps
+    /// everything in memory and starts from a checkpoint every time.
+    #[arg(long, value_name = "PATH")]
+    data_dir: Option<PathBuf>,
 
     /// TCP port to listen on, on every interface. QUIC listens on the next UDP port up, the
     /// convention beacon clients share.
@@ -403,6 +411,7 @@ async fn run_beacon(args: BeaconArgs) -> Result<(), verity_node::error::NodeErro
         bootnodes: args.bootnode,
         spec,
         checkpoint_sync_url: args.checkpoint_sync_url,
+        data_dir: args.data_dir,
         tcp_port: args.listen_port,
         quic_port: args.listen_port.saturating_add(1),
         enr_address: args.enr_address,

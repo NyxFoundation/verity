@@ -23,6 +23,8 @@
 //!   a database belonging to another chain, fork, or schema.
 //! - [`writer`] — the four commits, each one batch, each checked before it can become durable.
 //! - [`retention`] — the only two things ever deleted, and what a peer may therefore request.
+//! - [`beacon`] — the Gloas beacon node's database: a second repository over the same
+//!   backend, with its own tables in its own directory.
 //!
 //! # One writer
 //!
@@ -43,6 +45,7 @@
 //! structure and nothing about it is written; see `docs/design/key-management.md`.
 
 pub mod backend;
+pub mod beacon;
 pub mod column;
 pub mod diff;
 pub mod error;
@@ -60,6 +63,7 @@ pub mod writer;
 pub use backend::{
     Durability, MemoryBackend, RocksBackend, RocksReader, StorageBackend, StorageReader, WriteBatch,
 };
+pub use beacon::{BeaconRepository, FinalizedCommit};
 pub use column::ColumnFamily;
 pub use diff::{SNAPSHOT_INTERVAL_SLOTS, StateDiff};
 pub use error::{IdentityMismatch, StorageError};

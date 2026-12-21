@@ -56,6 +56,24 @@ impl Anchor {
         block: &SignedBeaconBlock,
         spec: &NetworkSpec,
     ) -> Result<Self, String> {
+        let anchor = Self::of_state(state, spec)?;
+        if block.message.hash_tree_root(&Sha2Hasher) != anchor.block_root {
+            return Err(format!(
+                "the finalized block (slot {}) is not the block the finalized state names \
+                 (slot {})",
+                block.message.slot.0, anchor.block_slot.0
+            ));
+        }
+        Ok(anchor)
+    }
+
+    /// Derives the anchor from a finalized state alone: one this node wrote itself
+    /// (`verity_db::beacon`), whose block it imported before it called the state final.
+    ///
+    /// # Errors
+    ///
+    /// A rendered reason when the state is not a usable Gloas anchor for `spec`'s network.
+    pub fn of_state(state: &BeaconState, spec: &NetworkSpec) -> Result<Self, String> {
         if state.fork.current_version != spec.gloas_fork_version {
             return Err(format!(
                 "the state is on fork version 0x{}, not Gloas (0x{}): checkpoint sync must \
@@ -86,14 +104,6 @@ impl Anchor {
             header.state_root = state.hash_tree_root(&Sha2Hasher);
         }
         let block_root = header.hash_tree_root(&Sha2Hasher);
-
-        if block.message.hash_tree_root(&Sha2Hasher) != block_root {
-            return Err(format!(
-                "the finalized block (slot {}) is not the block the finalized state names \
-                 (slot {})",
-                block.message.slot.0, header.slot.0
-            ));
-        }
 
         Ok(Self {
             genesis_time: state.genesis_time,

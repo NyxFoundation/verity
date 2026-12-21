@@ -53,8 +53,10 @@ use verity_chain::gloas::validator::{
 };
 use verity_chain::gloas::{
     Bls, ChainConfig, ExecutionHead, Head, Invalid, NoEngine, PayloadStatus, PayloadVerdict, Store,
+    helpers, process_slots,
 };
 use verity_crypto::kzg::Kzg;
+use verity_db::{BeaconRepository, FinalizedCommit, RocksBackend};
 use verity_p2p::beacon::Status;
 use verity_types::gloas::{
     Attestation, AttestationData, BeaconBlock, BlsPubkey, BlsSignature, Cell, Checkpoint,
@@ -89,6 +91,14 @@ const ENGINE_HEAD_WITHIN_SLOTS: u64 = 32;
 
 /// `MAXIMUM_GOSSIP_CLOCK_DISPARITY`: how far ahead of the local clock a block's slot may be.
 const CLOCK_DISPARITY_MS: u64 = 500;
+/// `MIN_EPOCHS_FOR_BLOCK_REQUESTS`: how far back a peer may ask for blocks and payloads,
+/// and so how long the database keeps them.
+const MIN_EPOCHS_FOR_BLOCK_REQUESTS: u64 = 33_024;
+/// `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`: likewise for data columns.
+const MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: u64 = 4096;
+
+/// The beacon node's database, when it has one.
+pub type BeaconDb = BeaconRepository<RocksBackend>;
 
 /// `verity-crypto`'s BLS, as the capability the transition asks for.
 #[derive(Debug, Clone, Copy)]
@@ -144,13 +154,15 @@ pub struct ChainView {
     /// The slot of the finalized checkpoint's block: where a range sync that cannot link
     /// to the head restarts from.
     pub finalized_slot: Slot,
+    /// The first slot whose block this node can serve.
+    pub served_from: Slot,
     /// Whether the head rests on a payload no execution engine has judged valid. Such a
     /// head is followed and never voted for.
     pub optimistic: bool,
 }
 
 impl ChainView {
-    fn of(store: &Store) -> Self {
+    fn of(store: &Store, served_from: Slot) -> Self {
         let finalized = store.finalized();
         let head = store.head();
         Self {
@@ -158,6 +170,7 @@ impl ChainView {
             justified: store.justified(),
             finalized,
             finalized_slot: store.slot_of(&finalized.root).unwrap_or_default(),
+            served_from,
             optimistic: store.is_optimistic(&head),
         }
     }
@@ -165,12 +178,10 @@ impl ChainView {
     /// What this node tells a peer about itself.
     ///
     /// The genesis checkpoint's root is zero by definition (`specs/phase0/p2p-interface.md`,
-    /// `Status`); every later one names its block. `earliest_available_slot` is the
-    /// finalized block's slot: blocks are kept, and served, from there on. The block at
-    /// `anchor_slot` is the exception — the checkpoint brought its state, never the
-    /// block — so until finality passes it the slot after is the earliest.
+    /// `Status`); every later one names its block. `earliest_available_slot` is the first
+    /// slot served ([`ChainView::served_from`]).
     #[must_use]
-    pub fn status(&self, fork_digest: ForkDigest, anchor_slot: Slot) -> Status {
+    pub fn status(&self, fork_digest: ForkDigest) -> Status {
         Status {
             fork_digest,
             finalized_root: if self.finalized.epoch == 0 {
@@ -181,11 +192,7 @@ impl ChainView {
             finalized_epoch: self.finalized.epoch,
             head_root: self.head.root,
             head_slot: self.head.slot,
-            earliest_available_slot: if self.finalized_slot > anchor_slot {
-                self.finalized_slot
-            } else {
-                Slot(anchor_slot.0 + 1)
-            },
+            earliest_available_slot: self.served_from,
         }
     }
 }
@@ -662,7 +669,9 @@ impl ChainHandle {
 ///
 /// Without an `engine` every payload is admitted optimistically and the head is never
 /// anything else: the node follows, and no duty is answered. `custody` is the data columns
-/// the node keeps, sorted.
+/// the node keeps, sorted. With a `db`, what is finalized is written to it and served from
+/// it; without one, nothing outlives the process and nothing older than the finalized
+/// block is served.
 #[must_use]
 pub fn spawn(
     store: Store,
@@ -671,13 +680,26 @@ pub fn spawn(
     engine: Option<EngineClient>,
     custody: Vec<u64>,
     kzg: Arc<Kzg>,
+    db: Option<BeaconDb>,
 ) -> (ChainHandle, JoinHandle<()>) {
     let clock = Clock {
         genesis_time,
         spec: spec.clone(),
     };
     let (commands, queue) = mpsc::channel(QUEUE);
-    let (publish, view) = watch::channel(ChainView::of(&store));
+    let anchor = store.finalized().root;
+    // The anchor's block is the one never held: the checkpoint brought its state.
+    let anchor_slot = store.slot_of(&anchor).unwrap_or_default();
+    let stored_from = db.as_ref().and_then(|db| match db.blocks_from() {
+        Ok(from) => from,
+        Err(error) => {
+            tracing::error!(%error, "cannot read what the database serves from");
+            None
+        }
+    });
+    let unserved_below = Slot(anchor_slot.0 + 1);
+    let served_from = stored_from.unwrap_or(unserved_below);
+    let (publish, view) = watch::channel(ChainView::of(&store, served_from));
     let task = ChainTask {
         store,
         pool: Pool::default(),
@@ -694,6 +716,10 @@ pub fn spawn(
         blocks: HashMap::new(),
         envelopes: HashMap::new(),
         stale: None,
+        db,
+        persisted: anchor,
+        stored_from,
+        unserved_below,
     };
     (
         ChainHandle {
@@ -796,6 +822,15 @@ struct ChainTask {
     envelopes: HashMap<Bytes32, Arc<SignedExecutionPayloadEnvelope>>,
     /// What the published view is behind by, if anything.
     stale: Option<After>,
+    /// Where what is finalized is written, and served from once the store let it go.
+    db: Option<BeaconDb>,
+    /// The last finalized block written to `db`: the next finalization continues from it.
+    /// At first the anchor's.
+    persisted: Bytes32,
+    /// The first slot whose block `db` holds, once it holds one.
+    stored_from: Option<Slot>,
+    /// The slot after the anchor's block: without a database nothing below is served.
+    unserved_below: Slot,
 }
 
 impl ChainTask {
@@ -931,13 +966,23 @@ impl ChainTask {
             }
             Command::Blocks(query, reply) => {
                 let roots = self.roots(query, Store::canonical_roots);
-                let held = roots.iter().filter_map(|root| self.blocks.get(root));
-                let _ = reply.send(Ok(held.cloned().collect()));
+                let held = roots.iter().filter_map(|root| {
+                    self.blocks
+                        .get(root)
+                        .cloned()
+                        .or_else(|| self.stored(|db| db.block(root)).map(Arc::new))
+                });
+                let _ = reply.send(Ok(held.collect()));
             }
             Command::Envelopes(query, reply) => {
                 let roots = self.roots(query, Store::canonical_payloads);
-                let held = roots.iter().filter_map(|root| self.envelopes.get(root));
-                let _ = reply.send(Ok(held.cloned().collect()));
+                let held = roots.iter().filter_map(|root| {
+                    self.envelopes
+                        .get(root)
+                        .cloned()
+                        .or_else(|| self.stored(|db| db.envelope(root)).map(Arc::new))
+                });
+                let _ = reply.send(Ok(held.collect()));
             }
             Command::Votes(slot, validators, reply) => {
                 let _ = reply.send(self.judged_head().and_then(|()| {
@@ -1064,24 +1109,39 @@ impl ChainTask {
                 count,
                 columns,
             } => self
-                .store
-                .canonical_roots(start)
+                .roots(BlocksQuery::Range { start, count }, Store::canonical_roots)
                 .into_iter()
-                .take_while(|(slot, _)| slot.0 - start.0 < count)
-                .map(|(_, root)| (root, columns.clone()))
+                .map(|root| (root, columns.clone()))
                 .collect(),
             ColumnsQuery::Roots(roots) => roots,
         };
         wanted
             .iter()
             .flat_map(|(root, columns)| {
-                columns
-                    .iter()
-                    .filter_map(|index| self.columns.get(root, *index))
+                columns.iter().filter_map(|index| {
+                    self.columns
+                        .get(root, *index)
+                        .cloned()
+                        .or_else(|| self.stored(|db| db.column(root, *index)))
+                })
             })
             .take(MAX_SIDECARS_SERVED)
-            .cloned()
             .collect()
+    }
+
+    /// Reads from the database, when there is one. A failed read is logged and answered
+    /// as nothing held: a peer's request is not what stops the node.
+    fn stored<T>(
+        &self,
+        read: impl FnOnce(&BeaconDb) -> Result<Option<T>, verity_db::StorageError>,
+    ) -> Option<T> {
+        match read(self.db.as_ref()?) {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(%error, "cannot read the database");
+                None
+            }
+        }
     }
 
     /// The block roots a peer's request names, oldest first; by range, those `canonical`
@@ -1092,13 +1152,119 @@ impl ChainTask {
         canonical: fn(&Store, Slot) -> Vec<(Slot, Bytes32)>,
     ) -> Vec<Bytes32> {
         match query {
-            BlocksQuery::Range { start, count } => canonical(&self.store, start)
-                .into_iter()
-                .take_while(|(slot, _)| slot.0 - start.0 < count)
-                .map(|(_, root)| root)
-                .collect(),
+            BlocksQuery::Range { start, count } => {
+                // Below the finalized block the store holds nothing; the database does.
+                let finalized_slot = self.publish.borrow().finalized_slot;
+                let end = Slot(start.0.saturating_add(count));
+                let stored = self
+                    .stored(|db| db.finalized_roots(start, end.min(finalized_slot)).map(Some))
+                    .unwrap_or_default();
+                stored
+                    .into_iter()
+                    .chain(
+                        canonical(&self.store, start)
+                            .into_iter()
+                            .take_while(|(slot, _)| *slot < end),
+                    )
+                    .map(|(_, root)| root)
+                    .collect()
+            }
             BlocksQuery::Roots(roots) => roots,
         }
+    }
+
+    /// Writes what the finalization just seen settled: the blocks from the last one
+    /// written up to the finalized block, the payloads and columns that chain went on
+    /// with, and the finalized state a restart begins from — one batch. Called before the
+    /// task lets go of what the store pruned.
+    ///
+    /// A failure is logged and the node goes on: it then serves and restarts from the
+    /// last finalization that was written, and the next one is tried whole.
+    fn persist(&mut self, finalized: Checkpoint) {
+        let Some(db) = &mut self.db else {
+            return;
+        };
+        let Settled {
+            chain,
+            envelopes,
+            continues,
+        } = settled(
+            &self.blocks,
+            &self.envelopes,
+            self.persisted,
+            finalized.root,
+        );
+        let columns: Vec<&DataColumnSidecar> = envelopes
+            .iter()
+            .flat_map(|(root, _)| {
+                self.columns
+                    .custody()
+                    .iter()
+                    .filter_map(|index| self.columns.get(root, *index))
+            })
+            .collect();
+
+        let Some(mut anchor) = self.store.state(&finalized.root).cloned() else {
+            return;
+        };
+        let start = helpers::start_slot(finalized.epoch);
+        if anchor.slot < start
+            && let Err(reason) = process_slots(&self.config, &BlstVerifier, &mut anchor, start)
+        {
+            tracing::error!(%reason, "cannot advance the finalized state to its epoch");
+            return;
+        }
+
+        let first = chain.first().map(|(_, block)| block.message.slot);
+        let served_from = match (self.stored_from, continues) {
+            (Some(_), true) => None,
+            _ => first,
+        };
+        let blocks: Vec<_> = chain
+            .iter()
+            .map(|(root, block)| (*root, &**block))
+            .collect();
+        let envelopes: Vec<_> = envelopes
+            .iter()
+            .map(|(root, envelope)| (*root, &**envelope))
+            .collect();
+        let commit = FinalizedCommit {
+            blocks: &blocks,
+            envelopes: &envelopes,
+            columns: &columns,
+            anchor: &anchor,
+            served_from,
+        };
+        if let Err(error) = db.commit_finalized(&commit) {
+            tracing::error!(%error, epoch = finalized.epoch, "cannot write the finalization");
+            return;
+        }
+        if !continues && self.stored_from.is_some() {
+            tracing::warn!(
+                from = ?first,
+                "the finalized chain does not continue what the database held"
+            );
+        }
+        self.persisted = finalized.root;
+        self.stored_from = served_from.or(self.stored_from);
+
+        let now = self.store.current_slot().0;
+        let floor = |epochs: u64| Slot(now.saturating_sub(epochs * helpers::SLOTS_PER_EPOCH));
+        let blocks_floor = floor(MIN_EPOCHS_FOR_BLOCK_REQUESTS);
+        match db.prune(
+            blocks_floor,
+            floor(MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS),
+        ) {
+            Ok(()) => self.stored_from = self.stored_from.map(|from| from.max(blocks_floor)),
+            Err(error) => tracing::warn!(%error, "cannot prune the database"),
+        }
+        tracing::debug!(
+            epoch = finalized.epoch,
+            blocks = blocks.len(),
+            payloads = envelopes.len(),
+            columns = columns.len(),
+            "finalization written"
+        );
     }
 
     fn keep_pending(&mut self, envelope: Box<SignedExecutionPayloadEnvelope>) {
@@ -1213,8 +1379,22 @@ impl ChainTask {
                 }
             }
         }
-        let view = ChainView::of(&self.store);
         let before = *self.publish.borrow();
+        let finalized = self.store.finalized();
+        if finalized != before.finalized {
+            self.persist(finalized);
+        }
+        let view = ChainView::of(
+            &self.store,
+            self.stored_from.unwrap_or_else(|| {
+                // Without a database blocks are kept, and served, from the finalized
+                // block on — and the anchor's was never held.
+                self.store
+                    .slot_of(&finalized.root)
+                    .unwrap_or_default()
+                    .max(self.unserved_below)
+            }),
+        );
         self.publish.send_if_modified(|published| {
             let changed = *published != view;
             *published = view;
@@ -1251,6 +1431,67 @@ impl ChainTask {
     }
 }
 
+/// What a finalization settles of the blocks and envelopes held.
+struct Settled {
+    /// The blocks after the one written last, up to the finalized one, oldest first.
+    chain: Vec<(Bytes32, Arc<SignedBeaconBlock>)>,
+    /// The envelopes of the payloads that chain went on with, by block root.
+    envelopes: Vec<(Bytes32, Arc<SignedExecutionPayloadEnvelope>)>,
+    /// Whether `chain` links to the block written last.
+    continues: bool,
+}
+
+/// Walks back from `finalized` to `persisted`, the block written last.
+///
+/// A payload is part of the chain when the next block built on it. The finalized block's
+/// own is therefore not settled yet — its child settles it, at the next finalization —
+/// and the one settled first is `persisted`'s, which is why its envelope is still held.
+fn settled(
+    blocks: &HashMap<Bytes32, Arc<SignedBeaconBlock>>,
+    envelopes: &HashMap<Bytes32, Arc<SignedExecutionPayloadEnvelope>>,
+    persisted: Bytes32,
+    finalized: Bytes32,
+) -> Settled {
+    let mut chain = Vec::new();
+    let mut root = finalized;
+    while root != persisted
+        && let Some(block) = blocks.get(&root)
+    {
+        chain.push((root, Arc::clone(block)));
+        root = block.message.parent_root;
+    }
+    chain.reverse();
+    let continues = root == persisted;
+
+    let built_on: Vec<Bytes32> = chain
+        .iter()
+        .map(|(_, block)| {
+            let bid = &block.message.body.signed_execution_payload_bid.message;
+            bid.parent_block_hash
+        })
+        .collect();
+    let roots = chain.iter().map(|(root, _)| *root);
+    let (parents, children): (Vec<Bytes32>, &[Bytes32]) = if continues {
+        (std::iter::once(persisted).chain(roots).collect(), &built_on)
+    } else {
+        (roots.collect(), built_on.get(1..).unwrap_or_default())
+    };
+    let envelopes = parents
+        .iter()
+        .zip(children)
+        .filter_map(|(parent, built_on)| {
+            let envelope = envelopes.get(parent)?;
+            (envelope.message.payload.block_hash == *built_on)
+                .then(|| (*parent, Arc::clone(envelope)))
+        })
+        .collect();
+    Settled {
+        chain,
+        envelopes,
+        continues,
+    }
+}
+
 fn short(root: &Bytes32) -> String {
     hex::encode(&root[..4])
 }
@@ -1260,5 +1501,172 @@ const fn payload_word(status: PayloadStatus) -> &'static str {
         PayloadStatus::Empty => "empty",
         PayloadStatus::Full => "full",
         PayloadStatus::Pending => "pending",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libssz_types::{ProgressiveList, SszBitvector, SszList};
+    use verity_types::ValidatorIndex;
+    use verity_types::gloas::{
+        BeaconBlockBody, Eth1Data, ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope,
+        ExecutionRequests, SignedExecutionPayloadBid, SyncAggregate,
+    };
+
+    use super::*;
+
+    fn requests() -> ExecutionRequests {
+        ExecutionRequests {
+            deposits: ProgressiveList::new(),
+            withdrawals: ProgressiveList::new(),
+            consolidations: ProgressiveList::new(),
+            builder_deposits: ProgressiveList::new(),
+            builder_exits: ProgressiveList::new(),
+        }
+    }
+
+    /// A block at `slot` on `parent` whose payload is `hash` and builds on `built_on`.
+    fn block(slot: u64, parent: u8, hash: u8, built_on: u8) -> Arc<SignedBeaconBlock> {
+        Arc::new(SignedBeaconBlock {
+            message: BeaconBlock {
+                slot: Slot(slot),
+                proposer_index: ValidatorIndex(0),
+                parent_root: [parent; 32],
+                state_root: [0; 32],
+                body: BeaconBlockBody {
+                    randao_reveal: [0; 96],
+                    eth1_data: Eth1Data::default(),
+                    graffiti: [0; 32],
+                    proposer_slashings: ProgressiveList::new(),
+                    attester_slashings: ProgressiveList::new(),
+                    attestations: ProgressiveList::new(),
+                    deposits: ProgressiveList::new(),
+                    voluntary_exits: ProgressiveList::new(),
+                    sync_aggregate: SyncAggregate {
+                        sync_committee_bits: SszBitvector::new(),
+                        sync_committee_signature: [0; 96],
+                    },
+                    bls_to_execution_changes: ProgressiveList::new(),
+                    signed_execution_payload_bid: SignedExecutionPayloadBid {
+                        message: ExecutionPayloadBid {
+                            parent_block_hash: [built_on; 32],
+                            parent_block_root: [parent; 32],
+                            block_hash: [hash; 32],
+                            prev_randao: [0; 32],
+                            fee_recipient: [0; 20],
+                            gas_limit: 0,
+                            builder_index: 0,
+                            slot: Slot(slot),
+                            value: 0,
+                            execution_payment: 0,
+                            blob_kzg_commitments: ProgressiveList::new(),
+                            execution_requests_root: [0; 32],
+                        },
+                        signature: [0; 96],
+                    },
+                    payload_attestations: ProgressiveList::new(),
+                    parent_execution_requests: requests(),
+                },
+            },
+            signature: [0; 96],
+        })
+    }
+
+    /// The envelope of `root`'s payload, whose hash is `hash`.
+    fn envelope(root: u8, hash: u8) -> Arc<SignedExecutionPayloadEnvelope> {
+        Arc::new(SignedExecutionPayloadEnvelope {
+            message: ExecutionPayloadEnvelope {
+                payload: ExecutionPayload {
+                    parent_hash: [0; 32],
+                    fee_recipient: [0; 20],
+                    state_root: [0; 32],
+                    receipts_root: [0; 32],
+                    logs_bloom: [0; 256],
+                    prev_randao: [0; 32],
+                    block_number: 0,
+                    gas_limit: 0,
+                    gas_used: 0,
+                    timestamp: 0,
+                    extra_data: SszList::new(),
+                    base_fee_per_gas: [0; 32],
+                    block_hash: [hash; 32],
+                    transactions: ProgressiveList::new(),
+                    withdrawals: ProgressiveList::new(),
+                    blob_gas_used: 0,
+                    excess_blob_gas: 0,
+                    block_access_list: ProgressiveList::new(),
+                    slot_number: 0,
+                },
+                execution_requests: requests(),
+                builder_index: 0,
+                beacon_block_root: [root; 32],
+                parent_beacon_block_root: [0; 32],
+            },
+            signature: [0; 96],
+        })
+    }
+
+    /// Roots 1 → 2 → 3 → 4 on a block 0 written last, payload hashes 0xa0 + root. Block 2
+    /// built on 1's payload, 3 did not build on 2's, 4 built on 3's. Block 9 is a fork.
+    fn held() -> (
+        HashMap<Bytes32, Arc<SignedBeaconBlock>>,
+        HashMap<Bytes32, Arc<SignedExecutionPayloadEnvelope>>,
+    ) {
+        let blocks = HashMap::from([
+            ([1; 32], block(1, 0, 0xa1, 0xa0)),
+            ([2; 32], block(2, 1, 0xa2, 0xa1)),
+            ([3; 32], block(4, 2, 0xa3, 0xa1)),
+            ([4; 32], block(5, 3, 0xa4, 0xa3)),
+            ([9; 32], block(3, 2, 0xa9, 0xa2)),
+        ]);
+        let envelopes = (0..=4u8)
+            .chain([9])
+            .map(|root| ([root; 32], envelope(root, 0xa0 + root)))
+            .collect();
+        (blocks, envelopes)
+    }
+
+    fn roots<T>(of: &[(Bytes32, T)]) -> Vec<u8> {
+        of.iter().map(|(root, _)| root[0]).collect()
+    }
+
+    #[test]
+    fn should_settle_the_chain_and_the_payloads_it_went_on_with() {
+        let (blocks, envelopes) = held();
+        let settled = settled(&blocks, &envelopes, [0; 32], [4; 32]);
+        assert!(settled.continues);
+        // The fork is not on the way back from the finalized block.
+        assert_eq!(roots(&settled.chain), [1, 2, 3, 4]);
+        // The block written last had its payload built on, as did 1 and 3; 2's was
+        // passed over, and 4's is not settled until 4 has a finalized child.
+        assert_eq!(roots(&settled.envelopes), [0, 1, 3]);
+    }
+
+    #[test]
+    fn should_leave_out_a_payload_whose_envelope_was_never_held() {
+        let (blocks, mut envelopes) = held();
+        // A node resumed from its database never received its anchor's envelope.
+        envelopes.remove(&[0; 32]);
+        let settled = settled(&blocks, &envelopes, [0; 32], [4; 32]);
+        assert_eq!(roots(&settled.envelopes), [1, 3]);
+    }
+
+    #[test]
+    fn should_say_when_the_chain_does_not_reach_the_block_written_last() {
+        let (blocks, envelopes) = held();
+        let settled = settled(&blocks, &envelopes, [7; 32], [4; 32]);
+        assert!(!settled.continues);
+        assert_eq!(roots(&settled.chain), [1, 2, 3, 4]);
+        // Without the block before it, whether 1's parent was built on is not known —
+        // and nothing is claimed for it.
+        assert_eq!(roots(&settled.envelopes), [1, 3]);
+    }
+
+    #[test]
+    fn should_settle_nothing_when_finality_stays_on_the_same_block() {
+        let (blocks, envelopes) = held();
+        let settled = settled(&blocks, &envelopes, [4; 32], [4; 32]);
+        assert!(settled.continues);
+        assert!(settled.chain.is_empty() && settled.envelopes.is_empty());
     }
 }

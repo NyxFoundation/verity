@@ -64,6 +64,7 @@ use verity_chain::gloas::fork_choice::{PARENT_PAYLOAD_UNVERIFIED, UNKNOWN_PARENT
 use verity_chain::gloas::gossip::SEEN;
 use verity_chain::gloas::{Invalid, Store, das};
 use verity_crypto::kzg::Kzg;
+use verity_db::{BeaconRepository, ColumnFamily, RocksBackend};
 use verity_p2p::beacon::{
     BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, Chunk, GOODBYE_CLIENT_SHUTDOWN,
     GOODBYE_IRRELEVANT_NETWORK, GossipKind, MAX_REQUEST_BLOCKS, MessageId, MetaData, Request,
@@ -85,6 +86,7 @@ use engine::EngineClient;
 use signer::Signer;
 
 use crate::error::{ConfigError, NodeError};
+use crate::sync::checkpoint::CheckpointError;
 use config::epoch_of;
 
 /// How often every connected peer is pinged.
@@ -158,8 +160,12 @@ const LATE: Invalid = Invalid("imported after a sync, too late to pass on");
 pub struct BeaconNodeConfig {
     /// The parsed `config.yaml`.
     pub spec: NetworkSpec,
-    /// Base URL of the beacon node to fetch the finalized anchor from.
-    pub checkpoint_sync_url: String,
+    /// Base URL of the beacon node to fetch the finalized anchor from. Not asked when the
+    /// data directory already holds a finalized state; required otherwise.
+    pub checkpoint_sync_url: Option<String>,
+    /// Where the finalized chain is kept, and restarted from. Without one nothing
+    /// outlives the process.
+    pub data_dir: Option<PathBuf>,
     /// TCP port to listen on, on every interface. Zero asks the OS for one.
     pub tcp_port: u16,
     /// UDP port QUIC listens on. Zero asks the OS for one.
@@ -283,9 +289,45 @@ impl BeaconNode {
     /// the network has already left Gloas behind, and [`NodeError::Network`] when the swarm
     /// cannot bind or dial.
     pub async fn start(config: BeaconNodeConfig) -> Result<Self, NodeError> {
-        let (anchor, anchor_state) = fetch_anchor(&config.checkpoint_sync_url, &config.spec)
-            .await
-            .map_err(NodeError::Checkpoint)?;
+        let db = match &config.data_dir {
+            Some(directory) => Some(BeaconRepository::new(RocksBackend::open_tables(
+                directory.join("beacon"),
+                &ColumnFamily::BEACON,
+            )?)),
+            None => None,
+        };
+        // What this node finalized itself outranks a checkpoint from elsewhere: it is the
+        // chain the rest of the database continues.
+        let stored = match &db {
+            Some(db) => db.anchor()?,
+            None => None,
+        };
+        let (anchor, anchor_state) = match (stored, &config.checkpoint_sync_url) {
+            (Some(state), _) => {
+                let anchor = Anchor::of_state(&state, &config.spec).map_err(|reason| {
+                    NodeError::Checkpoint(CheckpointError::Rejected {
+                        url: "the data directory".to_string(),
+                        reason,
+                    })
+                })?;
+                tracing::info!(
+                    slot = state.slot.0,
+                    "resuming from the finalized state in the data directory"
+                );
+                (anchor, state)
+            }
+            (None, Some(url)) => fetch_anchor(url, &config.spec)
+                .await
+                .map_err(NodeError::Checkpoint)?,
+            (None, None) => {
+                return Err(NodeError::Config(ConfigError::UnsupportedSetting {
+                    setting: "--checkpoint-sync-url",
+                    reason: "the data directory holds no finalized state to resume from, so \
+                             a checkpoint is needed"
+                        .to_string(),
+                }));
+            }
+        };
 
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -445,6 +487,7 @@ impl BeaconNode {
             engine.clone(),
             custody,
             Arc::clone(&kzg),
+            db,
         );
 
         let counters = Arc::new(BeaconCounters::default());
@@ -454,7 +497,6 @@ impl BeaconNode {
         let task = PeerTask {
             handle: handle.clone(),
             events,
-            anchor,
             fork_digest,
             chain: chain.clone(),
             counters: Arc::clone(&counters),
@@ -575,7 +617,6 @@ impl BeaconNode {
 struct PeerTask {
     handle: BeaconHandle,
     events: BeaconEvents,
-    anchor: Anchor,
     fork_digest: ForkDigest,
     chain: ChainHandle,
     counters: Arc<BeaconCounters>,
@@ -707,7 +748,6 @@ impl PeerTask {
     fn conversation(&self) -> Conversation {
         Conversation {
             handle: self.handle.clone(),
-            anchor: self.anchor,
             fork_digest: self.fork_digest,
             chain: self.chain.clone(),
             counters: Arc::clone(&self.counters),
@@ -763,7 +803,6 @@ impl PeerTask {
 /// One peer's handshake and what follows it. Owns nothing but handles.
 struct Conversation {
     handle: BeaconHandle,
-    anchor: Anchor,
     fork_digest: ForkDigest,
     chain: ChainHandle,
     counters: Arc<BeaconCounters>,
@@ -772,11 +811,9 @@ struct Conversation {
 
 impl Conversation {
     /// What this node tells a peer about itself: the head and finalized checkpoint the
-    /// chain task holds, and the anchor as the block it never had.
+    /// chain task holds, and the first slot it serves.
     fn status(&self) -> Status {
-        self.chain
-            .view()
-            .status(self.fork_digest, self.anchor.block_slot)
+        self.chain.view().status(self.fork_digest)
     }
 
     /// Answers a peer's request for blocks, payload envelopes or data-column sidecars

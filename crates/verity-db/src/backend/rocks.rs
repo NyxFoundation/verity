@@ -73,11 +73,25 @@ impl RocksBackend {
     /// - [`StorageError::ColumnFamilySet`] when an existing directory has a different schema.
     /// - [`StorageError::Backend`] when RocksDB cannot inspect or open the directory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::open_tables(path, &ColumnFamily::ALL)
+    }
+
+    /// Opens a database holding exactly `tables`, as [`RocksBackend::open`] does for the
+    /// lean repository's: created whole in an empty directory, refused when an existing
+    /// one holds any other set.
+    ///
+    /// # Errors
+    ///
+    /// As [`RocksBackend::open`].
+    pub fn open_tables(
+        path: impl AsRef<Path>,
+        tables: &[ColumnFamily],
+    ) -> Result<Self, StorageError> {
         let path = path.as_ref().to_path_buf();
 
         let existing = existing_column_families(&path)?;
         if let Some(column_families) = &existing {
-            validate_column_families(column_families)?;
+            validate_column_families(column_families, tables)?;
         }
 
         let is_new = existing.is_none();
@@ -85,8 +99,9 @@ impl RocksBackend {
         db_options.create_if_missing(is_new);
         db_options.create_missing_column_families(is_new);
 
-        let descriptors = ColumnFamily::ALL
-            .map(|table| ColumnFamilyDescriptor::new(table.name(), table_options(table)));
+        let descriptors = tables
+            .iter()
+            .map(|table| ColumnFamilyDescriptor::new(table.name(), table_options(*table)));
 
         let db = DB::open_cf_descriptors(&db_options, &path, descriptors).map_err(backend)?;
         Ok(Self {
@@ -154,13 +169,12 @@ fn directory_is_empty(path: &Path) -> Result<bool, StorageError> {
         .map_err(|error| StorageError::Backend(error.to_string()))
 }
 
-fn validate_column_families(actual: &[String]) -> Result<(), StorageError> {
+fn validate_column_families(
+    actual: &[String],
+    tables: &[ColumnFamily],
+) -> Result<(), StorageError> {
     let expected: BTreeSet<String> = std::iter::once("default".to_string())
-        .chain(
-            ColumnFamily::ALL
-                .into_iter()
-                .map(|table| table.name().to_string()),
-        )
+        .chain(tables.iter().map(|table| table.name().to_string()))
         .collect();
     let actual: BTreeSet<String> = actual.iter().cloned().collect();
     let missing: Vec<String> = expected.difference(&actual).cloned().collect();

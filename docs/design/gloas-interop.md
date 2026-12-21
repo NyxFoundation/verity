@@ -298,7 +298,9 @@ the gossip it validated, and finds its peers by discovery.*
     finalized block's slot as `earliest_available_slot`, not the anchor's (and the slot
     after the anchor until finality passes it: the checkpoint brought the anchor's state,
     never its block). That is short of `MIN_EPOCHS_FOR_BLOCK_REQUESTS`: a node further
-    behind than this node's finalized block cannot sync from it. A request is answered
+    behind than this node's finalized block cannot sync from it — unless the node was
+    given a data directory, in which case what was finalized is served from there and
+    `earliest_available_slot` is where that begins (decision 21). A request is answered
     with nothing while the chain task's queue is full, there is no limit on how often a
     peer may ask, and the node itself still asks by range only.
     - **By root, envelopes and columns are waited for, up to four seconds.** A peer asks
@@ -315,6 +317,49 @@ the gossip it validated, and finds its peers by discovery.*
       Lighthouse does not score it for this protocol, but Nimbus drops the peer at
       once.
 
+21. **What is finalized is written to disk, and nothing before it is** (2026-12-21).
+    With `--data-dir` the node keeps a RocksDB database (`<dir>/beacon`) through
+    `verity_db::beacon` — the lean repository's byte-level backend, with five tables of
+    its own in a directory of its own, so neither database's format moved for the other.
+    At each finalization the chain task writes, as one fsynced batch: the blocks from
+    the last one written up to the finalized block, the envelopes of the payloads that
+    chain went on with and their custody columns, a slot index, and the finalized state
+    advanced to the first slot of its epoch.
+    - **Why only finalized.** Until then a block may be orphaned, and it lives with the
+      fork-choice store in memory as before. A restart loses the unfinalized blocks
+      either way: the store is rebuilt from the finalized state and they are imported
+      again from peers. Writing them earlier would buy nothing and need a deletion path
+      for every re-org.
+    - **A payload is settled by its child.** The finalized block's own payload is
+      written at the *next* finalization, when the block built on it (or not) is itself
+      final — the rule `ExecutionPayloadEnvelopesByRange` serves by.
+    - **Restart.** A data directory that holds a finalized state is resumed from, and
+      `--checkpoint-sync-url` is then not asked; the node range-syncs forward from that
+      state. An empty one needs the URL once. To take a fresh checkpoint, remove the
+      directory. Nothing checks the stored state against the weak-subjectivity period:
+      a node stopped for longer than that must be given a fresh checkpoint by hand.
+    - **Serving.** By range, slots below the finalized block come from the slot index
+      and the rest from the store; by root, memory first and then the database.
+    - **Pruning.** Blocks and envelopes older than `MIN_EPOCHS_FOR_BLOCK_REQUESTS`
+      (33,024 epochs) and columns older than `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`
+      (4,096) are deleted at finalization, walking the slot index from where the last
+      deletion stopped.
+    - **Not written**: the fork-choice store, the per-block post-states, the vote pool,
+      the first-seen records. The anchor block's envelope is never received by a node
+      that resumed from it, so that one payload per restart is absent from what is
+      served. A write that fails is logged and the node goes on; it then serves and
+      restarts from the last finalization that was written.
+    - Without `--data-dir` nothing changes: everything is in memory and each start is a
+      checkpoint sync.
+    - **Run on 2026-12-21** beside two Lighthouse nodes: a node with a data directory
+      followed for two hours with Lighthouse's head and finalized root, announcing the
+      slot after its anchor as `earliest_available_slot`; stopped and started again
+      without `--checkpoint-sync-url` it resumed from its own finalized state and
+      re-imported 66 blocks; and a second Verity, started from an older copy of that
+      directory with the first as its only peer, took 131 blocks and 130 envelopes by
+      range from it — 63 of those slots below the first node's finalized block, held
+      nowhere but its database. That devnet carried no blobs: columns are written and
+      served by the same path but only the storage tests have exercised it.
 ## What the wire needs that is easy to get wrong
 
 - **Fork digest** (Fulu, EIP-7892): `compute_fork_data_root(version, genesis_validators_root)`
@@ -710,17 +755,18 @@ the transition; what remains unexercised is their passage through a live network
 Every block in the store keeps its post-state, and the store is in memory. With a devnet's
 few hundred validators that is a few megabytes per block and two epochs of blocks; at
 mainnet's validator count it would not fit. Committee shuffling is likewise computed per
-epoch without a cache. Stage 2 is a devnet follower; state diffing, caching and persistence
-belong to the port of the lean node's storage.
+epoch without a cache. What is finalized can be kept on disk (decision 21); the
+unfinalized store cannot yet — state diffing and caching belong to the port of the lean
+node's storage.
 
 ## What stages 1 to 4 do not do
 
-Blocks, envelopes and columns are served only from the finalized block on (decision 20),
-with no rate limit. No peer scoring, so no `REJECT`. No choice of peers by the subnets or custody they advertise, and no
+Blocks, envelopes and columns are served only from the finalized block on (decision 20)
+unless a data directory is given (decision 21), with no rate limit. No peer scoring, so no `REJECT`. No choice of peers by the subnets or custody they advertise, and no
 long-lived subnet selection: every attestation and sync subnet is joined. No column
 reconstruction and no blobs fetched from the engine: a column comes from gossip or from a
-peer, or the payload waits. No chain state persisted (the slashing-protection record is
-the one thing written to disk). No proposer re-orgs (decision 10). No builder of its own:
+peer, or the payload waits. No unfinalized chain state persisted: the slashing-protection
+record and, with a data directory, the finalized chain are what is written to disk. No proposer re-orgs (decision 10). No builder of its own:
 bids are taken, never made.
 
 Stages 3 and 4 were taken out of the order this document first planned — duties,

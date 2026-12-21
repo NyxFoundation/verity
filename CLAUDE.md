@@ -111,7 +111,7 @@ extending this. Facts that break interop silently when wrong:
   in `verity_node::beacon` — `chain.rs` is the single-writer chain task, `engine.rs` the
   Engine API client, `duties.rs` the slot-clock duty task, `signer.rs` the keys and
   slashing protection, `discovery.rs` discv5. Started by the `verity beacon` subcommand
-  (`--network-config`, `--checkpoint-sync-url`, `--peer`, `--bootnode`,
+  (`--network-config`, `--checkpoint-sync-url`, `--data-dir`, `--peer`, `--bootnode`,
   `--disable-discovery`, `--listen-port`, `--enr-address`, and for a validator
   `--execution-endpoint`, `--jwt-secret`, `--validator-keys`, `--slashing-protection`,
   `--fee-recipient`, `--target-gas-limit`).
@@ -190,10 +190,20 @@ extending this. Facts that break interop silently when wrong:
   those the canonical chain went on with (`Store::canonical_payloads`) — the spec forbids
   serving an empty node's. Refusing these is what made Lodestar ban and Nimbus drop the
   node.
-- **It is still a devnet node.** It never re-orgs as proposer, serves nothing older than
-  its finalized block, limits no peer's requests, scores no peer, picks no peer by the
-  subnets or custody it advertises, and holds everything — blocks, envelopes and columns
-  — in memory.
+- **It is still a devnet node.** It never re-orgs as proposer, limits no peer's requests,
+  scores no peer, picks no peer by the subnets or custody it advertises, and — without
+  `--data-dir` — serves nothing older than its finalized block and holds everything in
+  memory.
+- **`--data-dir` persists what is finalized, and only that** (2026-12-21,
+  `verity_db::beacon`, RocksDB at `<dir>/beacon`): at each finalization one fsynced batch
+  of the finalized blocks, the envelopes and custody columns of the payloads that chain
+  went on with, a slot index, and the finalized state. A directory that holds a state is
+  **resumed from and `--checkpoint-sync-url` is not asked**; remove the directory to take
+  a fresh checkpoint (nothing checks weak subjectivity). The finalized block's own
+  payload is written at the *next* finalization — its child settles whether the chain
+  went on with it. Its tables are `ColumnFamily::BEACON`, a separate set from the lean
+  repository's `ALL`: do not merge them, each database refuses the other's directory.
+  Unfinalized blocks, the fork-choice store and the per-block states stay in memory.
 - **Fork choice omits** `get_proposer_head` and the justified checkpoint's state (weights
   come from the justified block's state); `is_data_available` is the chain task's gate,
   not the store's. Do not read their absence as a bug. A *target's* checkpoint state is
@@ -206,8 +216,8 @@ extending this. Facts that break interop silently when wrong:
   specification's computation and its vectors, **not yet against a live geth**: if a node
   refuses every payload with `the payload's block hash is not the hash of its header`,
   compare the header field list with geth's at the devnet's image first.
-- **Devnet scale only**: every block keeps its post-state in memory; the only thing
-  persisted is the slashing-protection record.
+- **Devnet scale only**: every unfinalized block keeps its post-state in memory; what is
+  persisted is the slashing-protection record and, with `--data-dir`, the finalized chain.
 - **Untested against real blocks**: deposits, exits, slashings, consolidations, builder
   flows — a builder's bid included, no devnet so far has had a builder — and
   sync-committee rotation. The consensus-spec vectors (next bullet) do exercise them.
