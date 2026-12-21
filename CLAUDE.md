@@ -262,8 +262,8 @@ is `docs/design/heze.md`. Facts that are easy to get wrong:
 
 - **Heze at consensus-specs v1.7.0 is EIP-8015, EIP-8365 and EIP-8483, and not FOCIL.**
   Inclusion lists (EIP-7805) were in Heze in the `v1.7.0-beta` line and are now in
-  `specs/_features/eip7805`. The client images tagged `heze-devnet-*` found on 2026-12-22
-  are FOCIL builds; do not take them for this revision without checking.
+  `specs/_features/eip7805`. The client images tagged `heze-devnet-*` are FOCIL builds
+  and do not speak this revision.
 - **One type per container serves both forks** (`verity_types::beacon::layout`). A value
   is a Heze one exactly when it holds the lists Heze adds (`Option`, `Some` in Heze):
   `BeaconState::is_heze`, `ExecutionRequests::is_heze`, and a body is of the fork its
@@ -289,9 +289,17 @@ is `docs/design/heze.md`. Facts that are easy to get wrong:
   must be restarted to hear gossip again.
 - **Run the vectors for both forks**: `VERITY_CONSENSUS_SPEC_FORK=heze` selects the Heze
   ones, unset is Gloas. Same release, same pin, same harnesses, not in CI.
-- **Untested beside another client.** The Engine API calls are the Gloas ones with request
-  types 0x05 and 0x06 added; whether an execution client wants a new method version at
-  the fork must be read from its source when a devnet is set up.
+- **The devnet generation for this revision is `hegota-devnet-1`** (Heze with the
+  execution layer's Bogota fork; `ethpandaops/<client>:hegota-devnet-1`, ethereum-package
+  branch `qu0b/hegota-devnet-1`). Run on 2026-12-22 beside Lighthouse and Lodestar over
+  reth, as a follower and as the validator of 32 of 160: head and finality agreed, every
+  proposed block was canonical on both; and across a fork at epoch 6, restarted after
+  it (the gossip limit above). The Engine API calls are the Gloas ones with
+  request types 0x05 and 0x06 added, and reth answers them.
+- **No real block has carried a registration request.** The handlers have the vectors
+  and unit tests only.
+- **Lodestar closes a TCP connection dialled from the host at once** (before any
+  request); its blocks arrive through Lighthouse. Not a Heze matter, and not diagnosed.
 
 ## Devnet interop (2026-09-11)
 

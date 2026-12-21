@@ -15,7 +15,10 @@ tags:
 
 > Status: the consensus-layer changes of Heze at consensus-specs **v1.7.0** are implemented
 > on top of the Gloas node (`gloas-interop.md`), in the same modules, and pass the Heze
-> consensus-spec vectors. Not yet run on a devnet beside another client.
+> consensus-spec vectors. Run on 2026-12-22 on a local devnet of the `hegota-devnet-1`
+> images — Lighthouse and Lodestar over reth — as a follower and as the validator of 32
+> of 160 validators: head and finality agreed with both clients throughout ("On a devnet"
+> below), from a Heze genesis and across a Gloas-to-Heze fork.
 
 ## What Heze is at this revision
 
@@ -133,6 +136,93 @@ share code. What differs between the two runs is named in the harnesses:
 Like the Gloas vectors and Kani, these are run locally on the branch that carries the
 change and are not in CI. The unit tests that are in CI cover the fork discriminator, the
 registration rules, the Engine API request types and the fork schedule.
+
+## On a devnet
+
+Heze is paired with the execution layer's Bogota fork as *Hegotá*, and the images of its
+devnets are tagged for the pair. `hegota-devnet-1` is the generation at consensus-specs
+`v1.7.0` (80-byte and 40-byte `pq_data`, `sweep_threshold`). The images tagged
+`heze-devnet-*` are older builds with inclusion lists, which this revision does not have.
+Name the generation only when running one; it moves.
+
+What the runs below used (needs docker and [Kurtosis](https://docs.kurtosis.com/)):
+
+- [ethereum-package](https://github.com/ethpandaops/ethereum-package) at the branch that
+  generation's genesis needs (`qu0b/hegota-devnet-1` here: it deploys the EIP-8483
+  predeploys), with `preset: mainnet`, `seconds_per_slot: 6`, `electra_fork_epoch`,
+  `fulu_fork_epoch` and `gloas_fork_epoch` at 0, and `heze_fork_epoch` at 0 or later;
+- participants `lighthouse` and `lodestar` over `reth`, all at
+  `ethpandaops/<client>:hegota-devnet-1`, each with `supernode: true`.
+
+From there the steps are `gloas-interop.md`'s, unchanged: copy `config.yaml` out of the
+genesis artifact, wait for the first finalized epoch, start `verity beacon` with
+`--checkpoint-sync-url` and a `--peer` for each node's published TCP port, and compare
+`finality_checkpoints` and the head root. For the validator run, a third participant
+(`lighthouse` over `reth`) is stopped — validator client first — and its keys, engine
+port and the `jwt_file` artifact are given to Verity.
+
+### Heze from genesis, as a follower
+
+Anchored on the finalized Heze state at epoch 2 (the state decodes as a Heze one and its
+root is the checkpoint's), synced 68 blocks and 67 payloads by range from Lighthouse —
+every block's recomputed state root matched — then followed gossip. Finalized epochs 3
+and 4 with the roots Lighthouse and Lodestar reported, head root identical at each
+comparison. Lighthouse held the node `connected` with a `lighthouse_score` of 0 and a
+positive gossipsub score; of 2,640 gossip messages in the first half minute 2,604 were
+accepted and forwarded.
+
+### Heze from genesis, as a validator
+
+Validators 128–159 of 160, with reth as the engine, from slot 135 to slot 236:
+
+- 14 blocks proposed, all 14 `canonical` on Lighthouse and on Lodestar with the logged
+  roots. Lighthouse reports them as `version: heze`, their bodies without `eth1_data` and
+  `deposits`;
+- the Engine API calls are the Gloas ones (decision 5) and reth answered them: every
+  payload imported was judged (`optimistic=false`), and 14 payloads were built and
+  revealed;
+- in the epoch checked (6), 32 of Verity's 32 attestations were included, and 160 of 160
+  over all validators;
+- finalized epochs 3, 4 and 5 with the same roots as both clients.
+
+Of the 13 payloads whose successor was looked at, the next proposer built on 10. The
+other three blocks stayed canonical with their payload voted absent by the other nodes'
+PTC members: two were the first proposals seconds after the node started, one was the
+first slot of an epoch. Verity
+reveals the envelope within 50 ms of publishing the block; whether the others discard an
+envelope that arrives before they have imported its block was not established. It is the
+Gloas proposer's behaviour and not something Heze changes, and it is the first thing to
+look at in a longer run.
+
+Five attestations were not published (`no mesh peer subscribed to the topic`): the node
+had one peer, and that peer was not on the subnet at that moment.
+
+### Across the fork
+
+A devnet with `heze_fork_epoch: 6` (slot 192), Lighthouse and Lodestar over reth:
+
+- Started on the Gloas side from the finalized state at epoch 2, Verity followed gossip
+  to slot 191 and finalized epoch 3. From slot 192 it heard nothing: its topics carry the
+  Gloas digest (decision 4). It logged no error; the head simply stopped.
+- Restarted at slot 205, it anchored on the finalized **Gloas** state at epoch 4 (slot
+  128) with the Heze digest as its own, and synced 78 blocks and 77 payloads by range
+  across the fork: chunks typed by the Gloas digest up to slot 191 and by the Heze digest
+  from 192, the state upgraded on the way, and the first Heze block checked against its
+  Gloas parent's requests (decision 3). It then followed Heze gossip.
+- Finalized epochs 5, 6 — whose checkpoint block is the first Heze block, slot 192 — and
+  7 with the roots both clients reported; head root identical at slot 290. Lighthouse
+  held the node `connected` with a score of 0.
+
+### What the runs did not exercise
+
+- **A registration request.** Nothing on the devnet sent one: the two request handlers,
+  the removals and request types 0x05 and 0x06 over the Engine API have the vectors and
+  unit tests, and no real block.
+- **A direct connection to Lodestar.** Lodestar closed the TCP connection from the host
+  within milliseconds of it opening, before any request, in every run. Its blocks reached
+  Verity through Lighthouse and were imported like any other. `gloas-interop.md` records
+  Lodestar working as a peer from inside the docker network; that was not repeated here.
+- Blobs, a builder's bid, and anything past a few epochs.
 
 ## What this does not do
 
