@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use libssz_types::ProgressiveList;
-use verity_types::gloas::{
+use verity_types::beacon::{
     BeaconState, Cell, DataColumnSidecar, KzgCommitment, KzgProof, NUMBER_OF_COLUMNS,
 };
 use verity_types::{Bytes32, Slot};

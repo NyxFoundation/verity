@@ -14,7 +14,7 @@ use std::net::Ipv4Addr;
 
 use discv5::enr::CombinedKey;
 use verity_p2p::identity::Keypair;
-use verity_types::gloas::ForkDigest;
+use verity_types::beacon::ForkDigest;
 
 use super::config::NetworkSpec;
 
@@ -112,12 +112,12 @@ mod tests {
             next_fork_version: Some([0x90, 0, 0, 0x38]),
             next_fork_epoch: u64::MAX,
             blob_schedule: Vec::new(),
-            electra_blob_parameters: verity_types::gloas::BlobParameters {
+            electra_blob_parameters: verity_types::beacon::BlobParameters {
                 epoch: 0,
                 max_blobs_per_block: 9,
             },
             slot_duration_ms: 12_000,
-            chain: verity_chain::gloas::ChainConfig::default(),
+            chain: verity_chain::beacon::ChainConfig::default(),
         }
     }
 

@@ -38,7 +38,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use verity_types::gloas::{
+use verity_types::beacon::{
     Attestation, AttestationData, AttesterSlashing, BeaconState, Checkpoint,
     ExecutionPayloadEnvelope, ExecutionRequests, PayloadAttestationData, SignedBeaconBlock,
     SignedExecutionPayloadEnvelope,
@@ -1481,7 +1481,7 @@ impl Store {
 mod tests {
     use libssz_types::{ProgressiveList, SszBitvector, SszList};
     use verity_types::ValidatorIndex;
-    use verity_types::gloas::{
+    use verity_types::beacon::{
         BeaconBlockHeader, Eth1Data, ExecutionPayloadBid, Fork, SyncCommittee, Validator,
     };
 
@@ -1749,7 +1749,7 @@ mod tests {
 
     /// A block at `slot` on `parent` whose bid builds on execution block `parent_hash`.
     fn block(slot: u64, parent: Bytes32, parent_hash: Bytes32) -> SignedBeaconBlock {
-        use verity_types::gloas::{
+        use verity_types::beacon::{
             BeaconBlock, BeaconBlockBody, SignedExecutionPayloadBid, SyncAggregate,
         };
         let mut bid = state(0).latest_execution_payload_bid;

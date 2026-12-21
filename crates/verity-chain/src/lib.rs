@@ -12,10 +12,10 @@
 //! before any of them is called, so this crate carries no cryptographic dependency either —
 //! see `fork_choice` for where leanSpec's three verifying entry points are split apart.
 
+pub mod beacon;
 pub mod block_production;
 pub mod error;
 pub mod fork_choice;
-pub mod gloas;
 pub mod justification;
 pub mod merkle;
 pub mod proposer;

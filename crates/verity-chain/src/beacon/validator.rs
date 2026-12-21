@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use libssz_merkle::HashTreeRoot;
 use libssz_types::{ProgressiveBitlist, ProgressiveList, SszBitvector};
-use verity_types::gloas::{
+use verity_types::beacon::{
     Attestation, AttestationData, BeaconBlock, BeaconBlockBody, BeaconState, Checkpoint, Epoch,
     ExecutionAddress, ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope,
     ExecutionRequests, Fork, KzgCommitment, PayloadAttestation, PayloadAttestationData,
@@ -993,7 +993,7 @@ pub fn envelope(
 
 #[cfg(test)]
 mod tests {
-    use verity_types::gloas::PayloadAttestationMessage;
+    use verity_types::beacon::PayloadAttestationMessage;
 
     use super::*;
 

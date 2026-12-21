@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use verity_types::gloas::ForkDigest;
+use verity_types::beacon::ForkDigest;
 
 /// First segment of every beacon gossip topic.
 pub const TOPIC_PREFIX: &str = "eth2";

@@ -102,10 +102,10 @@ and validator duties; stage 4 adds aggregation, builders' bids, data columns, go
 and discovery. The design record is `docs/design/gloas-interop.md`; read it before
 extending this. Facts that break interop silently when wrong:
 
-- **Layout**: containers in `verity_types::gloas`; the transition, fork choice, the pure
+- **Layout**: containers in `verity_types::beacon`; the transition, fork choice, the pure
   derivation of validator duties (`validator.rs`: what is owed, what is signed, the vote
   pool), gossip validation (`gossip.rs`) and data-availability sampling (`das.rs`) in
-  `verity_chain::gloas`, with BLS, KZG and the execution engine passed in as the `Bls`,
+  `verity_chain::beacon`, with BLS, KZG and the execution engine passed in as the `Bls`,
   `das::Kzg` and `ExecutionEngine` traits; `blst` behind `verity_crypto::bls` and
   `rust_eth_kzg` behind `verity_crypto::kzg`; beacon wire in `verity_p2p::beacon`; runtime
   in `verity_node::beacon` — `chain.rs` is the single-writer chain task, `engine.rs` the
@@ -138,7 +138,7 @@ extending this. Facts that break interop silently when wrong:
   one per line — devnet key handling.
 - **Gossip is relayed on the chain task's verdict, and the verdict is accept or ignore.**
   The wire crate hands each message out with its message ID and forwards it only when
-  `BeaconHandle::report` accepts; `verity_chain::gloas::gossip` is the validation. There is
+  `BeaconHandle::report` accepts; `verity_chain::beacon::gossip` is the validation. There is
   no peer scoring, so `REJECT` and `IGNORE` are one thing. A verdict later than gossipsub's
   message cache (about four seconds) forwards nothing.
 - **A gossip verdict older than three seconds is not reported** (`VERDICT_WINDOW`), and
@@ -209,7 +209,7 @@ extending this. Facts that break interop silently when wrong:
   not the store's. Do not read their absence as a bug. A *target's* checkpoint state is
   kept only for an attestation whose block is more than an epoch older than its target
   (`Store::target_state`); every other attestation is read from its block's own state.
-- **A payload envelope's block hash is recomputed** (`verity_chain::gloas::block_hash`:
+- **A payload envelope's block hash is recomputed** (`verity_chain::beacon::block_hash`:
   RLP, Keccak-256, the ordered trie root) and its transaction, withdrawal and request
   counts checked before its handler runs, engine or no engine
   (`gossip::on_execution_payload_envelope`). The hash is verified against the
@@ -225,13 +225,13 @@ extending this. Facts that break interop silently when wrong:
   `mainnet.tar.gz` and `general.tar.gz`, sha256-pinned in
   `crates/verity-chain/consensus-spec-tests.sha256`. Run with
   `VERITY_CONSENSUS_SPEC_TESTS=<extracted dir> cargo test --release -p verity-chain
-  -p verity-crypto -p verity-p2p` (the `gloas_spec_*` tests; they skip without the
+  -p verity-crypto -p verity-p2p` (the `beacon_spec_*` tests; they skip without the
   variable). **They are not in CI — owner decision 2026-12-21**: run them locally on the
   branch that carries the change, as Kani is. `fork`, `transition` and
   `light_client` are not run — no pre-Gloas container, no light client — and the
   harnesses fail on any handler nobody names. Gossip validation is compared as
   forward-or-not, and 50 of its 270 cases are pinned in `KNOWN_DIFFERENCES`
-  (`gloas_spec_networking.rs`) by cause; the test fails when one closes as well as when
+  (`beacon_spec_networking.rs`) by cause; the test fails when one closes as well as when
   one opens, so edit that list with the code. What remains is the slot clock (gossip
   takes no time in milliseconds), blocks relayed only after their transition, and cases
   the harness cannot set up; none is a message Verity forwards and the spec rejects.

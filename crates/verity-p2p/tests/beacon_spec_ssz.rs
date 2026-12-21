@@ -1,6 +1,6 @@
 //! The one consensus-spec `ssz_static` container that is a req/resp shape and so lives
 //! in this crate: `DataColumnsByRootIdentifier`. The rest are checked beside the
-//! transition, in `verity-chain`'s `gloas_spec_ssz`.
+//! transition, in `verity-chain`'s `beacon_spec_ssz`.
 //!
 //! Source: `ethereum/consensus-specs` release `v1.7.0-beta.5`, `mainnet.tar.gz`. Set
 //! `VERITY_CONSENSUS_SPEC_TESTS` to the directory the archive was extracted into; without

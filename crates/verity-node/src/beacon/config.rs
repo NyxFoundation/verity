@@ -8,9 +8,9 @@
 use std::path::Path;
 
 use serde::Deserialize;
-use verity_chain::gloas::ChainConfig;
-use verity_types::gloas::preset::SLOTS_PER_EPOCH;
-use verity_types::gloas::{BlobParameters, Epoch, ForkDigest, Version, compute_fork_digest};
+use verity_chain::beacon::ChainConfig;
+use verity_types::beacon::preset::SLOTS_PER_EPOCH;
+use verity_types::beacon::{BlobParameters, Epoch, ForkDigest, Version, compute_fork_digest};
 use verity_types::{Bytes32, Slot};
 
 use crate::error::ConfigError;
@@ -65,7 +65,7 @@ impl NetworkSpec {
     ///
     /// [`ConfigError::Malformed`] for a missing or ill-typed key, and
     /// [`ConfigError::UnsupportedSetting`] for a preset other than mainnet — the container
-    /// shapes are compiled for that one (`verity_types::gloas`).
+    /// shapes are compiled for that one (`verity_types::beacon`).
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let raw: RawConfig = serde_norway::from_str(text).map_err(malformed)?;
 

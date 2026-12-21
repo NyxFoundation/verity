@@ -1,4 +1,4 @@
-//! The Gloas beacon chain: state transition and fork choice over `verity_types::gloas`.
+//! The Gloas beacon chain: state transition and fork choice over `verity_types::beacon`.
 //!
 //! # What this is
 //!
@@ -56,7 +56,7 @@ pub mod validator;
 
 use libssz_merkle::{HashTreeRoot, Sha2Hasher};
 use verity_types::Slot;
-use verity_types::gloas::{BeaconState, BlsPubkey, BlsSignature, SignedBeaconBlock};
+use verity_types::beacon::{BeaconState, BlsPubkey, BlsSignature, SignedBeaconBlock};
 
 pub use config::ChainConfig;
 pub use fork_choice::{
@@ -80,7 +80,7 @@ impl core::error::Error for Invalid {}
 macro_rules! ensure {
     ($condition:expr, $reason:literal) => {
         if !$condition {
-            return Err($crate::gloas::Invalid($reason));
+            return Err($crate::beacon::Invalid($reason));
         }
     };
 }

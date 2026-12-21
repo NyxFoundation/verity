@@ -29,19 +29,19 @@ use std::sync::Arc;
 
 use libssz::SszEncode;
 use tokio::sync::{Mutex, watch};
-use verity_chain::gloas::das;
-use verity_chain::gloas::fork_choice::{ATTESTATION_DUE_BPS, PAYLOAD_ATTESTATION_DUE_BPS};
-use verity_chain::gloas::gossip::SEEN;
-use verity_chain::gloas::helpers::{
+use verity_chain::beacon::das;
+use verity_chain::beacon::fork_choice::{ATTESTATION_DUE_BPS, PAYLOAD_ATTESTATION_DUE_BPS};
+use verity_chain::beacon::gossip::SEEN;
+use verity_chain::beacon::helpers::{
     DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_BUILDER,
     DOMAIN_BEACON_PROPOSER, DOMAIN_CONTRIBUTION_AND_PROOF, DOMAIN_PROPOSER_PREFERENCES,
     DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO, DOMAIN_SELECTION_PROOF, DOMAIN_SYNC_COMMITTEE,
     DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF,
 };
-use verity_chain::gloas::validator::{self, AGGREGATE_DUE_BPS, ProposalContext, SlotVotes};
+use verity_chain::beacon::validator::{self, AGGREGATE_DUE_BPS, ProposalContext, SlotVotes};
 use verity_crypto::kzg::Kzg;
 use verity_p2p::beacon::{BeaconHandle, GossipKind};
-use verity_types::gloas::{
+use verity_types::beacon::{
     AggregateAndProof, ContributionAndProof, DataColumnSidecar, Epoch, ExecutionAddress, KzgProof,
     NUMBER_OF_COLUMNS, PayloadAttestationMessage, SignedAggregateAndProof, SignedBeaconBlock,
     SignedContributionAndProof, SignedExecutionPayloadEnvelope, SignedProposerPreferences,

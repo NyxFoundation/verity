@@ -5,7 +5,7 @@
 //! per-network values a devnet may change. Defaults are `configs/mainnet.yaml` at
 //! `v1.7.0-beta.5`.
 
-use verity_types::gloas::{BlobParameters, Epoch, Version};
+use verity_types::beacon::{BlobParameters, Epoch, Version};
 
 /// Per-network configuration of the state transition.
 #[derive(Debug, Clone, PartialEq, Eq)]

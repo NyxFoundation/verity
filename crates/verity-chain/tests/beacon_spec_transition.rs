@@ -13,17 +13,17 @@
 //! [`should_name_every_handler_the_vectors_hold`] instead of going unnoticed.
 //!
 //! Source: `ethereum/consensus-specs` release `v1.7.0-beta.5`, `mainnet.tar.gz`. See
-//! `gloas_spec/mod.rs` for how the vectors are found.
+//! `beacon_spec/mod.rs` for how the vectors are found.
 
-mod gloas_spec;
+mod beacon_spec;
 
 use std::path::Path;
 
-use gloas_spec::{Blst, config, expect_post, required, run, ssz, uint, yaml};
+use beacon_spec::{Blst, config, expect_post, required, run, ssz, uint, yaml};
 use libssz::SszDecode;
-use verity_chain::gloas::{Invalid, block, epoch, process_slots, state_transition};
+use verity_chain::beacon::{Invalid, block, epoch, process_slots, state_transition};
 use verity_types::Slot;
-use verity_types::gloas::{BeaconBlock, BeaconState, SignedBeaconBlock};
+use verity_types::beacon::{BeaconBlock, BeaconState, SignedBeaconBlock};
 
 /// Applies `apply` to the case's `pre` state and compares with its `post`.
 fn transition(
@@ -314,7 +314,7 @@ fn should_match_the_spec_when_the_whole_epoch_is_processed() {
             };
             epoch::process_epoch(&config(case), &Blst::of(case), &mut state)
                 .map_err(|invalid| invalid.to_string())?;
-            if gloas_spec::root(&state) == gloas_spec::root(&post) {
+            if beacon_spec::root(&state) == beacon_spec::root(&post) {
                 Ok(())
             } else {
                 Err("the post-epoch state differs".to_string())
@@ -328,7 +328,7 @@ const REWARDS: &[&str] = &["basic", "inactivity_scores", "leak", "random"];
 /// A `Deltas` container: two `List[uint64, VALIDATOR_REGISTRY_LIMIT]`, rewards then
 /// penalties.
 fn deltas(case: &Path, name: &str) -> (Vec<u64>, Vec<u64>) {
-    let bytes = gloas_spec::bytes(case, name).expect("a deltas file");
+    let bytes = beacon_spec::bytes(case, name).expect("a deltas file");
     let offset = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4")) as usize;
     let list = |range: &[u8]| -> Vec<u64> {
         range
@@ -418,7 +418,7 @@ fn should_match_the_spec_when_random_blocks_are_applied() {
 ///   not serve.
 const NOT_REPLAYED: &[&str] = &["fork", "light_client", "transition"];
 
-/// The runners replayed, here and in the sibling `gloas_spec_*` harnesses.
+/// The runners replayed, here and in the sibling `beacon_spec_*` harnesses.
 const REPLAYED: &[&str] = &[
     "epoch_processing",
     "finality",
@@ -433,14 +433,14 @@ const REPLAYED: &[&str] = &[
 
 #[test]
 fn should_account_for_every_runner_the_vectors_hold() {
-    let Some(root) = gloas_spec::vectors() else {
+    let Some(root) = beacon_spec::vectors() else {
         return;
     };
     let mut accounted: Vec<&str> = REPLAYED.iter().chain(NOT_REPLAYED).copied().collect();
     accounted.sort_unstable();
     let held: Vec<String> = std::fs::read_dir(&root)
         .expect("the vectors")
-        .map(|entry| gloas_spec::name(&entry.expect("entry").path()))
+        .map(|entry| beacon_spec::name(&entry.expect("entry").path()))
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -449,7 +449,7 @@ fn should_account_for_every_runner_the_vectors_hold() {
 
 #[test]
 fn should_name_every_handler_the_vectors_hold() {
-    let Some(root) = gloas_spec::vectors() else {
+    let Some(root) = beacon_spec::vectors() else {
         return;
     };
     let epoch_steps: Vec<&str> = EPOCH_STEPS.iter().map(|(handler, _)| *handler).collect();
@@ -461,7 +461,7 @@ fn should_name_every_handler_the_vectors_hold() {
         ("finality", &["finality"]),
         ("random", &["random"]),
     ] {
-        let held = gloas_spec::handlers(&root, runner);
+        let held = beacon_spec::handlers(&root, runner);
         assert_eq!(held, named, "{runner}: the vectors and this file disagree");
     }
 }

@@ -4,7 +4,7 @@
 //! the churn it reshapes (EIP-8061); the rest is inherited from Altair through Fulu.
 
 use libssz_types::{ProgressiveList, SszBitvector, SszList, SszVector};
-use verity_types::gloas::{
+use verity_types::beacon::{
     BeaconState, BuilderPendingPayment, Checkpoint, HistoricalSummary, PendingDeposit,
     SyncCommittee, Validator,
 };

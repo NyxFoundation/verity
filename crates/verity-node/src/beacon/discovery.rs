@@ -17,7 +17,7 @@ use std::str::FromStr;
 use discv5::enr::{CombinedKey, EnrPublicKey as _, NodeId};
 use discv5::{ConfigBuilder, Discv5, ListenConfig};
 use verity_p2p::{Multiaddr, PeerId, identity};
-use verity_types::gloas::ForkDigest;
+use verity_types::beacon::ForkDigest;
 
 /// The running discovery service.
 pub struct Discovery {
@@ -128,12 +128,12 @@ mod tests {
             next_fork_version: None,
             next_fork_epoch: u64::MAX,
             blob_schedule: Vec::new(),
-            electra_blob_parameters: verity_types::gloas::BlobParameters {
+            electra_blob_parameters: verity_types::beacon::BlobParameters {
                 epoch: 0,
                 max_blobs_per_block: 9,
             },
             slot_duration_ms: 12_000,
-            chain: verity_chain::gloas::ChainConfig::default(),
+            chain: verity_chain::beacon::ChainConfig::default(),
         }
     }
 

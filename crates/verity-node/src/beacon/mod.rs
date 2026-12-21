@@ -15,9 +15,9 @@
 //! nothing.
 //!
 //! Toward its peers it is a participant, not only a listener: gossip it validated is
-//! passed on (`verity_chain::gloas::gossip` decides, `verity_p2p::beacon` forwards), the
+//! passed on (`verity_chain::beacon::gossip` decides, `verity_p2p::beacon` forwards), the
 //! data columns it keeps are served and a proposer's are published
-//! (`verity_chain::gloas::das`), the blocks and payload envelopes it holds are served by
+//! (`verity_chain::beacon::das`), the blocks and payload envelopes it holds are served by
 //! range and by root, and peers are found by discovery (`discovery`).
 //!
 //! # What this is not
@@ -60,9 +60,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use libssz::{SszDecode, SszEncode};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
-use verity_chain::gloas::fork_choice::{PARENT_PAYLOAD_UNVERIFIED, UNKNOWN_PARENT};
-use verity_chain::gloas::gossip::SEEN;
-use verity_chain::gloas::{Invalid, Store, das};
+use verity_chain::beacon::fork_choice::{PARENT_PAYLOAD_UNVERIFIED, UNKNOWN_PARENT};
+use verity_chain::beacon::gossip::SEEN;
+use verity_chain::beacon::{Invalid, Store, das};
 use verity_crypto::kzg::Kzg;
 use verity_db::{BeaconRepository, ColumnFamily, RocksBackend};
 use verity_p2p::beacon::{
@@ -72,7 +72,7 @@ use verity_p2p::beacon::{
 };
 use verity_p2p::multiaddr::Protocol;
 use verity_p2p::{Multiaddr, PeerId, identity::Keypair};
-use verity_types::gloas::{ExecutionAddress, ForkDigest, SignedBeaconBlock};
+use verity_types::beacon::{ExecutionAddress, ForkDigest, SignedBeaconBlock};
 use verity_types::{Bytes32, Slot};
 
 pub use anchor::{Anchor, fetch_anchor};
@@ -980,7 +980,7 @@ impl Conversation {
                 self.chain.gossip(Gossip::Preferences(signed)).await
             }
             GossipKind::ExecutionPayloadBid => {
-                let signed: verity_types::gloas::SignedExecutionPayloadBid =
+                let signed: verity_types::beacon::SignedExecutionPayloadBid =
                     self.decode(kind, source, payload)?;
                 let (slot, builder, value) = (
                     signed.message.slot.0,
@@ -1051,7 +1051,7 @@ impl Conversation {
     async fn on_gossip_envelope(
         &self,
         source: PeerId,
-        envelope: verity_types::gloas::SignedExecutionPayloadEnvelope,
+        envelope: verity_types::beacon::SignedExecutionPayloadEnvelope,
     ) -> Result<(), Invalid> {
         let block_root = envelope.message.beacon_block_root;
         let mut result = self.chain.offer_envelope(envelope.clone()).await;

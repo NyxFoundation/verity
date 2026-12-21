@@ -6,16 +6,16 @@
 //! declared as a plain one.
 //!
 //! This sits beside the transition harnesses rather than in `verity-types` only so that
-//! one module reads the vectors; the types under test are `verity_types::gloas`.
+//! one module reads the vectors; the types under test are `verity_types::beacon`.
 //!
 //! Source: `ethereum/consensus-specs` release `v1.7.0-beta.5`, `mainnet.tar.gz`.
 
-mod gloas_spec;
+mod beacon_spec;
 
-use gloas_spec::{hex, root, run, yaml};
+use beacon_spec::{hex, root, run, yaml};
 use libssz::{SszDecode, SszEncode};
 use libssz_merkle::HashTreeRoot;
-use verity_types::gloas::{
+use verity_types::beacon::{
     AggregateAndProof, Attestation, AttestationData, AttesterSlashing, BeaconBlock,
     BeaconBlockBody, BeaconBlockHeader, BeaconState, BlsToExecutionChange, Builder,
     BuilderDepositRequest, BuilderExitRequest, BuilderPendingPayment, BuilderPendingWithdrawal,
@@ -32,7 +32,7 @@ use verity_types::gloas::{
     Withdrawal, WithdrawalRequest,
 };
 
-/// Containers the vectors hold and `verity_types::gloas` does not, each for a reason:
+/// Containers the vectors hold and `verity_types::beacon` does not, each for a reason:
 ///
 /// - `DataColumnsByRootIdentifier` is a req/resp shape and lives in `verity-p2p`, whose
 ///   own test checks it against these vectors;
@@ -67,7 +67,7 @@ const NOT_TRANSCRIBED: &[&str] = &[
 
 fn container<T: SszDecode + SszEncode + HashTreeRoot>(name: &str) {
     run("ssz_static", name, |case| {
-        let bytes = gloas_spec::bytes(case, "serialized").expect("serialized");
+        let bytes = beacon_spec::bytes(case, "serialized").expect("serialized");
         let value = T::from_ssz_bytes(&bytes).map_err(|error| format!("{error:?}"))?;
         if value.to_ssz() != bytes {
             return Err("re-encoding differs".to_string());
@@ -158,10 +158,10 @@ containers! {
 
 #[test]
 fn should_account_for_every_container_the_vectors_hold() {
-    let Some(vectors) = gloas_spec::vectors() else {
+    let Some(vectors) = beacon_spec::vectors() else {
         return;
     };
     let mut accounted: Vec<&str> = NAMED.iter().chain(NOT_TRANSCRIBED).copied().collect();
     accounted.sort_unstable();
-    assert_eq!(gloas_spec::handlers(&vectors, "ssz_static"), accounted);
+    assert_eq!(beacon_spec::handlers(&vectors, "ssz_static"), accounted);
 }

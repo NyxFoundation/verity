@@ -7,7 +7,7 @@
 //! messages each expected to be `valid`, `ignore` or `reject`
 //! (`consensus-specs/tests/formats/networking/gossip_validation.md`). Verity's
 //! validation has one refusal, not two — it scores no peer, so `IGNORE` and `REJECT` are
-//! both "do not forward" (`verity_chain::gloas::gossip`). What is compared is therefore
+//! both "do not forward" (`verity_chain::beacon::gossip`). What is compared is therefore
 //! whether a message is passed on: `valid` must be accepted, and `ignore` and `reject`
 //! must both be refused.
 //!
@@ -19,19 +19,19 @@
 //!
 //! Source: `ethereum/consensus-specs` release `v1.7.0-beta.5`, `mainnet.tar.gz`.
 
-mod gloas_spec;
+mod beacon_spec;
 
 use std::path::Path;
 use std::sync::OnceLock;
 
-use gloas_spec::{Blst, config, required, run, uint, yaml};
+use beacon_spec::{Blst, config, required, run, uint, yaml};
 use serde_norway::Value;
-use verity_chain::gloas::das::{self, Columns};
-use verity_chain::gloas::fork_choice::{PAYLOAD_ATTESTATION_DUE_BPS, PAYLOAD_DUE_BPS};
-use verity_chain::gloas::gossip::{self, SEEN, Seen};
-use verity_chain::gloas::validator::Pool;
-use verity_chain::gloas::{ChainConfig, ExecutionEngine, Invalid, PayloadVerdict, Store};
-use verity_types::gloas::{
+use verity_chain::beacon::das::{self, Columns};
+use verity_chain::beacon::fork_choice::{PAYLOAD_ATTESTATION_DUE_BPS, PAYLOAD_DUE_BPS};
+use verity_chain::beacon::gossip::{self, SEEN, Seen};
+use verity_chain::beacon::validator::Pool;
+use verity_chain::beacon::{ChainConfig, ExecutionEngine, Invalid, PayloadVerdict, Store};
+use verity_types::beacon::{
     BeaconState, Cell, ExecutionPayloadEnvelope, KzgCommitment, KzgProof, NUMBER_OF_COLUMNS,
     PayloadAttestationMessage, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
@@ -349,7 +349,7 @@ impl World {
                 &required(case, name),
             )
         } else if name.starts_with("execution_payload_bid_") {
-            let bid: verity_types::gloas::SignedExecutionPayloadBid = required(case, name);
+            let bid: verity_types::beacon::SignedExecutionPayloadBid = required(case, name);
             let previous = Slot(bid.message.slot.0.saturating_sub(1));
             let after_ptc_deadline = self.elapsed_in(previous)
                 >= self.config.slot_duration_ms * PAYLOAD_ATTESTATION_DUE_BPS / 10_000;
@@ -511,10 +511,10 @@ const KNOWN_DIFFERENCES: &[(&str, &[&str])] = &[
 /// other may: a difference that closes has to leave the list, and a new one has to be
 /// explained there.
 fn topic(handler: &str) {
-    let Some(root) = gloas_spec::vectors() else {
+    let Some(root) = beacon_spec::vectors() else {
         return;
     };
-    let failed = gloas_spec::failures(&root, "networking", handler, replay);
+    let failed = beacon_spec::failures(&root, "networking", handler, replay);
     let prefix = format!("{handler}__");
     let known: Vec<&str> = KNOWN_DIFFERENCES
         .iter()
@@ -577,7 +577,7 @@ topics! {
 
 #[test]
 fn should_account_for_every_handler_the_vectors_hold() {
-    let Some(vectors) = gloas_spec::vectors() else {
+    let Some(vectors) = beacon_spec::vectors() else {
         return;
     };
     let mut accounted: Vec<&str> = TOPICS
@@ -587,5 +587,5 @@ fn should_account_for_every_handler_the_vectors_hold() {
         .chain(["compute_columns_for_custody_group", "get_custody_groups"])
         .collect();
     accounted.sort_unstable();
-    assert_eq!(gloas_spec::handlers(&vectors, "networking"), accounted);
+    assert_eq!(beacon_spec::handlers(&vectors, "networking"), accounted);
 }

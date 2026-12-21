@@ -20,7 +20,7 @@
 //! imported, and the engine is told the head whenever it moves.
 //!
 //! Gossip validation is this task's verdict too ([`Gossip`]): a message is passed on to
-//! peers only when the handler it was for accepted it (`verity_chain::gloas::gossip`).
+//! peers only when the handler it was for accepted it (`verity_chain::beacon::gossip`).
 //!
 //! A payload from gossip is imported only once the columns this node samples for its
 //! block are here ([`DATA_UNAVAILABLE`] until then; the envelope waits). One fetched by
@@ -42,23 +42,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-pub use verity_chain::gloas::das::DATA_UNAVAILABLE;
-use verity_chain::gloas::das::{self, Columns};
-use verity_chain::gloas::fork_choice::{
+pub use verity_chain::beacon::das::DATA_UNAVAILABLE;
+use verity_chain::beacon::das::{self, Columns};
+use verity_chain::beacon::fork_choice::{
     PAYLOAD_ATTESTATION_DUE_BPS, PAYLOAD_DUE_BPS, UNKNOWN_BLOCK,
 };
-use verity_chain::gloas::gossip::{self, SEEN, Seen};
-use verity_chain::gloas::validator::{
+use verity_chain::beacon::gossip::{self, SEEN, Seen};
+use verity_chain::beacon::validator::{
     self, BlockInputs, Pool, ProposalContext, PtcVote, Signing, SlotVotes,
 };
-use verity_chain::gloas::{
+use verity_chain::beacon::{
     Bls, ChainConfig, ExecutionHead, Head, Invalid, NoEngine, PayloadStatus, PayloadVerdict, Store,
     helpers, process_slots,
 };
 use verity_crypto::kzg::Kzg;
 use verity_db::{BeaconRepository, FinalizedCommit, RocksBackend};
 use verity_p2p::beacon::Status;
-use verity_types::gloas::{
+use verity_types::beacon::{
     Attestation, AttestationData, BeaconBlock, BlsPubkey, BlsSignature, Cell, Checkpoint,
     DataColumnSidecar, ExecutionAddress, ForkDigest, KzgCommitment, KzgProof,
     PayloadAttestationMessage, ProposerPreferences, SignedAggregateAndProof, SignedBeaconBlock,
@@ -1508,7 +1508,7 @@ const fn payload_word(status: PayloadStatus) -> &'static str {
 mod tests {
     use libssz_types::{ProgressiveList, SszBitvector, SszList};
     use verity_types::ValidatorIndex;
-    use verity_types::gloas::{
+    use verity_types::beacon::{
         BeaconBlockBody, Eth1Data, ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope,
         ExecutionRequests, SignedExecutionPayloadBid, SyncAggregate,
     };

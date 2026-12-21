@@ -30,7 +30,7 @@ sha3.workspace = true
 verity-types.workspace = true
 
 # `verity-crypto`, `snap` and `serde_norway` are here for the consensus-spec vectors only
-# (`tests/gloas_spec_*.rs`): the vectors carry real BLS signatures and KZG proofs, are
+# (`tests/beacon_spec_*.rs`): the vectors carry real BLS signatures and KZG proofs, are
 # snappy-compressed, and are described in YAML. The library itself still links none of them.
 [dev-dependencies]
 serde.workspace = true

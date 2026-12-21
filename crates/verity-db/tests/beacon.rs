@@ -5,7 +5,7 @@ use libssz_types::{ProgressiveList, SszBitvector, SszList};
 use verity_db::{
     BeaconRepository, ColumnFamily, FinalizedCommit, MemoryBackend, RocksBackend, StorageError,
 };
-use verity_types::gloas::{
+use verity_types::beacon::{
     BeaconBlock, BeaconBlockBody, BeaconBlockHeader, BeaconState, Checkpoint, DataColumnSidecar,
     Eth1Data, ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests,
     Fork, SignedBeaconBlock, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,

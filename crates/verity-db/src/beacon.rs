@@ -27,7 +27,7 @@
 //! where the last one stopped, so its cost follows what expired, not what is held.
 
 use libssz::{SszDecode, SszEncode};
-use verity_types::gloas::{
+use verity_types::beacon::{
     BeaconState, DataColumnSidecar, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
 use verity_types::{Bytes32, Slot};

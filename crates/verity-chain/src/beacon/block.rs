@@ -6,7 +6,7 @@
 //! `process_parent_execution_payload`.
 
 use libssz_types::ProgressiveList;
-use verity_types::gloas::{
+use verity_types::beacon::{
     Attestation, AttestationData, AttesterSlashing, BeaconBlock, BeaconBlockBody,
     BeaconBlockHeader, BeaconState, Builder, BuilderDepositRequest, BuilderExitRequest,
     BuilderPendingPayment, BuilderPendingWithdrawal, ConsolidationRequest, DepositRequest,

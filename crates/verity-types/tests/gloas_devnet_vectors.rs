@@ -22,7 +22,7 @@ use std::path::PathBuf;
 
 use libssz::{SszDecode, SszEncode};
 use libssz_merkle::{HashTreeRoot, Sha2Hasher};
-use verity_types::gloas::{BeaconState, SignedBeaconBlock, SignedExecutionPayloadEnvelope};
+use verity_types::beacon::{BeaconState, SignedBeaconBlock, SignedExecutionPayloadEnvelope};
 
 fn vectors() -> Option<PathBuf> {
     std::env::var_os("VERITY_GLOAS_VECTORS").map(PathBuf::from)

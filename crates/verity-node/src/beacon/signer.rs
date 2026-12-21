@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 use verity_crypto::bls::SecretKey;
 use verity_types::Slot;
-use verity_types::gloas::{BeaconState, Epoch};
+use verity_types::beacon::{BeaconState, Epoch};
 
 use crate::error::ConfigError;
 

@@ -13,7 +13,7 @@
 use libssz::SszEncode;
 use sha3::{Digest, Keccak256};
 use verity_types::Bytes32;
-use verity_types::gloas::{ExecutionPayload, ExecutionRequests};
+use verity_types::beacon::{ExecutionPayload, ExecutionRequests};
 
 use super::helpers;
 
@@ -248,7 +248,7 @@ pub fn execution_block_hash(
 mod tests {
     use libssz_types::{ProgressiveList, SszList};
     use verity_types::ValidatorIndex;
-    use verity_types::gloas::{Withdrawal, WithdrawalRequest};
+    use verity_types::beacon::{Withdrawal, WithdrawalRequest};
 
     use super::*;
 

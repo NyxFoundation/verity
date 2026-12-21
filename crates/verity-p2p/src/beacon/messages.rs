@@ -6,7 +6,7 @@
 
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::{SszBitvector, SszList};
-use verity_types::gloas::{Epoch, ForkDigest};
+use verity_types::beacon::{Epoch, ForkDigest};
 use verity_types::{Bytes32, Slot};
 
 use crate::reqresp::messages::ErrorCode;

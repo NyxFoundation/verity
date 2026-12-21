@@ -30,7 +30,7 @@ use libp2p::request_response::{self, OutboundRequestId};
 use libp2p::swarm::SwarmEvent;
 use libp2p::{Multiaddr, PeerId, Swarm, SwarmBuilder, identify, noise, tcp, yamux};
 use tokio::sync::{mpsc, oneshot};
-use verity_types::gloas::ForkDigest;
+use verity_types::beacon::ForkDigest;
 
 use super::BeaconConfig;
 use super::behaviour::{Behaviour, BehaviourEvent};

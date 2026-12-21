@@ -19,14 +19,14 @@ tags:
 
 > Status: stage 1 (wire level), stage 2 (following the chain), stage 3 (the Engine API
 > and validator duties) and stage 4 (aggregation, builders' bids, data columns, gossip
-> relay, discovery) implemented in `crates/verity-types/src/gloas/`,
-> `crates/verity-chain/src/gloas/`, `crates/verity-crypto/src/bls.rs`,
+> relay, discovery) implemented in `crates/verity-types/src/beacon/`,
+> `crates/verity-chain/src/beacon/`, `crates/verity-crypto/src/bls.rs`,
 > `crates/verity-p2p/src/beacon/` and `crates/verity-node/src/beacon/`, started with
 > `verity beacon`. Read against consensus-specs **v1.7.0-beta.5**, the revision Lighthouse
 > `v8.4.0-rc.2` tracks; consensus-specs `master` has moved past it and is *not* what a
 > Lighthouse devnet runs. Verified against a Lighthouse + geth devnet on 2026-12-20, stage 3
 > by running Verity as the validator client and beacon node of 32 of its 192 validators.
-> Stage 4 (decisions 15 to 19) adds `crates/verity-chain/src/gloas/{gossip,das}.rs`,
+> Stage 4 (decisions 15 to 19) adds `crates/verity-chain/src/beacon/{gossip,das}.rs`,
 > `crates/verity-crypto/src/kzg.rs` and `crates/verity-node/src/beacon/discovery.rs`, and
 > was verified the same day on a devnet whose blocks carry blobs — everything but the
 > builders' bids, which had no builder to come from.
@@ -57,9 +57,9 @@ the gossip it validated, and finds its peers by discovery.*
    exists in the tree, and none is planned. As in the [Sync Pipeline](sync.md), a failed
    checkpoint fetch is fatal.
 2. **Mainnet preset only.** SSZ lengths are compile-time constants in
-   `verity_types::gloas::preset`; a `config.yaml` whose `PRESET_BASE` is not `mainnet` is
+   `verity_types::beacon::preset`; a `config.yaml` whose `PRESET_BASE` is not `mainnet` is
    refused rather than misread.
-3. **The lean code is not touched.** Gloas containers live in a `gloas` module of
+3. **The lean code is not touched.** Beacon containers live in a `beacon` module of
    `verity-types`; the beacon wire in a `beacon` module of `verity-p2p`, reusing the lean
    req/resp framing helpers; the runtime in a `beacon` module of `verity-node`. The only
    shared-code changes are visibility, one generic parameter on `NetworkEvents`, and the
@@ -80,7 +80,7 @@ the gossip it validated, and finds its peers by discovery.*
    fixes the order and adds `#[ssz(progressive_container)]`.
 
 6. **The transition is a pure function in `verity-chain`, with its capabilities passed
-   in.** `verity_chain::gloas` transcribes `process_slots`, `process_epoch`,
+   in.** `verity_chain::beacon` transcribes `process_slots`, `process_epoch`,
    `process_block`, `verify_execution_payload_envelope`, fork choice and the validator's
    duties. It stays free of crypto and network dependencies, as the lean STF beside it is:
    signature checks go through a `Bls` trait (`verify`, `fast_aggregate_verify`,
@@ -137,7 +137,7 @@ the gossip it validated, and finds its peers by discovery.*
     `is_data_available` is the caller's gate in front of `on_execution_payload_envelope`,
     not the store's (decision 18).
 11. **Duties are derived purely and performed on the clock.**
-    `verity_chain::gloas::validator` answers, from the store alone, what is owed in a slot
+    `verity_chain::beacon::validator` answers, from the store alone, what is owed in a slot
     and exactly what is signed; it holds no key and reads no clock.
     `verity_node::beacon::duties` is one task driven by the slot clock
     ([Concurrency](concurrency.md): duties follow the clock, never an import). At each
@@ -204,7 +204,7 @@ the gossip it validated, and finds its peers by discovery.*
     message until the application reports a verdict. The wire crate cannot give one — it
     has no chain — so the message leaves as an event with its message ID, the node decodes
     it and puts it to the chain task, and the task's answer is reported back
-    (`BeaconHandle::report`). `verity_chain::gloas::gossip` transcribes
+    (`BeaconHandle::report`). `verity_chain::beacon::gossip` transcribes
     `validate_*_gossip` for aggregates, attestations, sync messages, contributions,
     proposer preferences, bids and payload envelopes, each joined to the handler the
     message is for; blocks and PTC messages are validated by the fork-choice handlers
@@ -252,7 +252,7 @@ the gossip it validated, and finds its peers by discovery.*
     below `SAMPLES_PER_SLOT` (8, and `VALIDATOR_CUSTODY_REQUIREMENT` or one group per 32 ETH
     of its validators' effective balance when it validates), so what it samples is what it
     keeps. The columns follow from the ENR's node identifier (`get_custody_groups`; one
-    column per group). `verity_chain::gloas::das` holds the sidecars and the rule;
+    column per group). `verity_chain::beacon::das` holds the sidecars and the rule;
     `verity_crypto::kzg` checks each one (`verify_cell_kzg_proof_batch`, through
     `rust_eth_kzg`) against the commitments in its block's bid.
     - **In**: the node joins `data_column_sidecar_{subnet}` for its columns. A payload
@@ -414,11 +414,11 @@ VERITY_CONSENSUS_SPEC_TESTS=<dir> cargo test --release \
 
 | Harness | Runner | Cases |
 | --- | --- | --- |
-| `verity-chain` `gloas_spec_ssz`, `verity-p2p` `gloas_spec_ssz` | `ssz_static` | 59 containers × 5 |
-| `verity-chain` `gloas_spec_transition` | `operations`, `epoch_processing`, `rewards`, `sanity`, `finality`, `random` | 743 |
-| `verity-chain` `gloas_spec_fork_choice` | `fork_choice` | 55 |
-| `verity-chain` `gloas_spec_networking` | `networking` (custody, ten gossip topics) | 286 |
-| `verity-crypto` `gloas_spec_bls` | `general/altair/bls` | 20 |
+| `verity-chain` `beacon_spec_ssz`, `verity-p2p` `beacon_spec_ssz` | `ssz_static` | 59 containers × 5 |
+| `verity-chain` `beacon_spec_transition` | `operations`, `epoch_processing`, `rewards`, `sanity`, `finality`, `random` | 743 |
+| `verity-chain` `beacon_spec_fork_choice` | `fork_choice` | 55 |
+| `verity-chain` `beacon_spec_networking` | `networking` (custody, ten gossip topics) | 286 |
+| `verity-crypto` `beacon_spec_bls` | `general/altair/bls` | 20 |
 
 Every harness names each handler it runs and fails on one the archive holds and nobody
 names, so a vector cannot go unrun unnoticed. What is deliberately not run is named in
@@ -436,7 +436,7 @@ the same place, with its reason:
 Gossip validation is compared on one question — is the message passed on — because that
 is the only answer Verity gives (decision 15): `valid` must be accepted, `ignore` and
 `reject` must both be refused. Of 270 gossip cases, 220 agree. The other 50 are listed by
-name and cause in `KNOWN_DIFFERENCES` of `gloas_spec_networking.rs`, and the harness fails
+name and cause in `KNOWN_DIFFERENCES` of `beacon_spec_networking.rs`, and the harness fails
 when one of them starts agreeing as well as when a new one differs:
 
 | Cause | Cases | Direction |

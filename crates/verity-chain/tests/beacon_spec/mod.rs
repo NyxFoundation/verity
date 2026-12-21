@@ -2,8 +2,8 @@
 //! read, and the capabilities the transition asks for.
 //!
 //! The vectors are `ethereum/consensus-specs` release `v1.7.0-beta.5`, asset
-//! `mainnet.tar.gz` — the revision `verity_chain::gloas` transcribes, at the one preset
-//! `verity_types::gloas` has. They are not checked in. Set `VERITY_CONSENSUS_SPEC_TESTS`
+//! `mainnet.tar.gz` — the revision `verity_chain::beacon` transcribes, at the one preset
+//! `verity_types::beacon` has. They are not checked in. Set `VERITY_CONSENSUS_SPEC_TESTS`
 //! to the directory the archive was extracted into (the one holding `tests/`); without it
 //! every harness passes vacuously, as the leanSpec fixture tests do.
 //!
@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use libssz::SszDecode;
 use libssz_merkle::{HashTreeRoot, Sha2Hasher};
 use serde_norway::Value;
-use verity_chain::gloas::{Bls, ChainConfig};
-use verity_types::gloas::{BeaconState, BlobParameters, BlsPubkey, BlsSignature};
+use verity_chain::beacon::{Bls, ChainConfig};
+use verity_types::beacon::{BeaconState, BlobParameters, BlsPubkey, BlsSignature};
 
 /// `tests/mainnet/gloas` under the directory `VERITY_CONSENSUS_SPEC_TESTS` names.
 pub fn vectors() -> Option<PathBuf> {

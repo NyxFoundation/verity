@@ -9,8 +9,8 @@
 
 use libssz_merkle::{HashTreeRoot, Sha2Hasher};
 use verity_p2p::beacon::Status;
-use verity_types::gloas::preset::SLOTS_PER_EPOCH;
-use verity_types::gloas::{BeaconState, Epoch, ForkDigest, SignedBeaconBlock};
+use verity_types::beacon::preset::SLOTS_PER_EPOCH;
+use verity_types::beacon::{BeaconState, Epoch, ForkDigest, SignedBeaconBlock};
 use verity_types::{Bytes32, Slot, ZERO_HASH};
 
 use super::config::{NetworkSpec, epoch_of};

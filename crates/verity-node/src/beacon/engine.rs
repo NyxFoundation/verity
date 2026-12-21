@@ -31,9 +31,9 @@ use libssz_types::{ProgressiveList, SszList};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use tokio::runtime::Handle;
-use verity_chain::gloas::validator::ProposalContext;
-use verity_chain::gloas::{ExecutionEngine, ExecutionHead, PayloadVerdict};
-use verity_types::gloas::{
+use verity_chain::beacon::validator::ProposalContext;
+use verity_chain::beacon::{ExecutionEngine, ExecutionHead, PayloadVerdict};
+use verity_types::beacon::{
     ExecutionAddress, ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests, KzgCommitment,
     Withdrawal,
 };
@@ -583,7 +583,7 @@ fn requests_from_json(value: &Value) -> Result<ExecutionRequests, EngineError> {
 
 #[cfg(test)]
 mod tests {
-    use verity_types::gloas::WithdrawalRequest;
+    use verity_types::beacon::WithdrawalRequest;
 
     use super::*;
 

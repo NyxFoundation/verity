@@ -59,7 +59,7 @@ pub mod topic;
 use std::time::Duration;
 
 use libp2p::{Multiaddr, identity::Keypair};
-use verity_types::gloas::ForkDigest;
+use verity_types::beacon::ForkDigest;
 
 pub use libp2p::gossipsub::MessageId;
 pub use messages::{

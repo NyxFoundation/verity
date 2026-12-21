@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet};
 
 use libssz_types::SszBitvector;
-use verity_types::gloas::{
+use verity_types::beacon::{
     Epoch, ProposerPreferences, SignedAggregateAndProof, SignedContributionAndProof,
     SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     SingleAttestation, SyncAggregatorSelectionData, SyncCommitteeContribution,

@@ -11,15 +11,15 @@
 //!
 //! Source: `ethereum/consensus-specs` release `v1.7.0-beta.5`, `mainnet.tar.gz`.
 
-mod gloas_spec;
+mod beacon_spec;
 
 use std::path::Path;
 
-use gloas_spec::{Blst, config, hex, required, run, uint, unhex32, yaml};
+use beacon_spec::{Blst, config, hex, required, run, uint, unhex32, yaml};
 use serde_norway::Value;
-use verity_chain::gloas::fork_choice::PAYLOAD_DUE_BPS;
-use verity_chain::gloas::{ExecutionEngine, PayloadVerdict, Store};
-use verity_types::gloas::{
+use verity_chain::beacon::fork_choice::PAYLOAD_DUE_BPS;
+use verity_chain::beacon::{ExecutionEngine, PayloadVerdict, Store};
+use verity_types::beacon::{
     Attestation, AttesterSlashing, BeaconState, ExecutionPayloadEnvelope,
     PayloadAttestationMessage, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
@@ -217,8 +217,8 @@ handlers! {
 
 #[test]
 fn should_name_every_handler_the_vectors_hold() {
-    let Some(vectors) = gloas_spec::vectors() else {
+    let Some(vectors) = beacon_spec::vectors() else {
         return;
     };
-    assert_eq!(gloas_spec::handlers(&vectors, "fork_choice"), HANDLERS);
+    assert_eq!(beacon_spec::handlers(&vectors, "fork_choice"), HANDLERS);
 }

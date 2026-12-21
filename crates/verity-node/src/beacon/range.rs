@@ -21,15 +21,15 @@
 use std::collections::HashMap;
 
 use libssz::SszDecode;
-use verity_chain::gloas::Invalid;
-use verity_chain::gloas::fork_choice::UNKNOWN_PARENT;
-use verity_chain::gloas::gossip::SEEN;
+use verity_chain::beacon::Invalid;
+use verity_chain::beacon::fork_choice::UNKNOWN_PARENT;
+use verity_chain::beacon::gossip::SEEN;
 use verity_p2p::beacon::{
     BeaconHandle, BlocksByRangeRequest, Chunk, ColumnsByRangeRequest, ColumnsByRootIdentifier,
     EnvelopesByRangeRequest, MAX_REQUEST_BLOCKS, Request, Response,
 };
 use verity_p2p::{ErrorCode, PeerId, RequestError};
-use verity_types::gloas::{
+use verity_types::beacon::{
     DataColumnSidecar, ForkDigest, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
 use verity_types::{Bytes32, Slot};

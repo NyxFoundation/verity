@@ -21,10 +21,10 @@
 
 pub mod aggregation;
 pub mod attestation;
+pub mod beacon;
 pub mod block;
 pub mod checkpoint;
 pub mod config;
-pub mod gloas;
 pub mod primitives;
 pub mod state;
 pub mod validator;

@@ -7,7 +7,7 @@
 use libssz_merkle::{HashTreeRoot, Sha2Hasher};
 use libssz_types::{ProgressiveList, SszVector};
 use sha2::{Digest, Sha256};
-use verity_types::gloas::{
+use verity_types::beacon::{
     BeaconState, BuilderPendingPayment, Epoch, PendingDeposit, Validator, Version,
     compute_fork_data_root,
 };
