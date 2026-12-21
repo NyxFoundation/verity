@@ -7,24 +7,25 @@
 //! nothing. The caller owns the keys; it is handed the object and its signing root
 //! ([`Signing`]), and hands back signatures.
 //!
-//! # The duties, and the two that are not here
+//! # The duties
 //!
 //! - **Attestation** and the **sync-committee message** ([`slot_votes`]), a quarter into
 //!   the slot.
+//! - **Aggregation**, half way into the slot: a validator its selection proof selects
+//!   ([`is_aggregator`], [`is_sync_committee_aggregator`]) broadcasts the widest aggregate
+//!   the pool holds for its committee ([`Pool::aggregate`]) or its sync subcommittee
+//!   ([`Pool::contribution`]).
 //! - **Payload-timeliness vote** ([`ptc_vote`]), for the members of the slot's PTC.
 //! - **Proposal** ([`proposal_context`], [`self_build_bid`], [`produce_block`],
-//!   [`envelope`]): a self-built payload only. No builder's bid is taken, so no
-//!   `SignedProposerPreferences` is broadcast either.
-//!
-//! Not here: **aggregation** — neither `SignedAggregateAndProof` nor
-//! `SignedContributionAndProof` is produced. A validator's own votes still reach blocks
-//! through the aggregators that are, and nothing is lost in rewards; what is missing is
-//! this node's share of the network's aggregation work.
+//!   [`envelope`]): around a self-built payload, or around a builder's bid — a proposer
+//!   that announced its [`proposer_preferences`] may be handed one from gossip
+//!   (`super::gossip`), and then reveals no envelope: that is the builder's to do.
 //!
 //! # The pool
 //!
-//! A proposer fills its block from what it heard: aggregates for `attestations`, PTC
-//! messages for `payload_attestations`, sync contributions for `sync_aggregate`. [`Pool`]
+//! A proposer fills its block, and an aggregator its aggregate, from what was heard:
+//! attestations and aggregates for `attestations`, PTC messages for
+//! `payload_attestations`, sync messages and contributions for `sync_aggregate`. [`Pool`]
 //! holds those, admitted only after their signatures were verified, and is pruned by slot.
 
 use std::collections::{BTreeMap, HashMap};
@@ -35,8 +36,8 @@ use verity_types::gloas::{
     Attestation, AttestationData, BeaconBlock, BeaconBlockBody, BeaconState, Checkpoint, Epoch,
     ExecutionAddress, ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope,
     ExecutionRequests, Fork, KzgCommitment, PayloadAttestation, PayloadAttestationData,
-    PayloadAttestationMessage, SignedExecutionPayloadBid, SyncAggregate, SyncCommittee,
-    SyncCommitteeContribution, Withdrawal,
+    PayloadAttestationMessage, ProposerPreferences, SignedExecutionPayloadBid, SyncAggregate,
+    SyncCommittee, SyncCommitteeContribution, Withdrawal,
 };
 use verity_types::{Bytes32, Slot, ValidatorIndex, ZERO_HASH};
 
@@ -52,8 +53,12 @@ use super::{Bls, ChainConfig, Invalid, Store, ensure, process_slots};
 pub const ATTESTATION_SUBNET_COUNT: u64 = 64;
 /// `SYNC_COMMITTEE_SUBNET_COUNT`.
 pub const SYNC_COMMITTEE_SUBNET_COUNT: usize = 4;
+/// `TARGET_AGGREGATORS_PER_COMMITTEE` and `TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE`.
+const TARGET_AGGREGATORS: usize = 16;
+/// `AGGREGATE_DUE_BPS_GLOAS` and `CONTRIBUTION_DUE_BPS_GLOAS`, in basis points of a slot.
+pub const AGGREGATE_DUE_BPS: u64 = 5000;
 /// Members of one sync subcommittee.
-const SYNC_SUBCOMMITTEE_SIZE: usize = at_const(helpers::SYNC_COMMITTEE_SIZE) / 4;
+pub(super) const SYNC_SUBCOMMITTEE_SIZE: usize = at_const(helpers::SYNC_COMMITTEE_SIZE) / 4;
 
 const fn at_const(value: u64) -> usize {
     value as usize
@@ -135,7 +140,7 @@ pub struct SlotVotes {
 
 /// The sync committee that signs at `slot`: its messages are verified by the block of
 /// `slot + 1`, against that block's `current_sync_committee`.
-fn sync_committee_at(state: &BeaconState, slot: Slot) -> &SyncCommittee {
+pub(super) fn sync_committee_at(state: &BeaconState, slot: Slot) -> &SyncCommittee {
     let period = |epoch: Epoch| epoch / EPOCHS_PER_SYNC_COMMITTEE_PERIOD;
     if period(helpers::epoch_at(Slot(slot.0 + 1))) == period(helpers::current_epoch(state)) {
         &state.current_sync_committee
@@ -158,6 +163,13 @@ fn state_in_epoch(
     let mut advanced = state.clone();
     process_slots(config, bls, &mut advanced, helpers::start_slot(epoch))?;
     Ok(Some(advanced))
+}
+
+/// `compute_subnet_for_attestation`. Below 64 by the modulus.
+#[must_use]
+pub const fn attestation_subnet(committees_per_slot: u64, slot: Slot, committee_index: u64) -> u8 {
+    ((committees_per_slot * (slot.0 % SLOTS_PER_EPOCH) + committee_index)
+        % ATTESTATION_SUBNET_COUNT) as u8
 }
 
 /// The attestation and sync-committee message of `slot`, and which of `validators` owe
@@ -213,9 +225,7 @@ pub fn slot_votes(
                     committee_index,
                     position,
                     committee_len: committee.len(),
-                    // `compute_subnet_for_attestation`. Below 64 by the modulus.
-                    subnet: ((committees.per_slot * (slot.0 % SLOTS_PER_EPOCH) + committee_index)
-                        % ATTESTATION_SUBNET_COUNT) as u8,
+                    subnet: attestation_subnet(committees.per_slot, slot, committee_index),
                 });
             }
         }
@@ -252,6 +262,28 @@ pub fn slot_votes(
     })
 }
 
+/// Whether a selection proof's hash falls on a multiple of `modulo`.
+fn is_selected(selection_proof: &[u8; 96], modulo: usize) -> bool {
+    let hash = helpers::sha256(&[selection_proof]);
+    let mut prefix = [0u8; 8];
+    prefix.copy_from_slice(&hash[..8]);
+    u64::from_le_bytes(prefix) % (modulo.max(1) as u64) == 0
+}
+
+/// `is_aggregator`, given the committee's size: `selection_proof` is the validator's
+/// signature over the slot under `DOMAIN_SELECTION_PROOF`.
+#[must_use]
+pub fn is_aggregator(committee_len: usize, selection_proof: &[u8; 96]) -> bool {
+    is_selected(selection_proof, committee_len / TARGET_AGGREGATORS)
+}
+
+/// `is_sync_committee_aggregator`: `selection_proof` signs a `SyncAggregatorSelectionData`
+/// under `DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF`.
+#[must_use]
+pub fn is_sync_committee_aggregator(selection_proof: &[u8; 96]) -> bool {
+    is_selected(selection_proof, SYNC_SUBCOMMITTEE_SIZE / TARGET_AGGREGATORS)
+}
+
 /// A one-voter aggregate from a duty and its signature: the form in which a validator's
 /// own vote enters the store and the pool.
 #[must_use]
@@ -282,13 +314,19 @@ pub struct PtcVote {
 /// The payload-timeliness vote of `slot`. `None` when no block of that slot is the head:
 /// a PTC member that saw no block does not vote.
 ///
-/// `blob_data_available` is reported true only for a payload that commits to no blob: no
-/// data column is fetched, so availability of any is not something this node can vouch for.
+/// `data_available` is `is_data_available` for the block of `slot`, which the caller that
+/// holds the columns answers (`super::das`). It is asked whether or not the payload was
+/// seen: the commitments are the bid's, and the bid is in the block.
 ///
 /// # Errors
 ///
 /// [`Invalid`] when the slot's PTC is outside the head state's window.
-pub fn ptc_vote(store: &Store, slot: Slot, validators: &[u64]) -> Result<Option<PtcVote>, Invalid> {
+pub fn ptc_vote(
+    store: &Store,
+    slot: Slot,
+    validators: &[u64],
+    data_available: impl Fn(&Bytes32) -> bool,
+) -> Result<Option<PtcVote>, Invalid> {
     let head = store.head();
     if head.slot != slot {
         return Ok(None);
@@ -309,11 +347,7 @@ pub fn ptc_vote(store: &Store, slot: Slot, validators: &[u64]) -> Result<Option<
             beacon_block_root: head.root,
             slot,
             payload_present,
-            blob_data_available: payload_present
-                && state
-                    .latest_execution_payload_bid
-                    .blob_kzg_commitments
-                    .is_empty(),
+            blob_data_available: data_available(&head.root),
         },
         members,
     }))
@@ -392,8 +426,30 @@ impl Pool {
         }
     }
 
-    /// Keeps a verified sync contribution if it is the widest seen for its subcommittee.
-    pub fn insert_contribution(&mut self, contribution: SyncCommitteeContribution) {
+    /// Whether an aggregate of the same committee and data is held whose voters include
+    /// every voter of `attestation`: gossip's "a superset has already been seen".
+    #[must_use]
+    pub fn covers(&self, attestation: &Attestation, committee: u64) -> bool {
+        self.aggregate(&attestation.data, committee)
+            .is_some_and(|known| {
+                known.aggregation_bits.len() == attestation.aggregation_bits.len()
+                    && bits_of(known)
+                        .zip(bits_of(attestation))
+                        .all(|(held, new)| held || !new)
+            })
+    }
+
+    /// The widest aggregate held for `data` from `committee`: what that committee's
+    /// aggregator broadcasts.
+    #[must_use]
+    pub fn aggregate(&self, data: &AttestationData, committee: u64) -> Option<&Attestation> {
+        self.attestations.get(data)?.get(&committee)
+    }
+
+    /// Keeps a verified sync contribution — a subcommittee's aggregate, or one member's
+    /// message in that form. It is merged into what is held for its subcommittee when the
+    /// two share no member, and replaces it when it is the wider of two that do.
+    pub fn insert_contribution(&mut self, bls: &impl Bls, contribution: SyncCommitteeContribution) {
         let Some(slot) = self
             .contributions
             .entry((contribution.slot, contribution.beacon_block_root))
@@ -402,12 +458,44 @@ impl Pool {
         else {
             return;
         };
-        let wider = slot.as_ref().is_none_or(|known| {
-            contribution.aggregation_bits.count_ones() > known.aggregation_bits.count_ones()
-        });
-        if wider {
+        let Some(known) = slot else {
             *slot = Some(contribution);
+            return;
+        };
+        let new: Vec<usize> = (0..SYNC_SUBCOMMITTEE_SIZE)
+            .filter(|position| contribution.aggregation_bits.get(*position) == Some(true))
+            .collect();
+        let disjoint = !new
+            .iter()
+            .any(|position| known.aggregation_bits.get(*position) == Some(true));
+        if disjoint {
+            let Some(signature) =
+                bls.aggregate_signatures(&[known.signature, contribution.signature])
+            else {
+                return;
+            };
+            for position in new {
+                let _ = known.aggregation_bits.set(position, true);
+            }
+            known.signature = signature;
+        } else if new.len() > known.aggregation_bits.count_ones() {
+            *known = contribution;
         }
+    }
+
+    /// What is held for one sync subcommittee's signatures over `root` at `slot`: what its
+    /// aggregator broadcasts.
+    #[must_use]
+    pub fn contribution(
+        &self,
+        slot: Slot,
+        root: &Bytes32,
+        subcommittee: usize,
+    ) -> Option<&SyncCommitteeContribution> {
+        self.contributions
+            .get(&(slot, *root))?
+            .get(subcommittee)?
+            .as_ref()
     }
 
     /// Drops what no block at or after `current_slot` can include.
@@ -626,7 +714,7 @@ impl ProposalContext {
 }
 
 /// `state.proposer_lookahead`, read for a slot of the state's epoch or the next.
-fn proposer_at(state: &BeaconState, slot: Slot) -> Option<u64> {
+pub(super) fn proposer_at(state: &BeaconState, slot: Slot) -> Option<u64> {
     let ahead = helpers::epoch_at(slot).checked_sub(helpers::current_epoch(state))?;
     state
         .proposer_lookahead
@@ -700,8 +788,42 @@ pub fn proposal_context(
     }))
 }
 
-/// The bid of a proposer that builds its own payload: no builder, no value, and — once
-/// wrapped by [`produce_block`] — the point at infinity for a signature.
+/// What the proposers among `validators` tell builders about their coming slots
+/// (`get_upcoming_proposal_slots`, `get_signed_proposer_preferences` less the signature):
+/// one per slot after `store`'s current one that the head state's lookahead gives to one
+/// of them. Each is signed under `DOMAIN_PROPOSER_PREFERENCES` at its slot's epoch.
+#[must_use]
+pub fn proposer_preferences(
+    store: &Store,
+    validators: &[u64],
+    fee_recipient: ExecutionAddress,
+    target_gas_limit: u64,
+) -> Option<(Signing, Vec<ProposerPreferences>)> {
+    let head = store.head();
+    let state = store.state(&head.root)?;
+    let epoch_start = helpers::start_slot(helpers::current_epoch(state));
+    let preferences = state
+        .proposer_lookahead
+        .iter()
+        .enumerate()
+        .map(|(offset, proposer)| (Slot(epoch_start.0 + offset as u64), *proposer))
+        .filter(|(slot, proposer)| *slot > store.current_slot() && validators.contains(&proposer.0))
+        .filter_map(|(proposal_slot, validator_index)| {
+            Some(ProposerPreferences {
+                dependent_root: store
+                    .shuffling_dependent_root(head.root, helpers::epoch_at(proposal_slot))?,
+                proposal_slot,
+                validator_index,
+                fee_recipient,
+                target_gas_limit,
+            })
+        })
+        .collect();
+    Some((Signing::of(state), preferences))
+}
+
+/// The bid of a proposer that builds its own payload: no builder, no value, and the point
+/// at infinity for a signature.
 #[must_use]
 pub fn self_build_bid(
     context: &ProposalContext,
@@ -709,8 +831,8 @@ pub fn self_build_bid(
     execution_requests: &ExecutionRequests,
     blob_kzg_commitments: Vec<KzgCommitment>,
     fee_recipient: ExecutionAddress,
-) -> ExecutionPayloadBid {
-    ExecutionPayloadBid {
+) -> SignedExecutionPayloadBid {
+    let message = ExecutionPayloadBid {
         parent_block_hash: context.execution.head,
         parent_block_root: context.parent_root,
         block_hash: payload.block_hash,
@@ -723,6 +845,10 @@ pub fn self_build_bid(
         execution_payment: 0,
         blob_kzg_commitments: ProgressiveList::from(blob_kzg_commitments),
         execution_requests_root: helpers::root(execution_requests),
+    };
+    SignedExecutionPayloadBid {
+        message,
+        signature: G2_POINT_AT_INFINITY,
     }
 }
 
@@ -744,8 +870,8 @@ pub struct BlockInputs {
     pub randao_reveal: [u8; 96],
     /// Thirty-two bytes of the proposer's choosing.
     pub graffiti: Bytes32,
-    /// The bid for the payload: [`self_build_bid`]'s.
-    pub bid: ExecutionPayloadBid,
+    /// The bid for the payload: [`self_build_bid`]'s, or a builder's.
+    pub bid: SignedExecutionPayloadBid,
 }
 
 /// Builds the block of `context` around `inputs.bid`, filled from `pool`, with the state root its
@@ -819,10 +945,7 @@ pub fn produce_block(
         voluntary_exits: ProgressiveList::new(),
         sync_aggregate,
         bls_to_execution_changes: ProgressiveList::new(),
-        signed_execution_payload_bid: SignedExecutionPayloadBid {
-            message: bid.clone(),
-            signature: G2_POINT_AT_INFINITY,
-        },
+        signed_execution_payload_bid: bid.clone(),
         payload_attestations: ProgressiveList::from(payload_attestations),
         parent_execution_requests: parent_execution_requests.clone(),
     };
@@ -958,6 +1081,32 @@ mod tests {
     }
 
     #[test]
+    fn should_know_an_aggregate_whose_voters_it_already_holds() {
+        let mut pool = Pool::default();
+        pool.insert_attestation(&CountingBls, vote(5, 0, 4, &[0, 2]));
+        assert!(pool.covers(&vote(5, 0, 4, &[2]), 0));
+        assert!(pool.covers(&vote(5, 0, 4, &[0, 2]), 0));
+        assert!(!pool.covers(&vote(5, 0, 4, &[1]), 0));
+        assert!(!pool.covers(&vote(5, 1, 4, &[2]), 1));
+        assert_eq!(pool.aggregate(&data(5), 0).map(set_bits), Some(vec![0, 2]));
+    }
+
+    #[test]
+    fn should_select_one_aggregator_in_sixteen_of_a_committee() {
+        // A committee smaller than the target has every member aggregate.
+        assert!(is_aggregator(15, &[7; 96]));
+        let selected = (0..=255u8)
+            .filter(|seed| is_aggregator(64, &[*seed; 96]))
+            .count();
+        // One in four of 256 proofs, give or take.
+        assert!((40..90).contains(&selected), "{selected}");
+        let sync = (0..=255u8)
+            .filter(|seed| is_sync_committee_aggregator(&[*seed; 96]))
+            .count();
+        assert!((16..50).contains(&sync), "{sync}");
+    }
+
+    #[test]
     fn should_join_committees_in_order_into_one_on_chain_aggregate() {
         let mut pool = Pool::default();
         pool.insert_attestation(&CountingBls, vote(5, 1, 3, &[1]));
@@ -1016,19 +1165,26 @@ mod tests {
                 signature: [1; 96],
             }
         };
-        pool.insert_contribution(contribution(0, &[1]));
-        pool.insert_contribution(contribution(2, &[0, 127]));
-        // Narrower than what is held for subcommittee 2: ignored.
-        pool.insert_contribution(contribution(2, &[5]));
+        pool.insert_contribution(&CountingBls, contribution(0, &[1]));
+        pool.insert_contribution(&CountingBls, contribution(2, &[0, 127]));
+        // Overlapping and narrower than what is held for subcommittee 2: ignored.
+        pool.insert_contribution(&CountingBls, contribution(2, &[127]));
+        // Disjoint — one member's message, say: merged.
+        pool.insert_contribution(&CountingBls, contribution(2, &[5]));
         // A subcommittee that does not exist: ignored.
-        pool.insert_contribution(contribution(4, &[0]));
+        pool.insert_contribution(&CountingBls, contribution(4, &[0]));
 
         let aggregate = pool.sync_aggregate(&CountingBls, Slot(9), [4; 32]);
         let set: Vec<usize> = (0..512)
             .filter(|position| aggregate.sync_committee_bits.get(*position) == Some(true))
             .collect();
-        assert_eq!(set, [1, 256, 383]);
-        assert_eq!(aggregate.sync_committee_signature[0], 2);
+        assert_eq!(set, [1, 256, 261, 383]);
+        assert_eq!(aggregate.sync_committee_signature[0], 3);
+        assert_eq!(
+            pool.contribution(Slot(9), &[4; 32], 2)
+                .map(|held| held.aggregation_bits.count_ones()),
+            Some(3)
+        );
 
         // Nothing seen for another root: nobody, and the point at infinity.
         let empty = pool.sync_aggregate(&CountingBls, Slot(9), [5; 32]);

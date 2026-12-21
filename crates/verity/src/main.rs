@@ -182,9 +182,19 @@ struct BeaconArgs {
     enr_address: Option<std::net::Ipv4Addr>,
 
     /// Peer to dial at startup, as a multiaddr ending in `/p2p/<peer id>` or an ENR.
-    /// Repeatable. There is no discovery: a node given no peer waits to be dialed.
+    /// Repeatable.
     #[arg(long = "peer", value_name = "MULTIADDR|ENR")]
     peer: Vec<String>,
+
+    /// Record discovery starts from, as an ENR. Repeatable. Discovery (discv5) listens on
+    /// the UDP port numbered as `--listen-port`; a node given neither a bootnode nor a
+    /// peer waits to be found.
+    #[arg(long = "bootnode", value_name = "ENR")]
+    bootnode: Vec<String>,
+
+    /// Run no discovery: know only the peers given and those that dial in.
+    #[arg(long)]
+    disable_discovery: bool,
 
     /// File holding this node's secp256k1 secret as hex. Omit for a fresh identity each run.
     #[arg(long, value_name = "PATH")]
@@ -213,6 +223,13 @@ struct BeaconArgs {
     /// The execution address a proposed payload's fees go to, as hex.
     #[arg(long, value_name = "ADDRESS", requires = "validator_keys", value_parser = parse_address)]
     fee_recipient: Option<[u8; 20]>,
+
+    /// The gas limit this node's proposals steer toward. Giving it also announces the
+    /// validators' proposer preferences, which is what lets a builder bid for their slots;
+    /// a bid that pays more than the node's own payload is then taken. Without it every
+    /// proposal is self-built and leaves the gas limit where it is.
+    #[arg(long, value_name = "GAS", requires = "validator_keys")]
+    target_gas_limit: Option<u64>,
 
     /// Log at DEBUG instead of INFO.
     #[arg(short, long)]
@@ -370,6 +387,7 @@ async fn run_beacon(args: BeaconArgs) -> Result<(), verity_node::error::NodeErro
             keys,
             fee_recipient: args.fee_recipient.unwrap_or_default(),
             graffiti,
+            target_gas_limit: args.target_gas_limit,
         }
     });
     if validator
@@ -381,6 +399,8 @@ async fn run_beacon(args: BeaconArgs) -> Result<(), verity_node::error::NodeErro
     let mut node = BeaconNode::start(BeaconNodeConfig {
         engine,
         validator,
+        discovery_port: (!args.disable_discovery).then_some(args.listen_port),
+        bootnodes: args.bootnode,
         spec,
         checkpoint_sync_url: args.checkpoint_sync_url,
         tcp_port: args.listen_port,

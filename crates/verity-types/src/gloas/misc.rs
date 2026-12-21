@@ -98,6 +98,13 @@ pub struct SyncCommitteeContribution {
     pub signature: BlsSignature,
 }
 
+/// What a sync-committee member signs to learn whether it aggregates its subcommittee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct SyncAggregatorSelectionData {
+    pub slot: Slot,
+    pub subcommittee_index: u64,
+}
+
 /// A contribution and the proof that its sender was selected to aggregate it.
 #[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
 pub struct ContributionAndProof {

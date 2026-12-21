@@ -24,23 +24,32 @@
 //!
 //! # Validator duties
 //!
-//! [`validator`] derives what a validator signs — attestations, sync-committee messages,
-//! PTC votes, blocks and their payload envelopes — from the store, and holds the pool a
-//! proposer fills its block from. It signs nothing: keys stay with the caller.
+//! [`validator`] derives what a validator signs — attestations, aggregates, sync-committee
+//! messages and contributions, PTC votes, proposer preferences, blocks and their payload
+//! envelopes — from the store, and holds the pool a proposer fills its block from. It signs
+//! nothing: keys stay with the caller.
+//!
+//! # Gossip and data availability
+//!
+//! [`gossip`] is the specification's gossip validation, joined to the handlers above: its
+//! verdict is whether a message may be passed on. [`das`] is which data columns a node
+//! keeps, what a sidecar must satisfy — the KZG check is a third capability, [`das::Kzg`]
+//! — and when a block's blob data counts as available. The store does not ask that last
+//! question itself: the caller that holds the columns asks it before
+//! `on_execution_payload_envelope`.
 //!
 //! # What is deliberately absent
 //!
-//! - **Data availability.** `is_data_available` is taken as true; no column is fetched.
-//!   A validator on this module reports blob data as unavailable whenever a payload
-//!   commits to any, and must not be run on a network that carries blobs.
 //! - **Scale.** A state is hashed whole each slot and one is kept per unfinalized block.
 //!   That is exact and fits a devnet; a mainnet-sized registry needs tree caching and
 //!   structural sharing, which arrive with the storage port.
 
 pub mod block;
 pub mod config;
+pub mod das;
 pub mod epoch;
 pub mod fork_choice;
+pub mod gossip;
 pub mod helpers;
 pub mod validator;
 

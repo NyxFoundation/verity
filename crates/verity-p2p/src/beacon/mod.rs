@@ -19,28 +19,31 @@
 //! | Protocol ID | `/leanconsensus/req/{name}/1/ssz_snappy` | `/eth2/beacon_chain/req/{name}/{version}/ssz_snappy` |
 //! | Handshake | `Status` only | `Status`, then `Ping` and `MetaData` |
 //! | Block chunks | bare | prefixed with the chunk's fork digest |
-//! | Gossip relay | forwarded unvalidated | **not forwarded** (see below) |
+//! | Gossip relay | forwarded unvalidated | forwarded on the caller's verdict (see below) |
 //!
-//! # Nothing is relayed, deliberately
+//! # Relay follows validation
 //!
-//! Gossipsub forwards a message once the application accepts it. Accepting means the
-//! message passed the specification's gossip validation, and the node behind this wire
-//! runs the state transition and fork choice on what it receives, not the per-topic
-//! gossip rules (first-seen, timing windows, the IGNORE/REJECT split). So every received
-//! message is reported as *ignored*: it is delivered to the caller and goes no further.
-//! A node that relayed what it has not gossip-validated would be scored down by its peers
-//! for the invalid messages it carried, and would deserve it.
+//! Gossipsub forwards a message once the application accepts it, and accepting means the
+//! message passed the specification's gossip validation. That validation needs the chain,
+//! which this crate does not have: a received message leaves as [`BeaconEvent::Gossip`]
+//! with its message ID, and is held until the caller reports a verdict
+//! ([`BeaconHandle::report`]). A node that relayed what it has not validated would be
+//! scored down by its peers for the invalid messages it carried, and would deserve it.
 //!
-//! What the node originates is another matter: a validator's own block, payload envelope
-//! and votes are published ([`BeaconHandle::publish`]), on the attestation and
-//! sync-committee subnets as well as the global topics.
+//! The verdict is accept or ignore. The specification's third, `REJECT`, differs from
+//! ignoring only in scoring the sender down, and no peer scoring is configured here — a
+//! peer that sends invalid messages is not forwarded and not penalized.
+//!
+//! What the node originates is published ([`BeaconHandle::publish`]), on the subnets as
+//! well as the global topics.
 //!
 //! # What is not here yet
 //!
-//! Discovery (peers are dialed by multiaddr, so a subnet with no subscribed peer among
-//! them cannot be published to), serving blocks, the by-root protocols, subscribing to
-//! attestation subnets, and data-column sidecars. Each is named so its absence is a
-//! decision rather than an oversight.
+//! Peer discovery lives beside this wire, not in it (the caller dials what it finds).
+//! Peer scoring is absent, and so is any limit on how often a peer may ask: both are
+//! named so their absence is a decision rather than an oversight. The by-root protocols
+//! for blocks and payload envelopes are answered and never asked — a node that misses a
+//! block re-syncs by range.
 //!
 //! # Source
 //!
@@ -58,11 +61,13 @@ use std::time::Duration;
 use libp2p::{Multiaddr, identity::Keypair};
 use verity_types::gloas::ForkDigest;
 
+pub use libp2p::gossipsub::MessageId;
 pub use messages::{
-    BlocksByRangeRequest, Chunk, EnvelopesByRangeRequest, GOODBYE_CLIENT_SHUTDOWN,
-    GOODBYE_IRRELEVANT_NETWORK, MetaData, Protocol, Request, Response, Status,
+    BlocksByRangeRequest, Chunk, ColumnsByRangeRequest, ColumnsByRootIdentifier,
+    EnvelopesByRangeRequest, GOODBYE_CLIENT_SHUTDOWN, GOODBYE_IRRELEVANT_NETWORK, MetaData,
+    Protocol, Request, Response, Status,
 };
-pub use service::{BeaconEvent, BeaconEvents, BeaconHandle, spawn};
+pub use service::{BeaconEvent, BeaconEvents, BeaconHandle, StatusChannel, spawn};
 pub use topic::{GossipKind, GossipTopic};
 
 /// Maximum number of blocks, or of payload envelopes, in one by-range request
@@ -72,6 +77,12 @@ pub const MAX_REQUEST_BLOCKS: u64 = 128;
 /// How long a gossip message ID is remembered: `SECONDS_PER_SLOT * SLOTS_PER_EPOCH * 2`
 /// at the mainnet values.
 pub const SEEN_TTL: Duration = Duration::from_secs(12 * 32 * 2);
+
+/// How long after a gossip message arrives a verdict on it is still worth reporting.
+/// Gossipsub holds a message awaiting validation only while it is in its message cache —
+/// `history_length` heartbeats, less the part of one already spent — and warns about a
+/// verdict for a message that has left it.
+pub const VERDICT_WINDOW: Duration = Duration::from_secs(3);
 
 /// Configuration for [`spawn`].
 pub struct BeaconConfig {
@@ -84,6 +95,9 @@ pub struct BeaconConfig {
     pub fork_digest: ForkDigest,
     /// Peers to dial at startup.
     pub peers: Vec<Multiaddr>,
+    /// The gossip channels to join: [`GossipKind::ALL`], and whichever subnets the node
+    /// serves.
+    pub topics: Vec<GossipKind>,
     /// What the node answers a `MetaData` request with.
     pub metadata: MetaData,
     /// Capacity of the command channel into the network task.
@@ -101,6 +115,7 @@ impl BeaconConfig {
             listen,
             fork_digest,
             peers: Vec::new(),
+            topics: GossipKind::ALL.to_vec(),
             metadata: MetaData::default(),
             command_buffer: 64,
             event_buffer: 512,

@@ -11,9 +11,13 @@
 //!   chain, so it leaves as an event carrying its response channel.
 //! - **`Goodbye` is an event, not a request to answer.** The protocol has no response; the
 //!   channel is dropped and the reason is reported.
-//! - **Every gossip message is reported `Ignore`** once delivered, so nothing is forwarded
-//!   (`super`, "Nothing is relayed, deliberately"). What this node *originates* — a
-//!   validator's own block, envelope and votes — goes out through [`BeaconHandle::publish`].
+//! - **A gossip message is forwarded on the caller's verdict.** It leaves as an event
+//!   carrying its message ID and is held until [`BeaconHandle::report`] says whether it
+//!   passed validation (`super`, "Relay follows validation"). One that cannot be delivered
+//!   — a full event queue — is reported ignored here. What this node *originates* goes out
+//!   through [`BeaconHandle::publish`].
+//! - **Data-column requests are events too**, answered through [`BeaconHandle::respond`]:
+//!   the columns are the chain's to give.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,7 +25,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures::StreamExt;
-use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance};
+use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance, MessageId};
 use libp2p::request_response::{self, OutboundRequestId};
 use libp2p::swarm::SwarmEvent;
 use libp2p::{Multiaddr, PeerId, Swarm, SwarmBuilder, identify, noise, tcp, yamux};
@@ -40,7 +44,7 @@ use crate::service::{
 };
 use crate::wire::snappy::{compress_block, decompress_block};
 
-/// The channel a `Status` request is answered on.
+/// The channel an inbound request is answered on.
 pub type StatusChannel = request_response::ResponseChannel<Response>;
 
 /// The event stream [`spawn`] returns.
@@ -99,13 +103,26 @@ pub enum BeaconEvent {
         /// Where the answer goes.
         channel: StatusChannel,
     },
+    /// The peer asks for blocks, payload envelopes or data-column sidecars, by range or
+    /// by root, and awaits `Response::Chunks`.
+    DataRequest {
+        /// The peer.
+        peer: PeerId,
+        /// What it asks for.
+        request: Request,
+        /// Where the answer goes.
+        channel: StatusChannel,
+    },
     /// A gossip message on a subscribed topic of this fork: uncompressed SSZ, undecoded
-    /// and unvalidated.
+    /// and unvalidated. It is forwarded to no one until [`BeaconHandle::report`] is called
+    /// with `id` and `source`.
     Gossip {
         /// The channel it arrived on.
         kind: GossipKind,
         /// The peer that forwarded it.
         source: PeerId,
+        /// The message ID, which the verdict is reported under.
+        id: MessageId,
         /// The payload.
         payload: Vec<u8>,
     },
@@ -121,9 +138,14 @@ enum Command {
         request: Request,
         reply: oneshot::Sender<Result<Response, RequestError>>,
     },
-    RespondStatus {
+    Respond {
         channel: StatusChannel,
-        status: Status,
+        response: Response,
+    },
+    Report {
+        id: MessageId,
+        source: PeerId,
+        accept: bool,
     },
     Publish {
         kind: GossipKind,
@@ -184,11 +206,31 @@ impl BeaconHandle {
         channel: StatusChannel,
         status: Status,
     ) -> Result<(), CommandError> {
-        self.send(Command::RespondStatus { channel, status }).await
+        self.respond(channel, Response::Status(status)).await
+    }
+
+    /// Answers an inbound request.
+    pub async fn respond(
+        &self,
+        channel: StatusChannel,
+        response: Response,
+    ) -> Result<(), CommandError> {
+        self.send(Command::Respond { channel, response }).await
+    }
+
+    /// Reports the verdict on a gossip message: `accept` forwards it to the mesh, anything
+    /// else drops it here. No peer is scored either way.
+    pub async fn report(
+        &self,
+        id: MessageId,
+        source: PeerId,
+        accept: bool,
+    ) -> Result<(), CommandError> {
+        self.send(Command::Report { id, source, accept }).await
     }
 
     /// Publishes uncompressed SSZ bytes this node originated on a gossip channel of its
-    /// fork. A subnet the node is not subscribed to is reached through the peers that are.
+    /// fork. A subnet the node has not joined is reached through the peers that have.
     pub async fn publish(&self, kind: GossipKind, payload: Vec<u8>) -> Result<(), PublishError> {
         let (reply, response) = oneshot::channel();
         self.commands
@@ -236,7 +278,7 @@ pub async fn spawn(
             .listen_on(address.clone())
             .map_err(|e| BuildError::Listen(format!("{address}: {e}")))?;
     }
-    for kind in GossipKind::ALL {
+    for kind in config.topics.iter().copied() {
         let topic = GossipTopic::new(kind, config.fork_digest);
         swarm
             .behaviour_mut()
@@ -383,15 +425,24 @@ impl Service {
                     Protocol::BlocksByRange => {
                         behaviour.blocks_by_range.send_request(&peer, request)
                     }
+                    Protocol::BlocksByRoot => behaviour.blocks_by_root.send_request(&peer, request),
                     Protocol::EnvelopesByRange => {
                         behaviour.envelopes_by_range.send_request(&peer, request)
+                    }
+                    Protocol::EnvelopesByRoot => {
+                        behaviour.envelopes_by_root.send_request(&peer, request)
+                    }
+                    Protocol::ColumnsByRange => {
+                        behaviour.columns_by_range.send_request(&peer, request)
+                    }
+                    Protocol::ColumnsByRoot => {
+                        behaviour.columns_by_root.send_request(&peer, request)
                     }
                 };
                 self.pending.insert((protocol, id), reply);
             }
-            Command::RespondStatus { channel, status } => {
-                self.respond(channel, Response::Status(status));
-            }
+            Command::Respond { channel, response } => self.respond(channel, response),
+            Command::Report { id, source, accept } => self.report(&id, &source, accept),
             Command::Publish {
                 kind,
                 payload,
@@ -416,6 +467,27 @@ impl Service {
             .publish(IdentTopic::new(topic.to_string()), compress_block(payload))
             .map(|_| ())
             .map_err(PublishError::from)
+    }
+
+    /// Tells gossipsub what became of a message it is holding.
+    fn report(&mut self, id: &MessageId, source: &PeerId, accept: bool) {
+        let acceptance = if accept {
+            MessageAcceptance::Accept
+        } else {
+            MessageAcceptance::Ignore
+        };
+        // `false` is a verdict that came after the message left the cache: nothing is
+        // forwarded then, whatever the verdict was.
+        let held = self
+            .swarm
+            .behaviour_mut()
+            .gossipsub
+            .report_message_validation_result(id, source, acceptance);
+        if accept && held {
+            self.counters
+                .gossip_forwarded
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Sends a response. A response channel is a one-shot sender to the stream that
@@ -503,16 +575,10 @@ impl Service {
                 message_id,
                 message,
             })) => {
-                self.handle_gossip(propagation_source, &message);
-                // Delivered above, never forwarded: this node cannot validate.
-                self.swarm
-                    .behaviour_mut()
-                    .gossipsub
-                    .report_message_validation_result(
-                        &message_id,
-                        &propagation_source,
-                        MessageAcceptance::Ignore,
-                    );
+                // A message that reached the caller is the caller's to judge.
+                if !self.handle_gossip(propagation_source, &message_id, &message) {
+                    self.report(&message_id, &propagation_source, false);
+                }
             }
             SwarmEvent::Behaviour(BehaviourEvent::Status(event)) => {
                 self.handle_reqresp(Protocol::Status, event);
@@ -529,8 +595,20 @@ impl Service {
             SwarmEvent::Behaviour(BehaviourEvent::BlocksByRange(event)) => {
                 self.handle_reqresp(Protocol::BlocksByRange, event);
             }
+            SwarmEvent::Behaviour(BehaviourEvent::BlocksByRoot(event)) => {
+                self.handle_reqresp(Protocol::BlocksByRoot, event);
+            }
             SwarmEvent::Behaviour(BehaviourEvent::EnvelopesByRange(event)) => {
                 self.handle_reqresp(Protocol::EnvelopesByRange, event);
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::EnvelopesByRoot(event)) => {
+                self.handle_reqresp(Protocol::EnvelopesByRoot, event);
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::ColumnsByRange(event)) => {
+                self.handle_reqresp(Protocol::ColumnsByRange, event);
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::ColumnsByRoot(event)) => {
+                self.handle_reqresp(Protocol::ColumnsByRoot, event);
             }
             // Gossipsub's subscription bookkeeping, identify's other events, dial
             // progress, and non-fatal listener errors after startup oblige nothing.
@@ -539,25 +617,34 @@ impl Service {
         Ok(())
     }
 
-    fn handle_gossip(&mut self, source: PeerId, message: &gossipsub::Message) {
+    /// Hands a gossip message to the caller; `false` when it went nowhere.
+    fn handle_gossip(
+        &mut self,
+        source: PeerId,
+        id: &MessageId,
+        message: &gossipsub::Message,
+    ) -> bool {
         let topic = GossipTopic::parse(message.topic.as_str())
             .filter(|topic| topic.fork_digest == self.fork_digest);
         let Some(topic) = topic else {
             self.counters.gossip_invalid.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         };
         let Ok(payload) = decompress_block(&message.data, MAX_PAYLOAD_SIZE) else {
             self.counters.gossip_invalid.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         };
         let event = BeaconEvent::Gossip {
             kind: topic.kind,
             source,
+            id: id.clone(),
             payload,
         };
         if self.events.try_send(event).is_err() {
             self.counters.gossip_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
+        true
     }
 
     fn handle_reqresp(
@@ -615,10 +702,18 @@ impl Service {
             }),
             // No response exists for a goodbye; dropping the channel closes the stream.
             Request::Goodbye(reason) => self.emit_control(BeaconEvent::Goodbye { peer, reason }),
-            // Registered outbound-only, so a peer cannot open these streams; the arms
-            // exist because the match is exhaustive, and dropping the channel is the
-            // refusal.
-            Request::BlocksByRange(_) | Request::EnvelopesByRange(_) => {}
+            request @ (Request::BlocksByRange(_)
+            | Request::BlocksByRoot(_)
+            | Request::EnvelopesByRange(_)
+            | Request::EnvelopesByRoot(_)
+            | Request::ColumnsByRange(_)
+            | Request::ColumnsByRoot(_)) => {
+                self.emit(BeaconEvent::DataRequest {
+                    peer,
+                    request,
+                    channel,
+                });
+            }
         }
     }
 

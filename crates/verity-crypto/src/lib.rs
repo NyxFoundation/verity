@@ -43,6 +43,7 @@ pub mod containers;
 pub mod error;
 pub mod key;
 pub mod keystore;
+pub mod kzg;
 pub mod scheme;
 pub mod signature;
 

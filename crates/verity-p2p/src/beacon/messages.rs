@@ -1,10 +1,11 @@
 //! The req/resp envelope types: protocol IDs, request containers, and response shapes.
 //!
 //! Containers transcribe `specs/phase0/p2p-interface.md` as amended by Fulu (`Status` v2,
-//! `MetaData` v3) and Gloas (the payload-envelope protocols), field for field.
+//! `MetaData` v3, the data-column protocols) and Gloas (the payload-envelope protocols),
+//! field for field.
 
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
-use libssz_types::SszBitvector;
+use libssz_types::{SszBitvector, SszList};
 use verity_types::gloas::{Epoch, ForkDigest};
 use verity_types::{Bytes32, Slot};
 
@@ -32,8 +33,16 @@ pub enum Protocol {
     MetaData,
     /// Blocks by slot range, version 2 (fork-digest context per chunk).
     BlocksByRange,
+    /// Blocks by root, version 2.
+    BlocksByRoot,
     /// Execution payload envelopes by slot range (Gloas).
     EnvelopesByRange,
+    /// Execution payload envelopes by the root of their block (Gloas).
+    EnvelopesByRoot,
+    /// Data-column sidecars by slot range and column (Fulu).
+    ColumnsByRange,
+    /// Data-column sidecars by block root and column (Fulu).
+    ColumnsByRoot,
 }
 
 impl AsRef<str> for Protocol {
@@ -44,8 +53,18 @@ impl AsRef<str> for Protocol {
             Self::Ping => "/eth2/beacon_chain/req/ping/1/ssz_snappy",
             Self::MetaData => "/eth2/beacon_chain/req/metadata/3/ssz_snappy",
             Self::BlocksByRange => "/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy",
+            Self::BlocksByRoot => "/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy",
             Self::EnvelopesByRange => {
                 "/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy"
+            }
+            Self::EnvelopesByRoot => {
+                "/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy"
+            }
+            Self::ColumnsByRange => {
+                "/eth2/beacon_chain/req/data_column_sidecars_by_range/1/ssz_snappy"
+            }
+            Self::ColumnsByRoot => {
+                "/eth2/beacon_chain/req/data_column_sidecars_by_root/1/ssz_snappy"
             }
         }
     }
@@ -82,15 +101,10 @@ pub struct MetaData {
 }
 
 impl Default for MetaData {
-    /// A node on no subnets, advertising the smallest custody the protocol admits.
-    ///
-    /// The custody count is the one field here that overstates. This node stores no data
-    /// columns, and zero would say so — but `CUSTODY_REQUIREMENT` is a floor every node
-    /// MUST meet, the field has no encoding for "none", and Lighthouse answers a count
-    /// below it with a `Goodbye` and a ban. The floor is therefore advertised, and the gap
-    /// is closed from the other side: the data-column protocols are not registered, so a
-    /// peer that asks for a column is told "unsupported protocol" at once rather than
-    /// being promised data and timing out. This goes away when columns are stored.
+    /// A node on no subnets, advertising the smallest custody the protocol admits:
+    /// `CUSTODY_REQUIREMENT` is a floor every node MUST meet, and Lighthouse answers a
+    /// count below it with a `Goodbye` and a ban. What a node really joins and keeps is
+    /// for its caller to say.
     fn default() -> Self {
         Self {
             seq_number: 0,
@@ -121,6 +135,37 @@ pub struct EnvelopesByRangeRequest {
     pub count: u64,
 }
 
+/// The most roots a `BeaconBlocksByRoot` or `ExecutionPayloadEnvelopesByRoot` request may
+/// name (`MAX_REQUEST_BLOCKS_DENEB`, `MAX_REQUEST_PAYLOADS`: the same number).
+pub const MAX_REQUEST_ROOTS: usize = 128;
+
+/// The most columns one request may name (`NUMBER_OF_COLUMNS`).
+pub const MAX_COLUMNS: usize = 128;
+
+/// Request for the sidecars of `columns` of the blocks in `[start_slot, start_slot + count)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct ColumnsByRangeRequest {
+    /// First slot of the range.
+    pub start_slot: Slot,
+    /// Number of slots covered.
+    pub count: u64,
+    /// The columns asked for.
+    pub columns: SszList<u64, MAX_COLUMNS>,
+}
+
+/// `DataColumnsByRootIdentifier`: columns of one block.
+#[derive(Debug, Clone, Default, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct ColumnsByRootIdentifier {
+    /// The block.
+    pub block_root: Bytes32,
+    /// The columns asked for.
+    pub columns: SszList<u64, MAX_COLUMNS>,
+}
+
+/// The most blocks a `DataColumnSidecarsByRoot` request may name
+/// (`MAX_REQUEST_BLOCKS_DENEB`).
+pub const MAX_COLUMN_BLOCKS: usize = 128;
+
 /// An outbound or inbound request, tagged by protocol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -134,8 +179,16 @@ pub enum Request {
     MetaData,
     /// Blocks by range.
     BlocksByRange(BlocksByRangeRequest),
+    /// Blocks by root. The request is the list itself.
+    BlocksByRoot(SszList<Bytes32, MAX_REQUEST_ROOTS>),
     /// Payload envelopes by range.
     EnvelopesByRange(EnvelopesByRangeRequest),
+    /// Payload envelopes by the root of their block (`ExecutionPayloadEnvelopeRoots`).
+    EnvelopesByRoot(SszList<Bytes32, MAX_REQUEST_ROOTS>),
+    /// Data-column sidecars by range.
+    ColumnsByRange(ColumnsByRangeRequest),
+    /// Data-column sidecars by root. The request is the list itself.
+    ColumnsByRoot(SszList<ColumnsByRootIdentifier, MAX_COLUMN_BLOCKS>),
 }
 
 impl Request {
@@ -148,12 +201,16 @@ impl Request {
             Self::Ping(_) => Protocol::Ping,
             Self::MetaData => Protocol::MetaData,
             Self::BlocksByRange(_) => Protocol::BlocksByRange,
+            Self::BlocksByRoot(_) => Protocol::BlocksByRoot,
             Self::EnvelopesByRange(_) => Protocol::EnvelopesByRange,
+            Self::EnvelopesByRoot(_) => Protocol::EnvelopesByRoot,
+            Self::ColumnsByRange(_) => Protocol::ColumnsByRange,
+            Self::ColumnsByRoot(_) => Protocol::ColumnsByRoot,
         }
     }
 }
 
-/// One chunk of a by-range response: raw SSZ, and the digest of the fork that types it.
+/// One chunk of a by-range or by-root response: raw SSZ, and the digest of the fork that types it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     /// The chunk's context bytes. The payload's SSZ type is the one that fork defines.
@@ -171,7 +228,7 @@ pub enum Response {
     Pong(u64),
     /// The responder's `MetaData`.
     MetaData(MetaData),
-    /// Chunks answering a by-range request, in the order sent. Possibly empty.
+    /// Chunks answering a by-range or by-root request, in the order sent. Possibly empty.
     Chunks(Vec<Chunk>),
     /// What a `Goodbye` is answered with: nothing.
     None,

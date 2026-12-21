@@ -1,0 +1,771 @@
+//! Gossip validation: what must hold before a message heard on a topic is passed on.
+//!
+//! Transcribed from the `validate_*_gossip` functions of `ethereum/consensus-specs` at
+//! `v1.7.0-beta.5` — `specs/gloas/p2p-interface.md`, and `specs/altair/p2p-interface.md`
+//! for the two sync-committee topics. Each function here is one topic's validation
+//! *together with* the handler the message is for: the vote is counted and pooled, the
+//! preferences and the bid are remembered. `Ok` means the message may be forwarded.
+//!
+//! # One verdict, not two
+//!
+//! The specification separates `IGNORE` from `REJECT`; the difference is whether the
+//! forwarding peer is scored down. This node scores no peer, so the two collapse: an
+//! [`Invalid`] is "do not forward", whichever it was. [`SEEN`] and [`UNJUDGED`] are the two
+//! refusals a caller may want to tell from a fault, and are named for that.
+//!
+//! # What is counted before it is validated for relay
+//!
+//! An aggregate's votes are valid votes whoever aggregated them, so they reach fork choice
+//! and the pool as soon as *their* signature verifies; the aggregator's selection proof
+//! and outer signature are checked after, and decide only whether the message goes on.
+//!
+//! # State
+//!
+//! Committees and keys are read from the state of the block a message names, where the
+//! specification reads the head's. The two agree whenever the block and the head share a
+//! shuffling, and a message for which they do not is refused rather than misjudged
+//! (`Store::on_attestation`).
+//!
+//! Blocks, payload envelopes and PTC messages are validated by the fork-choice handlers
+//! themselves — a block is relayed once its whole transition held — and only their
+//! first-seen rules live here ([`Seen::first_block`], [`Seen::first_ptc_vote`]).
+
+use std::collections::{HashMap, HashSet};
+
+use libssz_types::SszBitvector;
+use verity_types::gloas::{
+    Epoch, ProposerPreferences, SignedAggregateAndProof, SignedContributionAndProof,
+    SignedExecutionPayloadBid, SignedProposerPreferences, SingleAttestation,
+    SyncAggregatorSelectionData, SyncCommitteeContribution, SyncCommitteeMessage,
+};
+use verity_types::{Bytes32, Slot};
+
+use super::helpers::{self, Committees, MIN_SEED_LOOKAHEAD, SLOTS_PER_EPOCH, at};
+use super::validator::{
+    AttesterDuty, Pool, SYNC_COMMITTEE_SUBNET_COUNT, SYNC_SUBCOMMITTEE_SIZE, Signing,
+    attestation_subnet, is_aggregator, is_sync_committee_aggregator, proposer_at, single_vote,
+    sync_committee_at, verify_contribution,
+};
+use super::{Bls, ChainConfig, Invalid, Store, ensure, process_slots};
+
+/// The message, or one that supersedes it, was already seen: nothing is wrong with it.
+pub const SEEN: Invalid = Invalid("already seen");
+/// A payload — or a vote that it is present — was taken, but no execution engine has
+/// judged the payload valid, so it is not vouched for to others.
+pub const UNJUDGED: Invalid = Invalid("the payload has not been judged by an engine");
+
+/// `ETH_TO_GWEI`.
+const ETH_TO_GWEI: u64 = 1_000_000_000;
+/// How long a first-seen record is kept, in slots: an attestation is gossiped for two
+/// epochs at most, and nothing else for longer.
+const RETENTION: u64 = 2 * SLOTS_PER_EPOCH;
+
+/// `Seen`: what the first-seen rules remember, and the two things bids are checked
+/// against — the proposers' preferences and the best bid so far.
+#[derive(Debug, Default)]
+pub struct Seen {
+    proposers: HashSet<(Slot, u64)>,
+    aggregators: HashSet<(Epoch, u64)>,
+    attesters: HashSet<(Epoch, u64)>,
+    sync_messages: HashSet<(Slot, u64, u8)>,
+    sync_aggregators: HashSet<(Slot, u64, u64)>,
+    ptc_voters: HashSet<(Slot, u64)>,
+    preferences: HashMap<(Slot, Bytes32), ProposerPreferences>,
+    bid_counts: HashMap<(Slot, Bytes32, Bytes32, u64), u64>,
+    /// The highest-value valid bid per slot, parent execution block and parent block.
+    bids: HashMap<(Slot, Bytes32, Bytes32), SignedExecutionPayloadBid>,
+}
+
+impl Seen {
+    /// Records a valid block of `proposer` at `slot`; `false` when one was recorded
+    /// before, which is the second of an equivocation and is not forwarded.
+    pub fn first_block(&mut self, slot: Slot, proposer: u64) -> bool {
+        self.proposers.insert((slot, proposer))
+    }
+
+    /// Whether a valid block of `proposer` at `slot` was recorded.
+    #[must_use]
+    pub fn has_block(&self, slot: Slot, proposer: u64) -> bool {
+        self.proposers.contains(&(slot, proposer))
+    }
+
+    /// Records a valid PTC message of `validator` for `slot`; `false` for a second one.
+    pub fn first_ptc_vote(&mut self, slot: Slot, validator: u64) -> bool {
+        self.ptc_voters.insert((slot, validator))
+    }
+
+    /// Whether a valid PTC message of `validator` for `slot` was recorded.
+    #[must_use]
+    pub fn has_ptc_vote(&self, slot: Slot, validator: u64) -> bool {
+        self.ptc_voters.contains(&(slot, validator))
+    }
+
+    /// The best bid heard for a block at `slot` on `parent_root` whose payload builds on
+    /// `parent_block_hash`: what a proposer weighs against its own payload.
+    #[must_use]
+    pub fn bid(
+        &self,
+        slot: Slot,
+        parent_root: &Bytes32,
+        parent_block_hash: &Bytes32,
+    ) -> Option<&SignedExecutionPayloadBid> {
+        self.bids.get(&(slot, *parent_block_hash, *parent_root))
+    }
+
+    /// Forgets what no message still on the wire can collide with.
+    pub fn prune(&mut self, current_slot: Slot) {
+        let slot_kept = |slot: &Slot| slot.0 + RETENTION >= current_slot.0;
+        let epoch_kept = |epoch: &Epoch| epoch + 2 >= helpers::epoch_at(current_slot);
+        self.proposers.retain(|(slot, _)| slot_kept(slot));
+        self.aggregators.retain(|(epoch, _)| epoch_kept(epoch));
+        self.attesters.retain(|(epoch, _)| epoch_kept(epoch));
+        self.sync_messages.retain(|(slot, _, _)| slot_kept(slot));
+        self.sync_aggregators.retain(|(slot, _, _)| slot_kept(slot));
+        self.ptc_voters.retain(|(slot, _)| slot_kept(slot));
+        // Preferences and bids are for slots still to come.
+        self.preferences
+            .retain(|(slot, _), _| *slot >= current_slot);
+        self.bid_counts
+            .retain(|(slot, _, _, _), _| *slot >= current_slot);
+        self.bids.retain(|(slot, _, _), _| *slot >= current_slot);
+    }
+}
+
+/// `verify_attestation_payload_status`, the part fork choice does not ask: a vote that the
+/// payload is present is passed on only once an engine judged that payload valid.
+fn payload_vote_is_judged(store: &Store, index: u64, block_root: &Bytes32) -> Result<(), Invalid> {
+    if index == 1 && !store.is_payload_judged(block_root) {
+        return Err(UNJUDGED);
+    }
+    Ok(())
+}
+
+/// `validate_beacon_aggregate_and_proof_gossip`, with `on_attestation` for its aggregate.
+///
+/// # Errors
+///
+/// [`SEEN`], or the [`Invalid`] naming the check that failed.
+pub fn on_aggregate_and_proof(
+    bls: &impl Bls,
+    store: &mut Store,
+    pool: &mut Pool,
+    seen: &mut Seen,
+    signed: &SignedAggregateAndProof,
+) -> Result<(), Invalid> {
+    let message = &signed.message;
+    let aggregate = &message.aggregate;
+    let data = &aggregate.data;
+    let aggregator = message.aggregator_index.0;
+    let mut named = (0..helpers::MAX_COMMITTEES_PER_SLOT)
+        .filter(|index| aggregate.committee_bits.get(at(*index)) == Some(true));
+    let (Some(committee_index), None) = (named.next(), named.next()) else {
+        return Err(Invalid("the aggregate does not name exactly one committee"));
+    };
+    if pool.covers(aggregate, committee_index)
+        || seen.aggregators.contains(&(data.target.epoch, aggregator))
+    {
+        return Err(SEEN);
+    }
+
+    // The votes: placed in the store, for the current or previous epoch, of a committee
+    // that exists with bits of its length, at least one voter, and a valid signature.
+    store.on_attestation(bls, aggregate)?;
+    pool.insert_attestation(bls, aggregate.clone());
+
+    // The aggregator: selected, of the committee, and the signer of both proofs.
+    let state = store
+        .state(&data.beacon_block_root)
+        .ok_or(Invalid("the attested block is unknown"))?;
+    let committees = Committees::new(state, data.target.epoch);
+    let committee = committees.committee(data.slot, committee_index);
+    ensure!(
+        is_aggregator(committee.len(), &message.selection_proof),
+        "the selection proof does not select an aggregator"
+    );
+    ensure!(
+        committee.contains(&aggregator),
+        "the aggregator is not in the committee"
+    );
+    let pubkey = helpers::validator(state, aggregator)?.pubkey;
+    let signing = Signing::of(state);
+    ensure!(
+        bls.verify(
+            &pubkey,
+            &signing.root(
+                helpers::DOMAIN_SELECTION_PROOF,
+                data.target.epoch,
+                &data.slot.0
+            ),
+            &message.selection_proof
+        ),
+        "the selection proof's signature is invalid"
+    );
+    ensure!(
+        bls.verify(
+            &pubkey,
+            &signing.root(
+                helpers::DOMAIN_AGGREGATE_AND_PROOF,
+                data.target.epoch,
+                message
+            ),
+            &signed.signature
+        ),
+        "the aggregator's signature is invalid"
+    );
+    payload_vote_is_judged(store, data.index, &data.beacon_block_root)?;
+    seen.aggregators.insert((data.target.epoch, aggregator));
+    Ok(())
+}
+
+/// `validate_beacon_attestation_gossip`, with `on_attestation` for the vote. The vote
+/// enters the store and the pool as a one-voter aggregate.
+///
+/// # Errors
+///
+/// [`SEEN`], or the [`Invalid`] naming the check that failed.
+pub fn on_single_attestation(
+    bls: &impl Bls,
+    store: &mut Store,
+    pool: &mut Pool,
+    seen: &mut Seen,
+    single: &SingleAttestation,
+    subnet: u8,
+) -> Result<(), Invalid> {
+    let data = &single.data;
+    let attester = single.attester_index.0;
+    let key = (data.target.epoch, attester);
+    if seen.attesters.contains(&key) {
+        return Err(SEEN);
+    }
+    let state = store
+        .state(&data.beacon_block_root)
+        .ok_or(Invalid("the attested block is unknown"))?;
+    ensure!(
+        helpers::current_epoch(state) + 1 >= data.target.epoch,
+        "the attested block is too old to give its target's committees"
+    );
+    let committees = Committees::new(state, data.target.epoch);
+    ensure!(
+        single.committee_index < committees.per_slot,
+        "the attestation names a committee that does not exist"
+    );
+    ensure!(
+        subnet == attestation_subnet(committees.per_slot, data.slot, single.committee_index),
+        "the attestation is on the wrong subnet"
+    );
+    let committee = committees.committee(data.slot, single.committee_index);
+    let position = committee
+        .iter()
+        .position(|member| *member == attester)
+        .ok_or(Invalid("the attester is not in the committee"))?;
+    let duty = AttesterDuty {
+        validator_index: attester,
+        committee_index: single.committee_index,
+        position,
+        committee_len: committee.len(),
+        subnet,
+    };
+    let attestation = single_vote(&duty, *data, single.signature);
+    store.on_attestation(bls, &attestation)?;
+    pool.insert_attestation(bls, attestation);
+    payload_vote_is_judged(store, data.index, &data.beacon_block_root)?;
+    seen.attesters.insert(key);
+    Ok(())
+}
+
+/// `validate_sync_committee_message_gossip`. The message enters the pool as a contribution
+/// of one member — with every seat that member holds in the subcommittee, and its
+/// signature once per seat, which is what the block's aggregate is verified against.
+///
+/// `head_root` names the state the committee and the key are read from: the caller's
+/// head, which it knows without the store computing it again for every message.
+///
+/// # Errors
+///
+/// [`SEEN`], or the [`Invalid`] naming the check that failed.
+pub fn on_sync_message(
+    bls: &impl Bls,
+    store: &Store,
+    pool: &mut Pool,
+    seen: &mut Seen,
+    message: &SyncCommitteeMessage,
+    subnet: u8,
+    head_root: &Bytes32,
+) -> Result<(), Invalid> {
+    ensure!(
+        message.slot == store.current_slot(),
+        "the sync message is not for the current slot"
+    );
+    let validator = message.validator_index.0;
+    let key = (message.slot, validator, subnet);
+    if seen.sync_messages.contains(&key) {
+        return Err(SEEN);
+    }
+    let subcommittee = usize::from(subnet);
+    ensure!(
+        subcommittee < SYNC_COMMITTEE_SUBNET_COUNT,
+        "the sync subnet does not exist"
+    );
+    let state = store
+        .state(head_root)
+        .ok_or(Invalid("the head is not in the store"))?;
+    let pubkey = helpers::validator(state, validator)?.pubkey;
+    let committee = sync_committee_at(state, message.slot);
+    let mut aggregation_bits = SszBitvector::new();
+    let mut seats = 0usize;
+    for position in 0..SYNC_SUBCOMMITTEE_SIZE {
+        if committee.pubkeys[subcommittee * SYNC_SUBCOMMITTEE_SIZE + position] == pubkey {
+            let _ = aggregation_bits.set(position, true);
+            seats += 1;
+        }
+    }
+    ensure!(
+        seats > 0,
+        "the validator is not in the subnet's subcommittee"
+    );
+    let root = Signing::of(state).root(
+        helpers::DOMAIN_SYNC_COMMITTEE,
+        helpers::epoch_at(message.slot),
+        &message.beacon_block_root,
+    );
+    ensure!(
+        bls.verify(&pubkey, &root, &message.signature),
+        "the sync message's signature is invalid"
+    );
+    let signature = bls
+        .aggregate_signatures(&vec![message.signature; seats])
+        .ok_or(Invalid("the sync message's signature is malformed"))?;
+    pool.insert_contribution(
+        bls,
+        SyncCommitteeContribution {
+            slot: message.slot,
+            beacon_block_root: message.beacon_block_root,
+            subcommittee_index: u64::from(subnet),
+            aggregation_bits,
+            signature,
+        },
+    );
+    seen.sync_messages.insert(key);
+    Ok(())
+}
+
+/// `validate_sync_committee_contribution_and_proof_gossip`. As with an aggregate, the
+/// members' signatures are verified and pooled first, the aggregator's after.
+///
+/// # Errors
+///
+/// [`SEEN`], or the [`Invalid`] naming the check that failed.
+pub fn on_contribution_and_proof(
+    bls: &impl Bls,
+    store: &Store,
+    pool: &mut Pool,
+    seen: &mut Seen,
+    signed: &SignedContributionAndProof,
+) -> Result<(), Invalid> {
+    let message = &signed.message;
+    let contribution = &message.contribution;
+    let aggregator = message.aggregator_index.0;
+    ensure!(
+        contribution.slot == store.current_slot(),
+        "the contribution is not for the current slot"
+    );
+    let subcommittee = at(contribution.subcommittee_index);
+    ensure!(
+        subcommittee < SYNC_COMMITTEE_SUBNET_COUNT,
+        "the contribution names a subcommittee that does not exist"
+    );
+    ensure!(
+        contribution.aggregation_bits.count_ones() > 0,
+        "the contribution has no participant"
+    );
+    let key = (
+        contribution.slot,
+        aggregator,
+        contribution.subcommittee_index,
+    );
+    let covered = pool
+        .contribution(
+            contribution.slot,
+            &contribution.beacon_block_root,
+            subcommittee,
+        )
+        .is_some_and(|held| {
+            (0..SYNC_SUBCOMMITTEE_SIZE).all(|position| {
+                held.aggregation_bits.get(position) == Some(true)
+                    || contribution.aggregation_bits.get(position) != Some(true)
+            })
+        });
+    if covered || seen.sync_aggregators.contains(&key) {
+        return Err(SEEN);
+    }
+
+    verify_contribution(bls, store, contribution)?;
+    pool.insert_contribution(bls, contribution.clone());
+
+    ensure!(
+        is_sync_committee_aggregator(&message.selection_proof),
+        "the selection proof does not select an aggregator"
+    );
+    let state = store
+        .state(&contribution.beacon_block_root)
+        .ok_or(Invalid("the contribution's block is unknown"))?;
+    let pubkey = helpers::validator(state, aggregator)?.pubkey;
+    ensure!(
+        sync_committee_at(state, contribution.slot)
+            .pubkeys
+            .iter()
+            .skip(subcommittee * SYNC_SUBCOMMITTEE_SIZE)
+            .take(SYNC_SUBCOMMITTEE_SIZE)
+            .any(|member| *member == pubkey),
+        "the aggregator is not in the subcommittee"
+    );
+    let signing = Signing::of(state);
+    let epoch = helpers::epoch_at(contribution.slot);
+    let selection = SyncAggregatorSelectionData {
+        slot: contribution.slot,
+        subcommittee_index: contribution.subcommittee_index,
+    };
+    ensure!(
+        bls.verify(
+            &pubkey,
+            &signing.root(
+                helpers::DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF,
+                epoch,
+                &selection
+            ),
+            &message.selection_proof
+        ),
+        "the selection proof's signature is invalid"
+    );
+    ensure!(
+        bls.verify(
+            &pubkey,
+            &signing.root(helpers::DOMAIN_CONTRIBUTION_AND_PROOF, epoch, message),
+            &signed.signature
+        ),
+        "the aggregator's signature is invalid"
+    );
+    seen.sync_aggregators.insert(key);
+    Ok(())
+}
+
+/// `validate_proposer_preferences_gossip`. The preferences are remembered: a bid for that
+/// slot is measured against them.
+///
+/// # Errors
+///
+/// [`SEEN`], or the [`Invalid`] naming the check that failed.
+pub fn on_proposer_preferences(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    store: &Store,
+    seen: &mut Seen,
+    signed: &SignedProposerPreferences,
+) -> Result<(), Invalid> {
+    let preferences = &signed.message;
+    let key = (preferences.proposal_slot, preferences.dependent_root);
+    if seen.preferences.contains_key(&key) {
+        return Err(SEEN);
+    }
+    let epoch = helpers::epoch_at(preferences.proposal_slot);
+    ensure!(
+        epoch >= config.gloas_fork_epoch,
+        "the proposal slot is before Gloas"
+    );
+    ensure!(
+        preferences.proposal_slot > store.current_slot(),
+        "the proposal slot has started"
+    );
+    let lookahead_start = helpers::start_slot(epoch.saturating_sub(MIN_SEED_LOOKAHEAD));
+    ensure!(
+        lookahead_start <= store.current_slot(),
+        "the proposer of that slot is not known yet"
+    );
+    let dependent_slot = Slot(lookahead_start.0.saturating_sub(1));
+    let dependent = store
+        .state(&preferences.dependent_root)
+        .ok_or(Invalid("the dependent block is unknown"))?;
+    ensure!(
+        store
+            .slot_of(&preferences.dependent_root)
+            .is_some_and(|slot| slot <= dependent_slot),
+        "the dependent block is after the shuffling's dependent slot"
+    );
+    ensure!(
+        store.is_valid_dependent_root(&preferences.dependent_root, dependent_slot),
+        "the dependent block cannot be the shuffling's dependent block"
+    );
+    let advanced;
+    let state = if dependent.slot < lookahead_start {
+        let mut state = dependent.clone();
+        process_slots(config, bls, &mut state, lookahead_start)?;
+        advanced = state;
+        &advanced
+    } else {
+        dependent
+    };
+    ensure!(
+        proposer_at(state, preferences.proposal_slot) == Some(preferences.validator_index.0),
+        "the validator is not that slot's proposer"
+    );
+    let pubkey = helpers::validator(state, preferences.validator_index.0)?.pubkey;
+    ensure!(
+        bls.verify(
+            &pubkey,
+            &Signing::of(state).root(helpers::DOMAIN_PROPOSER_PREFERENCES, epoch, preferences),
+            &signed.signature
+        ),
+        "the preferences' signature is invalid"
+    );
+    seen.preferences.insert(key, *preferences);
+    Ok(())
+}
+
+/// `is_gas_limit_target_compatible`: whether `gas_limit` is where the EIP-1559 rule takes
+/// `parent_gas_limit` on its way to `target_gas_limit`.
+#[must_use]
+pub const fn is_gas_limit_target_compatible(
+    parent_gas_limit: u64,
+    gas_limit: u64,
+    target_gas_limit: u64,
+) -> bool {
+    let step = (parent_gas_limit / 1024).saturating_sub(1);
+    let min = parent_gas_limit - step;
+    let max = parent_gas_limit.saturating_add(step);
+    if target_gas_limit < min {
+        gas_limit == min
+    } else if target_gas_limit > max {
+        gas_limit == max
+    } else {
+        gas_limit == target_gas_limit
+    }
+}
+
+/// `validate_execution_payload_bid_gossip`. A bid that passes is the best heard for its
+/// slot and parent, and is kept for the proposer ([`Seen::bid`]).
+///
+/// `after_ptc_deadline` says the wall clock is past the payload-attestation deadline of the
+/// slot before the bid's: a bid sent earlier cannot know what it builds on.
+///
+/// # Errors
+///
+/// [`SEEN`] for a bid that does not outbid the best, or the [`Invalid`] naming the check
+/// that failed.
+pub fn on_bid(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    store: &Store,
+    seen: &mut Seen,
+    signed: &SignedExecutionPayloadBid,
+    after_ptc_deadline: bool,
+) -> Result<(), Invalid> {
+    let bid = &signed.message;
+    let best_key = (bid.slot, bid.parent_block_hash, bid.parent_block_root);
+    if seen
+        .bids
+        .get(&best_key)
+        .is_some_and(|best| bid.value <= best.message.value)
+    {
+        return Err(SEEN);
+    }
+    let current = store.current_slot();
+    ensure!(
+        bid.slot == current || bid.slot.0 == current.0 + 1,
+        "the bid is not for the current or the next slot"
+    );
+    ensure!(
+        after_ptc_deadline,
+        "the bid is ahead of the previous slot's payload attestations"
+    );
+    ensure!(
+        bid.execution_payment == 0,
+        "the bid's execution payment is not zero"
+    );
+    ensure!(
+        bid.block_hash != bid.parent_block_hash,
+        "the bid's block hash is its parent's"
+    );
+    let epoch = helpers::epoch_at(bid.slot);
+    ensure!(
+        bid.blob_kzg_commitments.len() as u64 <= config.max_blobs_per_block(epoch),
+        "the bid commits to too many blobs"
+    );
+    let parent = store
+        .state(&bid.parent_block_root)
+        .ok_or(Invalid("the bid's parent block is unknown"))?;
+    ensure!(
+        store
+            .slot_of(&bid.parent_block_root)
+            .is_some_and(|slot| bid.slot > slot),
+        "the bid is not for a slot after its parent's"
+    );
+    ensure!(
+        epoch <= helpers::current_epoch(parent) + MIN_SEED_LOOKAHEAD,
+        "the bid's slot is past its parent's proposer lookahead"
+    );
+    let dependent_root = store
+        .shuffling_dependent_root(bid.parent_block_root, epoch)
+        .ok_or(Invalid("the bid's shuffling is older than the store"))?;
+    let preferences = seen
+        .preferences
+        .get(&(bid.slot, dependent_root))
+        .ok_or(Invalid("the proposer's preferences have not been seen"))?;
+    ensure!(
+        bid.fee_recipient == preferences.fee_recipient,
+        "the bid's fee recipient is not the proposer's"
+    );
+    let parent_gas_limit = store
+        .gas_limit_of(bid.parent_block_root, &bid.parent_block_hash)
+        .ok_or(Invalid("the bid's parent payload is unknown"))?;
+    ensure!(
+        is_gas_limit_target_compatible(
+            parent_gas_limit,
+            bid.gas_limit,
+            preferences.target_gas_limit
+        ),
+        "the bid's gas limit does not follow the proposer's target"
+    );
+    ensure!(
+        store.is_bid_compatible_with_head(&bid.parent_block_root, &bid.parent_block_hash, bid.slot),
+        "the bid does not build on the head"
+    );
+    ensure!(
+        bid.prev_randao == helpers::randao_mix(parent, helpers::current_epoch(parent)),
+        "the bid's randao is not its parent state's"
+    );
+
+    let mut state = parent.clone();
+    process_slots(config, bls, &mut state, bid.slot)?;
+    let builder = state
+        .builders
+        .get(at(bid.builder_index))
+        .ok_or(Invalid("the bid's builder does not exist"))?;
+    ensure!(
+        builder.version == helpers::PAYLOAD_BUILDER_VERSION,
+        "the bid's builder is not a payload builder"
+    );
+    ensure!(
+        helpers::is_active_builder(&state, bid.builder_index)?,
+        "the bid's builder is not active"
+    );
+    let pending = helpers::pending_balance_to_withdraw_for_builder(&state, bid.builder_index);
+    let count_key = (
+        bid.slot,
+        bid.parent_block_hash,
+        bid.parent_block_root,
+        bid.builder_index,
+    );
+    let count = seen.bid_counts.get(&count_key).copied().unwrap_or(0);
+    // `get_builder_bid_limit`.
+    ensure!(
+        count < builder.balance.saturating_sub(pending) / ETH_TO_GWEI,
+        "the builder has reached its bid limit"
+    );
+    // `can_builder_cover_bid`.
+    let min_balance = helpers::MIN_DEPOSIT_AMOUNT + pending;
+    ensure!(
+        builder.balance >= min_balance && builder.balance - min_balance >= bid.value,
+        "the builder cannot cover its bid"
+    );
+    if bid.parent_block_hash == state.latest_execution_payload_bid.block_hash
+        && let Some(requests) = store.payload_requests(&bid.parent_block_root)
+    {
+        ensure!(
+            !requests.builder_exits.iter().any(|request| {
+                request.pubkey == builder.pubkey
+                    && request.source_address == builder.execution_address
+            }),
+            "the parent's payload may exit the builder"
+        );
+    }
+    let domain = helpers::domain(
+        &state,
+        helpers::DOMAIN_BEACON_BUILDER,
+        helpers::current_epoch(&state),
+    );
+    ensure!(
+        bls.verify(
+            &builder.pubkey,
+            &helpers::signing_root(bid, domain),
+            &signed.signature
+        ),
+        "the bid's signature is invalid"
+    );
+    seen.bid_counts.insert(count_key, count + 1);
+    seen.bids.insert(best_key, signed.clone());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_move_the_gas_limit_one_step_toward_a_target_out_of_reach() {
+        // 30M moves by at most 30M / 1024 - 1 = 29_295 a block.
+        let parent = 30_000_000;
+        let step = 29_295;
+        assert!(is_gas_limit_target_compatible(
+            parent,
+            parent + step,
+            60_000_000
+        ));
+        assert!(!is_gas_limit_target_compatible(
+            parent,
+            parent + step + 1,
+            60_000_000
+        ));
+        assert!(is_gas_limit_target_compatible(
+            parent,
+            parent - step,
+            1_000_000
+        ));
+        // A target within reach is reached exactly.
+        assert!(is_gas_limit_target_compatible(
+            parent,
+            parent + 10,
+            parent + 10
+        ));
+        assert!(!is_gas_limit_target_compatible(parent, parent, parent + 10));
+        assert!(is_gas_limit_target_compatible(parent, parent, parent));
+    }
+
+    #[test]
+    fn should_forward_one_block_per_proposer_and_slot_and_forget_old_ones() {
+        let mut seen = Seen::default();
+        assert!(seen.first_block(Slot(5), 3));
+        assert!(!seen.first_block(Slot(5), 3));
+        assert!(seen.first_block(Slot(5), 4));
+        assert!(seen.first_ptc_vote(Slot(5), 3));
+        assert!(!seen.first_ptc_vote(Slot(5), 3));
+
+        seen.prune(Slot(5 + RETENTION));
+        assert!(seen.has_block(Slot(5), 3));
+        seen.prune(Slot(5 + RETENTION + 1));
+        assert!(!seen.has_block(Slot(5), 3));
+        assert!(!seen.has_ptc_vote(Slot(5), 3));
+    }
+}
+
+#[cfg(kani)]
+mod harnesses {
+    use super::*;
+
+    /// Exactly one gas limit is compatible with any parent and target, and it lies within
+    /// the EIP-1559 step of the parent. The parent is bounded by what a gas limit can be
+    /// without the step overflowing, far above any chain's.
+    #[kani::proof]
+    fn gas_limit_target_has_exactly_one_compatible_limit_within_the_step() {
+        let parent: u64 = kani::any();
+        let target: u64 = kani::any();
+        let gas_limit: u64 = kani::any();
+        kani::assume(parent <= u64::MAX / 2);
+        let step = (parent / 1024).saturating_sub(1);
+        if is_gas_limit_target_compatible(parent, gas_limit, target) {
+            assert!(gas_limit >= parent - step && gas_limit <= parent + step);
+            let other: u64 = kani::any();
+            kani::assume(other != gas_limit);
+            assert!(!is_gas_limit_target_compatible(parent, other, target));
+        }
+    }
+}

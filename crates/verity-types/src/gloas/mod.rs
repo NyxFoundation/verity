@@ -30,6 +30,7 @@
 
 pub mod block;
 pub mod builder;
+pub mod das;
 pub mod execution;
 pub mod fork;
 pub mod misc;
@@ -43,6 +44,10 @@ pub use builder::{
     BuilderPendingWithdrawal, IndexedPayloadAttestation, PayloadAttestation,
     PayloadAttestationData, PayloadAttestationMessage,
 };
+pub use das::{
+    BYTES_PER_CELL, Cell, DataColumnSidecar, KzgProof, NUMBER_OF_COLUMNS, ProposerPreferences,
+    SignedProposerPreferences,
+};
 pub use execution::{
     ConsolidationRequest, DepositRequest, ExecutionPayload, ExecutionPayloadBid,
     ExecutionPayloadEnvelope, ExecutionRequests, SignedExecutionPayloadBid,
@@ -52,8 +57,8 @@ pub use fork::{BlobParameters, ForkData, compute_fork_data_root, compute_fork_di
 pub use misc::{
     BeaconBlockHeader, Checkpoint, ContributionAndProof, Epoch, Eth1Data, Fork, HistoricalSummary,
     PendingConsolidation, PendingDeposit, PendingPartialWithdrawal, SignedBeaconBlockHeader,
-    SignedContributionAndProof, SyncAggregate, SyncCommittee, SyncCommitteeContribution,
-    SyncCommitteeMessage, Validator,
+    SignedContributionAndProof, SyncAggregate, SyncAggregatorSelectionData, SyncCommittee,
+    SyncCommitteeContribution, SyncCommitteeMessage, Validator,
 };
 pub use operations::{
     AggregateAndProof, Attestation, AttestationData, AttesterSlashing, BlsToExecutionChange,

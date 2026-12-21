@@ -20,7 +20,9 @@ use libp2p::request_response;
 use libssz::SszEncode;
 
 use super::MAX_REQUEST_BLOCKS;
-use super::messages::{Chunk, Protocol, Request, Response};
+use super::messages::{
+    Chunk, MAX_COLUMN_BLOCKS, MAX_COLUMNS, MAX_REQUEST_ROOTS, Protocol, Request, Response,
+};
 use crate::config::{MAX_BLOCKS_RESPONSE_SIZE, MAX_ERROR_MESSAGE_SIZE, MAX_PAYLOAD_SIZE};
 use crate::reqresp::codec::{
     decode_ssz, encode_chunk_payload, read_chunk_payload, read_chunk_payload_with_total,
@@ -43,6 +45,22 @@ const fn max_request_len(protocol: Protocol) -> usize {
         Protocol::MetaData => 0,
         Protocol::BlocksByRange => 24,
         Protocol::EnvelopesByRange => 16,
+        Protocol::BlocksByRoot | Protocol::EnvelopesByRoot => 32 * MAX_REQUEST_ROOTS,
+        // Two `uint64`, an offset, and every column.
+        Protocol::ColumnsByRange => 20 + 8 * MAX_COLUMNS,
+        // Per block: an offset into the list, a root, an offset, and every column.
+        Protocol::ColumnsByRoot => MAX_COLUMN_BLOCKS * (40 + 8 * MAX_COLUMNS),
+    }
+}
+
+/// The most chunks a response may hold: one per block, or — for the column protocols —
+/// one per block and column (`MAX_REQUEST_DATA_COLUMN_SIDECARS`).
+const fn max_chunks(protocol: Protocol) -> u64 {
+    match protocol {
+        Protocol::ColumnsByRange | Protocol::ColumnsByRoot => {
+            MAX_REQUEST_BLOCKS * MAX_COLUMNS as u64
+        }
+        _ => MAX_REQUEST_BLOCKS,
     }
 }
 
@@ -70,7 +88,11 @@ impl request_response::Codec for Codec {
             Protocol::Ping => Ok(Request::Ping(decode_ssz(&payload)?)),
             Protocol::MetaData => Ok(Request::MetaData),
             Protocol::BlocksByRange => Ok(Request::BlocksByRange(decode_ssz(&payload)?)),
+            Protocol::BlocksByRoot => Ok(Request::BlocksByRoot(decode_ssz(&payload)?)),
             Protocol::EnvelopesByRange => Ok(Request::EnvelopesByRange(decode_ssz(&payload)?)),
+            Protocol::EnvelopesByRoot => Ok(Request::EnvelopesByRoot(decode_ssz(&payload)?)),
+            Protocol::ColumnsByRange => Ok(Request::ColumnsByRange(decode_ssz(&payload)?)),
+            Protocol::ColumnsByRoot => Ok(Request::ColumnsByRoot(decode_ssz(&payload)?)),
         }
     }
 
@@ -92,7 +114,12 @@ impl request_response::Codec for Codec {
                 Err(error) => Ok(error),
             },
             Protocol::Goodbye => Ok(Response::None),
-            Protocol::BlocksByRange | Protocol::EnvelopesByRange => read_chunks(io).await,
+            Protocol::BlocksByRange
+            | Protocol::BlocksByRoot
+            | Protocol::EnvelopesByRange
+            | Protocol::EnvelopesByRoot
+            | Protocol::ColumnsByRange
+            | Protocol::ColumnsByRoot => read_chunks(io, max_chunks(*protocol)).await,
         }
     }
 
@@ -114,6 +141,9 @@ impl request_response::Codec for Codec {
             Request::MetaData => return Ok(()),
             Request::BlocksByRange(range) => range.to_ssz(),
             Request::EnvelopesByRange(range) => range.to_ssz(),
+            Request::BlocksByRoot(roots) | Request::EnvelopesByRoot(roots) => roots.to_ssz(),
+            Request::ColumnsByRange(range) => range.to_ssz(),
+            Request::ColumnsByRoot(identifiers) => identifiers.to_ssz(),
         };
         io.write_all(&encode_chunk_payload(&ssz)?).await
     }
@@ -146,9 +176,9 @@ where
     }
 }
 
-/// Reads a by-range response: context-prefixed `SUCCESS` chunks until end-of-stream, or
-/// one error chunk.
-async fn read_chunks<T>(io: &mut T) -> io::Result<Response>
+/// Reads a chunked response: at most `max_chunks` context-prefixed `SUCCESS` chunks until
+/// end-of-stream, or one error chunk.
+async fn read_chunks<T>(io: &mut T, max_chunks: u64) -> io::Result<Response>
 where
     T: AsyncRead + Unpin + Send,
 {
@@ -161,10 +191,10 @@ where
         }
         match ErrorCode::from_byte(code[0]) {
             None => {
-                if chunks.len() as u64 == MAX_REQUEST_BLOCKS {
+                if chunks.len() as u64 == max_chunks {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "more response chunks than MAX_REQUEST_BLOCKS",
+                        "more response chunks than the protocol allows",
                     ));
                 }
                 let mut fork_digest = [0u8; 4];
@@ -210,7 +240,15 @@ fn encode_response(protocol: Protocol, response: &Response) -> io::Result<Vec<u8
         (Protocol::Ping, Response::Pong(seq_number)) => single(seq_number.to_ssz()),
         (Protocol::MetaData, Response::MetaData(metadata)) => single(metadata.to_ssz()),
         (Protocol::Goodbye, Response::None) => Ok(Vec::new()),
-        (Protocol::BlocksByRange | Protocol::EnvelopesByRange, Response::Chunks(chunks)) => {
+        (
+            Protocol::BlocksByRange
+            | Protocol::BlocksByRoot
+            | Protocol::EnvelopesByRange
+            | Protocol::EnvelopesByRoot
+            | Protocol::ColumnsByRange
+            | Protocol::ColumnsByRoot,
+            Response::Chunks(chunks),
+        ) => {
             let mut wire = Vec::new();
             for chunk in chunks {
                 if chunk.payload.len() > MAX_PAYLOAD_SIZE {
@@ -236,7 +274,11 @@ fn encode_response(protocol: Protocol, response: &Response) -> io::Result<Vec<u8
             | Protocol::Ping
             | Protocol::MetaData
             | Protocol::BlocksByRange
-            | Protocol::EnvelopesByRange,
+            | Protocol::BlocksByRoot
+            | Protocol::EnvelopesByRange
+            | Protocol::EnvelopesByRoot
+            | Protocol::ColumnsByRange
+            | Protocol::ColumnsByRoot,
             Response::Status(_)
             | Response::Pong(_)
             | Response::MetaData(_)
@@ -254,7 +296,10 @@ mod tests {
     use verity_types::Slot;
 
     use super::*;
-    use crate::beacon::messages::{BlocksByRangeRequest, MetaData, Status};
+    use crate::beacon::messages::{
+        BlocksByRangeRequest, ColumnsByRangeRequest, ColumnsByRootIdentifier,
+        EnvelopesByRangeRequest, MetaData, Status,
+    };
 
     fn request_wire(protocol: Protocol, request: Request) -> Vec<u8> {
         block_on(async {
@@ -308,6 +353,31 @@ mod tests {
                 count: 64,
                 step: 1,
             }),
+            Request::BlocksByRoot(vec![[7; 32], [8; 32]].try_into().expect("within the limit")),
+            Request::EnvelopesByRange(EnvelopesByRangeRequest {
+                start_slot: Slot(1),
+                count: 64,
+            }),
+            Request::EnvelopesByRoot(vec![[9; 32]; 128].try_into().expect("within the limit")),
+            Request::ColumnsByRange(ColumnsByRangeRequest {
+                start_slot: Slot(1),
+                count: 32,
+                columns: vec![3, 77, 127].try_into().expect("within the limit"),
+            }),
+            Request::ColumnsByRoot(
+                vec![
+                    ColumnsByRootIdentifier {
+                        block_root: [7; 32],
+                        columns: vec![0, 5].try_into().expect("within the limit"),
+                    },
+                    ColumnsByRootIdentifier {
+                        block_root: [8; 32],
+                        columns: (0..128).collect::<Vec<u64>>().try_into().expect("all"),
+                    },
+                ]
+                .try_into()
+                .expect("within the limit"),
+            ),
         ] {
             assert_eq!(
                 round_trip_request(request.protocol(), request.clone()),

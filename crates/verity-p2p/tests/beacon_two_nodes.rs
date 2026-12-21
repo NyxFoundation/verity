@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use tokio::time::timeout;
 use verity_p2p::beacon::{
-    BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, BlocksByRangeRequest,
+    BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, BlocksByRangeRequest, Chunk,
     GOODBYE_CLIENT_SHUTDOWN, MetaData, Request, Response, Status,
 };
-use verity_p2p::{Direction, Multiaddr, RequestError, identity};
+use verity_p2p::{Direction, Multiaddr, identity};
 use verity_types::Slot;
 
 const FORK_DIGEST: [u8; 4] = [0x25, 0x4f, 0xa0, 0xbf];
@@ -114,20 +114,53 @@ async fn should_hold_the_beacon_handshake_over_tcp() {
         Ok(Response::MetaData(MetaData::default()))
     );
 
-    // Nothing is stored, so nothing is served: asking for blocks fails at negotiation
-    // instead of being promised and timing out.
+    // Blocks: Bob is handed the request and answers with what his caller holds.
+    let by_range = Request::BlocksByRange(BlocksByRangeRequest {
+        start_slot: Slot(1),
+        count: 1,
+        step: 1,
+    });
+    let asking = {
+        let (alice, request) = (alice.clone(), by_range.clone());
+        tokio::spawn(async move { alice.request(bob_id, request).await })
+    };
+    let (received, channel) = wait_for(&mut bob_events, |event| match event {
+        BeaconEvent::DataRequest {
+            request, channel, ..
+        } => Some((request, channel)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(received, by_range);
+    let served = Response::Chunks(vec![Chunk {
+        fork_digest: FORK_DIGEST,
+        payload: vec![0x5a; 40],
+    }]);
+    bob.respond(channel, served.clone())
+        .await
+        .expect("a response");
+    assert_eq!(asking.await.expect("the asking task"), Ok(served));
+
+    // By root is answered too, and a node that holds nothing answers with nothing.
+    let by_root = Request::EnvelopesByRoot(vec![[7; 32]].try_into().expect("within the limit"));
+    let asking = {
+        let (alice, request) = (alice.clone(), by_root.clone());
+        tokio::spawn(async move { alice.request(bob_id, request).await })
+    };
+    let (received, channel) = wait_for(&mut bob_events, |event| match event {
+        BeaconEvent::DataRequest {
+            request, channel, ..
+        } => Some((request, channel)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(received, by_root);
+    bob.respond(channel, Response::Chunks(Vec::new()))
+        .await
+        .expect("a response");
     assert_eq!(
-        alice
-            .request(
-                bob_id,
-                Request::BlocksByRange(BlocksByRangeRequest {
-                    start_slot: Slot(1),
-                    count: 1,
-                    step: 1,
-                })
-            )
-            .await,
-        Err(RequestError::UnsupportedProtocol)
+        asking.await.expect("the asking task"),
+        Ok(Response::Chunks(Vec::new()))
     );
 
     // Goodbye has no response; it arrives on the other side as an event.

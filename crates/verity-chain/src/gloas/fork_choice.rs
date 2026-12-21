@@ -26,7 +26,9 @@
 //!
 //! - **`get_proposer_head`**: proposer re-orgs are optional and not attempted; a proposer
 //!   builds on `get_head`.
-//! - **Data availability.** `is_data_available` is taken as true: no column is fetched.
+//! - **Data availability** is the caller's gate, not this store's: `on_execution_payload_envelope`
+//!   is called only once `is_data_available` holds (`super::das`), which is the queue the
+//!   specification allows in place of its assertion.
 //! - **Checkpoint states.** Weights are read from the justified *block's* state, not that
 //!   state advanced to its epoch's first slot.
 //!
@@ -330,6 +332,126 @@ impl Store {
         )
     }
 
+    /// Whether the block's payload is held: its envelope was verified here, or it came
+    /// trusted with the anchor.
+    #[must_use]
+    pub fn has_payload(&self, root: &Bytes32) -> bool {
+        self.blocks
+            .get(root)
+            .is_some_and(BlockEntry::payload_verified)
+    }
+
+    /// Whether the block's payload was verified here and an engine judged it valid (the
+    /// anchor's, trusted with the checkpoint, counts): what gossip requires before a vote
+    /// for the payload, or the payload itself, is passed on.
+    #[must_use]
+    pub fn is_payload_judged(&self, root: &Bytes32) -> bool {
+        matches!(
+            self.blocks.get(root).map(|entry| &entry.payload),
+            Some(
+                Payload::Trusted
+                    | Payload::Verified {
+                        optimistic: false,
+                        ..
+                    }
+            )
+        )
+    }
+
+    /// The gas limit of the execution block `block_hash`, looked for among the payloads of
+    /// `root` and its ancestors: what a bid's gas limit is measured against.
+    #[must_use]
+    pub fn gas_limit_of(&self, mut root: Bytes32, block_hash: &Bytes32) -> Option<u64> {
+        while let Some(entry) = self.blocks.get(&root) {
+            if entry.block_hash == *block_hash {
+                return Some(entry.state.latest_execution_payload_bid.gas_limit);
+            }
+            root = entry.parent_root;
+        }
+        None
+    }
+
+    /// `is_bid_compatible_with_head`, less the branch that re-orgs a late head: this node
+    /// never builds on its head's parent (no `get_proposer_head`), so a bid that does is not
+    /// one it would take.
+    #[must_use]
+    pub fn is_bid_compatible_with_head(
+        &self,
+        parent_block_root: &Bytes32,
+        parent_block_hash: &Bytes32,
+        slot: Slot,
+    ) -> bool {
+        let head = self.head();
+        let Some(entry) = self.blocks.get(&head.root) else {
+            return false;
+        };
+        if *parent_block_root != head.root {
+            return false;
+        }
+        if self.should_build_on_full(&head, slot) {
+            *parent_block_hash == entry.block_hash
+        } else {
+            *parent_block_hash == entry.parent_block_hash
+        }
+    }
+
+    /// `is_valid_dependent_root`: whether `root` is, or could become, the latest block at
+    /// or before `dependent_slot` on some branch.
+    #[must_use]
+    pub fn is_valid_dependent_root(&self, root: &Bytes32, dependent_slot: Slot) -> bool {
+        *root == self.head().root
+            || self
+                .blocks
+                .values()
+                .any(|block| block.parent_root == *root && block.slot > dependent_slot)
+    }
+
+    /// The canonical chain's blocks at or after `from`, oldest first: what a by-range
+    /// request is answered from.
+    #[must_use]
+    pub fn canonical_roots(&self, from: Slot) -> Vec<(Slot, Bytes32)> {
+        let mut roots = Vec::new();
+        let mut root = self.head().root;
+        while let Some(entry) = self.blocks.get(&root) {
+            if entry.slot < from {
+                break;
+            }
+            roots.push((entry.slot, root));
+            root = entry.parent_root;
+        }
+        roots.reverse();
+        roots
+    }
+
+    /// The canonical chain's blocks at or after `from` whose payload the chain went on
+    /// with, oldest first: what an envelope by-range request is answered from. A payload
+    /// is part of the chain when the next block built on it, and the head's when
+    /// `get_head` chose the block with it (`ExecutionPayloadEnvelopesByRange`).
+    #[must_use]
+    pub fn canonical_payloads(&self, from: Slot) -> Vec<(Slot, Bytes32)> {
+        let head = self.head();
+        let mut roots = Vec::new();
+        let mut root = head.root;
+        // The execution block the chain's next block rests on; nothing is above the head.
+        let mut built_on = None;
+        while let Some(entry) = self.blocks.get(&root) {
+            if entry.slot < from {
+                break;
+            }
+            let full = match built_on {
+                Some(hash) => entry.block_hash == hash,
+                None => head.payload_status == PayloadStatus::Full,
+            };
+            if full {
+                roots.push((entry.slot, root));
+            }
+            built_on = Some(entry.parent_block_hash);
+            root = entry.parent_root;
+        }
+        roots.reverse();
+        roots
+    }
+
     /// How many blocks the store holds.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -400,7 +522,7 @@ impl Store {
     }
 
     /// `get_checkpoint_block`.
-    fn checkpoint_block(&self, root: Bytes32, epoch: u64) -> Option<Bytes32> {
+    pub(super) fn checkpoint_block(&self, root: Bytes32, epoch: u64) -> Option<Bytes32> {
         let node = Node {
             root,
             status: PayloadStatus::Pending,
@@ -410,7 +532,8 @@ impl Store {
     }
 
     /// `get_shuffling_dependent_root`.
-    fn shuffling_dependent_root(&self, root: Bytes32, epoch: u64) -> Option<Bytes32> {
+    #[must_use]
+    pub fn shuffling_dependent_root(&self, root: Bytes32, epoch: u64) -> Option<Bytes32> {
         let lookahead_start =
             helpers::start_slot(epoch.saturating_sub(helpers::MIN_SEED_LOOKAHEAD));
         let node = Node {
@@ -791,7 +914,8 @@ impl Store {
         Ok(attesters)
     }
 
-    /// `on_execution_payload_envelope`, with data availability taken as given (see
+    /// `on_execution_payload_envelope`, with data availability the caller's to have
+    /// established first (`super::das`; see
     /// [`verify_execution_payload_envelope`]). `timely` says the envelope arrived before
     /// `PAYLOAD_DUE_BPS` of its block's slot.
     ///
@@ -1438,6 +1562,27 @@ mod tests {
             (head.root, head.payload_status),
             ([1; 32], PayloadStatus::Full)
         );
+    }
+
+    #[test]
+    fn should_name_only_the_payloads_the_canonical_chain_went_on_with() {
+        let (mut store, anchor) = store();
+        add(&mut store, 1, 1, anchor, true, true);
+        // Block 2's payload was revealed, and block 3 built on block 2 without it.
+        add(&mut store, 2, 2, [1; 32], true, true);
+        add(&mut store, 3, 3, [2; 32], false, true);
+        vote(&mut store, 0, 4, 3, true);
+        vote(&mut store, 1, 4, 3, true);
+
+        let head = head_at(&mut store, 10);
+        assert_eq!(head.root, [3; 32]);
+        assert_eq!(head.payload_status, PayloadStatus::Full);
+        assert_eq!(
+            store.canonical_payloads(Slot(1)),
+            vec![(Slot(1), [1; 32]), (Slot(3), [3; 32])]
+        );
+        assert_eq!(store.canonical_payloads(Slot(3)), vec![(Slot(3), [3; 32])]);
+        assert_eq!(store.canonical_roots(Slot(2)).len(), 2);
     }
 
     #[test]

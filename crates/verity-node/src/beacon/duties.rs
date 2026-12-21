@@ -7,36 +7,55 @@
 //!
 //! | When in the slot | Duty |
 //! |---|---|
-//! | start | propose: have the engine build a payload, sign the block around its bid, then reveal the payload in an envelope |
+//! | start | announce proposer preferences (once an epoch, when a target gas limit is set); propose: have the engine build a payload, sign the block around its bid — or around a builder's that pays more — then publish the payload's data columns and reveal it in an envelope |
 //! | 25 % (`ATTESTATION_DUE_BPS_GLOAS`) | attest to the head; sign the head root as a sync-committee member |
-//! | 75 % (`PAYLOAD_ATTESTATION_DUE_BPS`) | as a PTC member, say whether the slot's payload was seen in time |
+//! | 50 % (`AGGREGATE_DUE_BPS_GLOAS`, `CONTRIBUTION_DUE_BPS_GLOAS`) | as a selected aggregator, broadcast the committee's aggregate or the sync subcommittee's contribution |
+//! | 75 % (`PAYLOAD_ATTESTATION_DUE_BPS`) | as a PTC member, say whether the slot's payload was seen in time and its data is here |
 //!
 //! Nothing is signed while the node is syncing, behind, or its head is optimistic: a vote for a head
-//! nobody executed is a vote for nothing known. What is *not* performed at all —
-//! aggregation, builder bids, blob sidecars — is listed in `verity_chain::gloas::validator`
-//! and the design record.
+//! nobody executed is a vote for nothing known.
+//!
+//! # A builder's bid
+//!
+//! Builders are told what a proposer wants only if the operator says so (`--target-gas-limit`):
+//! without announced preferences no bid for this node's slots passes gossip validation, and
+//! every proposal is self-built. With them, the best valid bid heard for the slot and parent
+//! is taken when it pays the proposer more than the engine's own payload would
+//! (`bid.value` against `blockValue`). The builder then owes the payload and its columns;
+//! this node reveals nothing for that slot. A bid the block cannot be built around falls
+//! back to the self-built payload.
 
 use std::sync::Arc;
 
 use libssz::SszEncode;
 use tokio::sync::{Mutex, watch};
+use verity_chain::gloas::das;
 use verity_chain::gloas::fork_choice::{ATTESTATION_DUE_BPS, PAYLOAD_ATTESTATION_DUE_BPS};
+use verity_chain::gloas::gossip::SEEN;
 use verity_chain::gloas::helpers::{
-    DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_BUILDER, DOMAIN_BEACON_PROPOSER, DOMAIN_PTC_ATTESTER,
-    DOMAIN_RANDAO, DOMAIN_SYNC_COMMITTEE,
+    DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_BUILDER,
+    DOMAIN_BEACON_PROPOSER, DOMAIN_CONTRIBUTION_AND_PROOF, DOMAIN_PROPOSER_PREFERENCES,
+    DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO, DOMAIN_SELECTION_PROOF, DOMAIN_SYNC_COMMITTEE,
+    DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF,
 };
-use verity_chain::gloas::validator::{self, ProposalContext};
+use verity_chain::gloas::validator::{self, AGGREGATE_DUE_BPS, ProposalContext, SlotVotes};
+use verity_crypto::kzg::Kzg;
 use verity_p2p::beacon::{BeaconHandle, GossipKind};
 use verity_types::gloas::{
-    ExecutionAddress, PayloadAttestationMessage, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
-    SingleAttestation, SyncCommitteeMessage,
+    AggregateAndProof, ContributionAndProof, DataColumnSidecar, Epoch, ExecutionAddress, KzgProof,
+    NUMBER_OF_COLUMNS, PayloadAttestationMessage, SignedAggregateAndProof, SignedBeaconBlock,
+    SignedContributionAndProof, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+    SingleAttestation, SyncAggregatorSelectionData, SyncCommitteeMessage,
 };
 use verity_types::{Bytes32, Slot, ValidatorIndex};
 
-use super::chain::{ChainHandle, Clock, Validators};
+use super::chain::{ChainHandle, Clock, Gossip, Validators};
 use super::config::epoch_of;
 use super::engine::EngineClient;
 use super::signer::Signer;
+
+/// Gwei to wei: a bid's value is in the one, the engine's block value in the other.
+const WEI_PER_GWEI: u128 = 1_000_000_000;
 
 /// How far behind the wall clock the head may be before the node counts as syncing and
 /// performs no duty: one epoch.
@@ -60,6 +79,13 @@ pub struct Duties {
     pub graffiti: Bytes32,
     /// Held by the peer task for the length of a range sync.
     pub syncing: Arc<Mutex<()>>,
+    /// Extends a proposed payload's blobs into the cells of its data columns.
+    pub kzg: Arc<Kzg>,
+    /// The gas limit this node's proposers steer toward. Setting it is also what announces
+    /// proposer preferences, and so what admits builders' bids.
+    pub target_gas_limit: Option<u64>,
+    /// The epoch preferences were last announced in.
+    pub announced: Option<Epoch>,
 }
 
 impl Duties {
@@ -81,11 +107,20 @@ impl Duties {
     async fn slot(&mut self, slot: Slot, validators: &Validators) {
         tokio::time::sleep(self.clock.until(slot, 0)).await;
         if self.ready(slot) {
+            self.announce(slot, validators).await;
             self.propose(slot, validators).await;
         }
         tokio::time::sleep(self.clock.until(slot, ATTESTATION_DUE_BPS)).await;
-        if self.ready(slot) {
-            self.vote(slot, validators).await;
+        let votes = if self.ready(slot) {
+            self.vote(slot, validators).await
+        } else {
+            None
+        };
+        tokio::time::sleep(self.clock.until(slot, AGGREGATE_DUE_BPS)).await;
+        if let Some(votes) = votes
+            && self.ready(slot)
+        {
+            self.aggregate(slot, &votes).await;
         }
         tokio::time::sleep(self.clock.until(slot, PAYLOAD_ATTESTATION_DUE_BPS)).await;
         if self.ready(slot) {
@@ -109,6 +144,62 @@ impl Duties {
         }
     }
 
+    /// Tells builders what this node's proposers want of their coming slots: once an
+    /// epoch, for every slot the lookahead gives them, each announced once.
+    async fn announce(&mut self, slot: Slot, validators: &Validators) {
+        let Some(target_gas_limit) = self.target_gas_limit else {
+            return;
+        };
+        if self.announced == Some(epoch_of(slot)) {
+            return;
+        }
+        let asked = self
+            .chain
+            .preferences(Arc::clone(validators), self.fee_recipient, target_gas_limit)
+            .await;
+        let Ok(Some((signing, preferences))) = asked else {
+            return;
+        };
+        self.announced = Some(epoch_of(slot));
+        for message in preferences {
+            let Some(key) = self.signer.key(message.validator_index.0) else {
+                continue;
+            };
+            let proposal_slot = message.proposal_slot;
+            let signed = SignedProposerPreferences {
+                signature: key.sign(&signing.root(
+                    DOMAIN_PROPOSER_PREFERENCES,
+                    epoch_of(proposal_slot),
+                    &message,
+                )),
+                message,
+            };
+            let payload = signed.to_ssz();
+            // The same validation a peer's preferences pass, which is also what lets a
+            // bid for the slot be measured against them.
+            match self.chain.submit(Gossip::Preferences(signed)).await {
+                Ok(()) => {
+                    self.publish(
+                        GossipKind::ProposerPreferences,
+                        "proposer preferences",
+                        proposal_slot,
+                        payload,
+                    )
+                    .await;
+                    tracing::info!(
+                        proposal_slot = proposal_slot.0,
+                        target_gas_limit,
+                        "proposer preferences announced"
+                    );
+                }
+                Err(reason) if reason == SEEN => {}
+                Err(reason) => {
+                    tracing::warn!(proposal_slot = proposal_slot.0, %reason, "own proposer preferences refused");
+                }
+            }
+        }
+    }
+
     async fn propose(&mut self, slot: Slot, validators: &Validators) {
         let context = match self.chain.proposal(slot, Arc::clone(validators)).await {
             Ok(Some(context)) => context,
@@ -123,37 +214,58 @@ impl Duties {
     async fn propose_with(&mut self, context: ProposalContext) -> Result<(), String> {
         let (slot, epoch, proposer) = (context.slot, context.epoch(), context.proposer_index);
         let signing = context.signing;
+        let target_gas_limit = self.target_gas_limit.unwrap_or(context.parent_gas_limit);
         let built = self
             .engine
-            .build(&context, self.fee_recipient)
+            .build(&context, self.fee_recipient, target_gas_limit)
             .await
             .map_err(|error| error.to_string())?;
-        if !built.blob_kzg_commitments.is_empty() {
-            // No sidecar is published, so the PTC will find the data unavailable and the
-            // chain will go on without this payload. The block itself is still valid.
-            tracing::warn!(
-                slot = slot.0,
-                blobs = built.blob_kzg_commitments.len(),
-                "the payload carries blobs this node cannot publish"
-            );
-        }
         let randao_reveal = self
             .signer
             .key(proposer)
             .ok_or("the proposer's key is not held")?
             .sign(&signing.root(DOMAIN_RANDAO, epoch, &epoch));
-        let bid = validator::self_build_bid(
+        let own_bid = validator::self_build_bid(
             &context,
             &built.payload,
             &built.execution_requests,
             built.blob_kzg_commitments,
             built.payload.fee_recipient,
         );
-        let block = self
+        // A builder's bid is taken when it pays the proposer more than building does.
+        let offered = self
             .chain
-            .produce(context, randao_reveal, self.graffiti, bid)
+            .bid(slot, context.parent_root, context.execution.head)
             .await
-            .map_err(|reason| reason.to_string())?;
+            .ok()
+            .flatten()
+            .filter(|bid| u128::from(bid.message.value) * WEI_PER_GWEI > built.value_wei);
+        let mut builders_block = None;
+        if let Some(bid) = offered {
+            let (builder, value) = (bid.message.builder_index, bid.message.value);
+            match self
+                .chain
+                .produce(context.clone(), randao_reveal, self.graffiti, bid)
+                .await
+            {
+                Ok(block) => {
+                    tracing::info!(slot = slot.0, builder, value, "builder's bid taken");
+                    builders_block = Some(block);
+                }
+                Err(reason) => {
+                    tracing::warn!(slot = slot.0, builder, %reason, "builder's bid unusable; self-building");
+                }
+            }
+        }
+        let self_built = builders_block.is_none();
+        let block = match builders_block {
+            Some(block) => block,
+            None => self
+                .chain
+                .produce(context, randao_reveal, self.graffiti, own_bid)
+                .await
+                .map_err(|reason| reason.to_string())?,
+        };
 
         let key = self
             .signer
@@ -186,13 +298,25 @@ impl Duties {
             attestations = signed.message.body.attestations.len(),
             payload_attestations = signed.message.body.payload_attestations.len(),
             sync_participants = signed.message.body.sync_aggregate.sync_committee_bits.count_ones(),
+            self_built,
             "proposed"
         );
+        if !self_built {
+            // The payload and its columns are the builder's to reveal.
+            return Ok(());
+        }
 
-        self.chain
-            .import_envelope(signed_envelope.clone())
-            .await
-            .map_err(|reason| format!("own payload rejected: {reason}"))?;
+        // Published before this node has checked its own columns, unlike the block: the
+        // check costs seconds for a full block's blobs, the payload is due at the PTC's
+        // deadline, and what it could find — an engine whose proofs do not match its own
+        // blobs — every other node finds too, and leaves the payload out as if it had
+        // never been revealed.
+        let kept = if built.blobs.is_empty() {
+            Vec::new()
+        } else {
+            self.publish_columns(root, slot, built.blobs, &built.cell_proofs)
+                .await?
+        };
         self.publish(
             GossipKind::ExecutionPayload,
             "payload envelope",
@@ -200,6 +324,18 @@ impl Duties {
             signed_envelope.to_ssz(),
         )
         .await;
+        for sidecar in kept {
+            let index = sidecar.index;
+            if let Err(reason) = self.chain.submit(Gossip::Column(sidecar, None)).await
+                && reason != SEEN
+            {
+                tracing::warn!(slot = slot.0, index, %reason, "own data column refused");
+            }
+        }
+        self.chain
+            .import_envelope(signed_envelope.clone())
+            .await
+            .map_err(|reason| format!("own payload rejected: {reason}"))?;
         tracing::info!(
             slot = slot.0,
             block_hash = %hex::encode(signed_envelope.message.payload.block_hash),
@@ -209,11 +345,63 @@ impl Duties {
         Ok(())
     }
 
+    /// The sidecars of a self-built payload's blobs: every column is published, and the
+    /// ones this node keeps are returned for the chain task — its own payload waits for
+    /// them like anyone's.
+    async fn publish_columns(
+        &self,
+        block_root: Bytes32,
+        slot: Slot,
+        blobs: Vec<Vec<u8>>,
+        cell_proofs: &[KzgProof],
+    ) -> Result<Vec<DataColumnSidecar>, String> {
+        let columns = NUMBER_OF_COLUMNS as usize;
+        if cell_proofs.len() != blobs.len() * columns {
+            return Err("the engine's blobs bundle does not hold a proof per cell".to_string());
+        }
+        let blob_count = blobs.len();
+        let kzg = Arc::clone(&self.kzg);
+        let cells = tokio::task::spawn_blocking(move || {
+            blobs
+                .iter()
+                .map(|blob| kzg.compute_cells(blob))
+                .collect::<Option<Vec<_>>>()
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or("the engine's blobs cannot be extended into cells")?;
+        let proofs: Vec<Vec<KzgProof>> = cell_proofs.chunks(columns).map(<[_]>::to_vec).collect();
+
+        let mut published = 0usize;
+        let mut kept = Vec::new();
+        for sidecar in das::sidecars(block_root, slot, &cells, &proofs) {
+            // A subnet none of this node's peers is on has nobody to publish to.
+            let kind = GossipKind::DataColumnSidecar(sidecar.index as u8);
+            if self.network.publish(kind, sidecar.to_ssz()).await.is_ok() {
+                published += 1;
+            }
+            if self.chain.custody().contains(&sidecar.index) {
+                kept.push(sidecar);
+            }
+        }
+        tracing::info!(
+            slot = slot.0,
+            blobs = blob_count,
+            published,
+            "data columns published"
+        );
+        Ok(kept)
+    }
+
     /// The attestation and the sync-committee message, a quarter into the slot.
-    async fn vote(&mut self, slot: Slot, validators: &Validators) {
+    async fn vote(&mut self, slot: Slot, validators: &Validators) -> Option<SlotVotes> {
         let votes = match self.chain.votes(slot, Arc::clone(validators)).await {
             Ok(votes) => votes,
-            Err(reason) => return tracing::warn!(slot = slot.0, %reason, "no vote this slot"),
+            Err(reason) => {
+                tracing::warn!(slot = slot.0, %reason, "no vote this slot");
+                return None;
+            }
         };
         let data = votes.attestation;
         let root = votes
@@ -263,6 +451,11 @@ impl Duties {
             epoch_of(slot),
             &data.beacon_block_root,
         );
+        // Handed in together and awaited after: each waits in the chain task's queue behind
+        // the same slot's messages from every other validator, and one at a time that wait
+        // is paid per message — seconds, on a busy slot, of a message that is only good
+        // for the slot it was signed in.
+        let mut handed = Vec::new();
         for duty in &votes.sync {
             let Some(key) = self.signer.key(duty.validator_index) else {
                 continue;
@@ -272,16 +465,30 @@ impl Duties {
                 beacon_block_root: data.beacon_block_root,
                 validator_index: ValidatorIndex(duty.validator_index),
                 signature: key.sign(&sync_root),
-            }
-            .to_ssz();
+            };
             for subnet in &duty.subnets {
-                self.publish(
-                    GossipKind::SyncCommittee(*subnet),
-                    "sync-committee message",
-                    slot,
-                    message.clone(),
-                )
-                .await;
+                // Into the pool, for this node's own contribution and proposal.
+                let chain = self.chain.clone();
+                let gossip = Gossip::SyncMessage(message.clone(), *subnet);
+                let verdict = tokio::spawn(async move { chain.submit(gossip).await });
+                handed.push((duty.validator_index, *subnet, message.to_ssz(), verdict));
+            }
+        }
+        for (validator, subnet, payload, verdict) in handed {
+            match verdict.await {
+                Ok(Ok(())) => {
+                    self.publish(
+                        GossipKind::SyncCommittee(subnet),
+                        "sync-committee message",
+                        slot,
+                        payload,
+                    )
+                    .await;
+                }
+                Ok(Err(reason)) => {
+                    tracing::warn!(slot = slot.0, validator, %reason, "own sync-committee message refused");
+                }
+                Err(_) => {}
             }
         }
         if attested > 0 || !votes.sync.is_empty() {
@@ -295,6 +502,111 @@ impl Duties {
                 sync_messages = votes.sync.len(),
                 "voted"
             );
+        }
+        Some(votes)
+    }
+
+    /// Half way into the slot: the aggregate of each committee, and the contribution of
+    /// each sync subcommittee, that one of this node's validators is selected to
+    /// broadcast. What is aggregated is what the pool heard on the subnets by now.
+    async fn aggregate(&self, slot: Slot, votes: &SlotVotes) {
+        let epoch = epoch_of(slot);
+        let data = votes.attestation;
+        let slot_root = votes.signing.root(DOMAIN_SELECTION_PROOF, epoch, &slot.0);
+        for duty in &votes.attesters {
+            let Some(key) = self.signer.key(duty.validator_index) else {
+                continue;
+            };
+            let selection_proof = key.sign(&slot_root);
+            if !validator::is_aggregator(duty.committee_len, &selection_proof) {
+                continue;
+            }
+            let Ok(Some(aggregate)) = self.chain.aggregate(data, duty.committee_index).await else {
+                continue;
+            };
+            let voters = aggregate.aggregation_bits.count_ones();
+            let message = AggregateAndProof {
+                aggregator_index: ValidatorIndex(duty.validator_index),
+                aggregate,
+                selection_proof,
+            };
+            let signed = SignedAggregateAndProof {
+                signature: key.sign(&votes.signing.root(
+                    DOMAIN_AGGREGATE_AND_PROOF,
+                    epoch,
+                    &message,
+                )),
+                message,
+            };
+            self.publish(
+                GossipKind::AggregateAndProof,
+                "aggregate",
+                slot,
+                signed.to_ssz(),
+            )
+            .await;
+            tracing::info!(
+                slot = slot.0,
+                aggregator = duty.validator_index,
+                committee = duty.committee_index,
+                voters,
+                "aggregated"
+            );
+        }
+
+        for duty in &votes.sync {
+            let Some(key) = self.signer.key(duty.validator_index) else {
+                continue;
+            };
+            for subnet in &duty.subnets {
+                let selection = SyncAggregatorSelectionData {
+                    slot,
+                    subcommittee_index: u64::from(*subnet),
+                };
+                let selection_proof = key.sign(&votes.signing.root(
+                    DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF,
+                    epoch,
+                    &selection,
+                ));
+                if !validator::is_sync_committee_aggregator(&selection_proof) {
+                    continue;
+                }
+                let held = self
+                    .chain
+                    .contribution(slot, data.beacon_block_root, *subnet)
+                    .await;
+                let Ok(Some(contribution)) = held else {
+                    continue;
+                };
+                let participants = contribution.aggregation_bits.count_ones();
+                let message = ContributionAndProof {
+                    aggregator_index: ValidatorIndex(duty.validator_index),
+                    contribution,
+                    selection_proof,
+                };
+                let signed = SignedContributionAndProof {
+                    signature: key.sign(&votes.signing.root(
+                        DOMAIN_CONTRIBUTION_AND_PROOF,
+                        epoch,
+                        &message,
+                    )),
+                    message,
+                };
+                self.publish(
+                    GossipKind::SyncContribution,
+                    "sync contribution",
+                    slot,
+                    signed.to_ssz(),
+                )
+                .await;
+                tracing::info!(
+                    slot = slot.0,
+                    aggregator = duty.validator_index,
+                    subcommittee = subnet,
+                    participants,
+                    "sync contribution aggregated"
+                );
+            }
         }
     }
 

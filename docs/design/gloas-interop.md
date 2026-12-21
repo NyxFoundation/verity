@@ -1,6 +1,6 @@
 ---
 title: Gloas Interop
-last_updated: 2026-12-20
+last_updated: 2026-12-21
 tags:
   - gloas
   - networking
@@ -10,18 +10,26 @@ tags:
   - fork-choice
   - engine-api
   - validator
+  - gossip
+  - data-availability
+  - discovery
 ---
 
 # Gloas Interop
 
-> Status: stage 1 (wire level), stage 2 (following the chain) and stage 3 (the Engine API
-> and validator duties) implemented in `crates/verity-types/src/gloas/`,
+> Status: stage 1 (wire level), stage 2 (following the chain), stage 3 (the Engine API
+> and validator duties) and stage 4 (aggregation, builders' bids, data columns, gossip
+> relay, discovery) implemented in `crates/verity-types/src/gloas/`,
 > `crates/verity-chain/src/gloas/`, `crates/verity-crypto/src/bls.rs`,
 > `crates/verity-p2p/src/beacon/` and `crates/verity-node/src/beacon/`, started with
 > `verity beacon`. Read against consensus-specs **v1.7.0-beta.5**, the revision Lighthouse
 > `v8.4.0-rc.2` tracks; consensus-specs `master` has moved past it and is *not* what a
 > Lighthouse devnet runs. Verified against a Lighthouse + geth devnet on 2026-12-20, stage 3
 > by running Verity as the validator client and beacon node of 32 of its 192 validators.
+> Stage 4 (decisions 15 to 19) adds `crates/verity-chain/src/gloas/{gossip,das}.rs`,
+> `crates/verity-crypto/src/kzg.rs` and `crates/verity-node/src/beacon/discovery.rs`, and
+> was verified the same day on a devnet whose blocks carry blobs — everything but the
+> builders' bids, which had no builder to come from.
 
 ## Why this exists, and why it is small
 
@@ -35,7 +43,10 @@ Stage 1 is the outermost layer only: *Verity and a Gloas Lighthouse can talk to 
 Stage 2 puts a consensus client behind that wire: *Verity follows the chain Lighthouse
 builds — same head, same justified and finalized checkpoints, epoch after epoch.* It is a
 **follower**: it holds no validator keys and has no execution engine, and the sections
-below say exactly what that leaves unverified.
+below say exactly what that leaves unverified. Stage 3 gives it an execution engine and
+validator keys. Stage 4 makes it a participant in the network rather than a listener with
+keys: *it aggregates, takes builders' bids, keeps, fetches and serves data columns, relays
+the gossip it validated, and finds its peers by discovery.*
 
 ## Decisions
 
@@ -57,14 +68,12 @@ below say exactly what that leaves unverified.
    the Gloas state transition with its BLS checks and must reproduce its own `state_root`;
    every payload envelope must carry the builder's signature, match the bid its block
    committed to, and — since stage 3, given an engine — execute (decision 7). So `Status`
-   reports the head fork choice picked and the finalized checkpoint the store holds. What
-   is still *not* verified is data availability, and the gossip validation rules that
-   decide whether a message may be forwarded are not implemented. For that reason:
-   - gossip is still reported to gossipsub as `Ignore` and never relayed — forwarding a
-     message says "I validated this", and this node has not, by the rules that word means;
-     what it publishes is its own validators' products, and nothing else;
-   - the by-range protocols are still outbound-only, so a peer asking Verity for blocks is
-     told "unsupported protocol".
+   reports the head fork choice picked and the finalized checkpoint the store holds. Until
+   stage 4 neither data availability nor the gossip validation rules were checked, and so
+   nothing was relayed: forwarding a message says "I validated this". Both are checked now
+   (decisions 16 and 18). What remains withheld:
+   - the block and envelope by-range protocols are still outbound-only, so a peer asking
+     Verity for blocks is told "unsupported protocol".
 5. **libssz 0.3.0.** Gloas containers are EIP-7688 progressive containers. libssz 0.2.2
    merkleized them with the subtree and the remainder swapped relative to the current
    EIP-7916 text; every Gloas root came out wrong while every byte round-tripped. 0.3.0
@@ -93,8 +102,8 @@ below say exactly what that leaves unverified.
    optimistic and the node stops signing; that is safe and not live, and is a known gap.
    The client lives in `verity_node::beacon::engine` (JSON-RPC, HS256 JWT); the JSON shapes
    were read from the Lighthouse and geth sources, not from a published Gloas Engine API
-   text, and will move when those do. Data availability is still not checked: no column is
-   fetched.
+   text, and will move when those do. Data availability is checked before the engine is
+   asked (decision 18).
 8. **One writer.** The fork-choice store is owned by a single chain task
    ([Concurrency](concurrency.md), Decision 1), on a blocking thread because an import is
    tens of milliseconds of CPU. Range sync and gossip reach it through a bounded channel
@@ -119,8 +128,9 @@ below say exactly what that leaves unverified.
     (counted from the slot after their own), and equivocating indices from the attester
     slashings blocks carry. Still omitted, and named so they are not mistaken for done:
     `get_proposer_head` (re-orging a late block is optional; a proposer here builds on
-    `get_head`), checkpoint states (weights are read from the justified block's state), and
-    data availability in `should_extend_payload`'s inputs beyond what the PTC voted.
+    `get_head`), and checkpoint states (weights are read from the justified block's state).
+    `is_data_available` is the caller's gate in front of `on_execution_payload_envelope`,
+    not the store's (decision 18).
 11. **Duties are derived purely and performed on the clock.**
     `verity_chain::gloas::validator` answers, from the store alone, what is owed in a slot
     and exactly what is signed; it holds no key and reads no clock.
@@ -132,9 +142,10 @@ below say exactly what that leaves unverified.
 
     | When in the slot | Duty |
     |---|---|
-    | start | propose: `forkchoiceUpdated` with payload attributes, `engine_getPayloadV6`, a self-build bid, the block filled from the pool, then the payload envelope |
+    | start | announce proposer preferences (once an epoch, decision 17); propose: `forkchoiceUpdated` with payload attributes, `engine_getPayloadV6`, a self-build bid or a builder's, the block filled from the pool, then the payload's data columns and its envelope |
     | 25 % | attest to the head (`SingleAttestation` on its subnet); sign the head root as a sync-committee member |
-    | 75 % | as a PTC member, say whether the slot's payload arrived in time |
+    | 50 % | as a selected aggregator, broadcast the committee's aggregate or the sync subcommittee's contribution (decision 15) |
+    | 75 % | as a PTC member, say whether the slot's payload arrived in time and its data is here |
 
     A node's own block goes through the same import as anyone's before it is published: a
     block this node would reject is never sent. Nothing is signed while a range sync is
@@ -142,12 +153,13 @@ below say exactly what that leaves unverified.
     not the one it named at the handshake — while the head is more than an epoch behind
     the clock, or while the head is optimistic. This is a weaker notion of "synced" than a
     peer-wide one: it trusts the one peer being synced from.
-12. **A proposal is filled from a pool the chain task owns.** Aggregates, PTC messages and
-    sync-committee contributions from gossip are verified as far as *including* them
-    requires — the signature of the votes themselves — and kept until no block can carry
-    them. The aggregator's selection proof and outer signature are not checked: they decide
-    whether a message may be relayed, which this node does not do, not whether a block that
-    carries the vote is valid. Each candidate attestation is tried against the state before
+12. **A proposal is filled from a pool the chain task owns.** Attestations, aggregates, PTC
+    messages, sync-committee messages and contributions from gossip are verified as far as
+    *including* them requires — the signature of the votes themselves — and kept until no
+    block can carry them. That is decided before, and apart from, whether the message is
+    relayed: an aggregate's votes are valid votes whoever aggregated them, so they are
+    counted and pooled even when the aggregator's selection proof or outer signature then
+    fails and the message goes no further (decision 16). Each candidate attestation is tried against the state before
     it enters the block, and if the filled block still does not transition the proposer
     falls back to a bare one — a bare block is a proposal, a missed slot is not. No check is
     made that an aggregate adds a vote the chain does not already have, so a block may
@@ -161,16 +173,121 @@ below say exactly what that leaves unverified.
     disk before the signature leaves. A validator it has never seen starts at the slot and
     epoch of first sight, so nothing another signer did earlier in that epoch can be
     contradicted. It is not an EIP-3076 interchange and imports none.
-14. **What a validator here does not do.** It does not aggregate: neither
-    `SignedAggregateAndProof` nor `SignedContributionAndProof` is produced, so its votes
-    reach blocks through other nodes' aggregators. It takes no builder's bid and
-    broadcasts no `SignedProposerPreferences`: every payload is self-built. It publishes no
-    data-column sidecar, so a proposed payload that carries blobs will be judged
-    unavailable by the PTC and the chain will go on without it; as a PTC member it reports
-    `blob_data_available` only for a payload with no blob. It does not subscribe to the
-    attestation subnets it publishes on, and has no discovery to find peers that do.
-    **This is a devnet validator.** On a network with blobs, builders, or a validator set
-    large enough to need its aggregation, it is not an honest one.
+14. **What a validator here does not do.** Through stage 3 this list held aggregation,
+    builders' bids, data-column sidecars and subnet subscription; stage 4 removed them
+    (decisions 15 to 19). What is left: it never re-orgs as proposer (decision 10), it
+    builds no payload *as a builder* for another proposer, and its key handling and
+    slashing protection are a devnet's (decision 13). **It is still a devnet validator**:
+    what it holds is in memory, and it has met no adversary.
+15. **Aggregation needs the subnets, so the node joins all of them.** An aggregator
+    aggregates what it heard. The node therefore subscribes to all 64
+    `beacon_attestation_{subnet}` topics and the four `sync_committee_{subnet}` topics,
+    validates what arrives on them like any gossip (decision 16), and pools it: a
+    `SingleAttestation` as a one-voter aggregate merged with the disjoint ones already
+    held, a `SyncCommitteeMessage` as a one-member contribution merged the same way (its
+    signature once per seat the member holds, which is what a block's aggregate is
+    verified against). Half way into the slot (`AGGREGATE_DUE_BPS_GLOAS`,
+    `CONTRIBUTION_DUE_BPS_GLOAS`) each of the node's validators signs its selection proof
+    — the slot under `DOMAIN_SELECTION_PROOF`, a `SyncAggregatorSelectionData` under
+    `DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF` — and, where `is_aggregator` /
+    `is_sync_committee_aggregator` selects it, broadcasts the widest aggregate the pool
+    holds for its committee or subcommittee. Joining every subnet is a devnet's answer:
+    the specification asks a node for two long-lived subnets by its identifier plus its
+    validators' duty subnets, found through discovery; that selection is not implemented,
+    and `MetaData` and the ENR say truthfully that all are joined.
+16. **A message is relayed when its handler accepted it.** Gossipsub holds a received
+    message until the application reports a verdict. The wire crate cannot give one — it
+    has no chain — so the message leaves as an event with its message ID, the node decodes
+    it and puts it to the chain task, and the task's answer is reported back
+    (`BeaconHandle::report`). `verity_chain::gloas::gossip` transcribes
+    `validate_*_gossip` for aggregates, attestations, sync messages, contributions,
+    proposer preferences and bids, each joined to the handler the message is for; blocks,
+    payload envelopes and PTC messages are validated by the fork-choice handlers
+    themselves — a block is relayed once its whole transition held — with only their
+    first-seen rules added (one block per proposer and slot, one PTC message per member
+    and slot). Three simplifications, each deliberate:
+    - **Accept or ignore, never reject.** `REJECT` differs from `IGNORE` only in scoring
+      the sender down, and no peer scoring is configured. A peer that sends invalid gossip
+      is not forwarded and not penalized.
+    - **Committees are read from the state of the block a message names**, where the
+      specification reads the head's. A message for which the two could differ is refused
+      (`on_attestation` already did this).
+    - **A vote that the payload is present is relayed only once an engine judged that
+      payload**, so a node without an engine counts such votes and passes none on.
+
+    A verdict is only worth something while gossipsub still holds the message, and a late
+    one can do harm: a sync message forwarded a slot late is an invalid message to the
+    peer that receives it. So the node reports no verdict older than
+    `verity_p2p::beacon::VERDICT_WINDOW` (three seconds), and the chain task is kept fast
+    enough to answer inside it — `get_head` runs at once after a block, a payload or a
+    column, and after votes only when the queue is empty.
+17. **A builder's bid is taken when the operator asks for builders, and when it pays
+    more.** A bid passes gossip validation only against the proposer's announced
+    preferences, so announcing them is the switch: `--target-gas-limit` makes the node
+    broadcast `SignedProposerPreferences` (fee recipient, target gas limit) for every slot
+    the lookahead gives its validators, once an epoch, each through the same validation a
+    peer's would pass. Validated bids are kept, the best per slot, parent block and parent
+    payload. At proposal the engine still builds a payload; the best bid replaces it when
+    `bid.value` exceeds the engine's `blockValue`, the block is produced around the
+    builder's signed bid, and the node reveals nothing — the payload and its columns are
+    the builder's. A bid the block does not transition with falls back to the self-built
+    payload. Without the flag nothing is announced and every proposal is self-built, with
+    the gas limit left where it is. Not done: trusted payments (`execution_payment` must
+    be zero, as gossip requires), and choosing by anything but value.
+18. **Data availability is sampled over the columns the node keeps.** A node samples
+    `max(SAMPLES_PER_SLOT, custody_group_count)` columns; the custody count here is never
+    below `SAMPLES_PER_SLOT` (8, and `VALIDATOR_CUSTODY_REQUIREMENT` or one group per 32 ETH
+    of its validators' effective balance when it validates), so what it samples is what it
+    keeps. The columns follow from the ENR's node identifier (`get_custody_groups`; one
+    column per group). `verity_chain::gloas::das` holds the sidecars and the rule;
+    `verity_crypto::kzg` checks each one (`verify_cell_kzg_proof_batch`, through
+    `rust_eth_kzg`) against the commitments in its block's bid.
+    - **In**: the node joins `data_column_sidecar_{subnet}` for its columns. A payload
+      envelope from gossip is imported only when every kept column of its block is here
+      and verified; until then it waits in the chain task, and half a second later the
+      columns still missing are asked of the peer that forwarded it
+      (`data_column_sidecars_by_root`). A range sync asks the peer for the node's columns
+      over each batch that has a block with blobs (`data_column_sidecars_by_range`).
+    - **Out**: both column protocols are served from what is held. A proposer that
+      self-builds extends the engine's blobs into cells (`compute_cells`; the proofs come
+      from `engine_getPayloadV6`'s bundle), publishes all 128 sidecars and keeps its own.
+      The sidecars and the envelope are published *before* the node verifies its own
+      columns — the one place it publishes what it has not yet checked. The check takes
+      seconds for a full block and the payload is due at the PTC's deadline; an engine
+      whose proofs do not match its own blobs is found by every other node as well, and
+      the payload is then left out as if it had never been revealed.
+    - **PTC**: `blob_data_available` is that same rule for the slot's block.
+    - **The exception, stated**: a payload fetched *by range* is imported with whatever
+      columns the serving peer had. The chain it is fetched from has already built on that
+      payload, and one peer need not keep this node's columns; choosing sync peers by the
+      custody they advertise is what closes this, and is not done. The custody count is
+      fixed at startup; sidecars live in memory and go when their block is pruned at
+      finalization, not after the specification's retention window.
+19. **Peers are found by discv5.** `verity_node::beacon::discovery` runs sigp's `discv5`
+    on the UDP port numbered as the TCP port, serving a record that carries `ip`, `tcp`,
+    `udp`, `quic`, `eth2`, `nfd`, `attnets`, `syncnets` and `cgc`. `--bootnode <ENR>` seeds
+    the table. While the node has fewer than sixteen peers it walks toward a random
+    identifier every ten seconds and dials every record on its fork digest that names an
+    IPv4 address and TCP port. Records are *not* chosen by the subnets or custody they
+    advertise. `--disable-discovery` turns it off. `discv5` 0.9 is used because it is the
+    line built on the `enr` and RustCrypto versions already in the tree.
+20. **Blocks and envelopes are served from what the chain task holds.** A peer that
+    missed a block on gossip asks for it by root, and one that is behind asks by range;
+    a client that is refused either gives the peer up (Lodestar bans it, Nimbus drops
+    it). All four protocols are answered — `beacon_blocks_by_range`,
+    `beacon_blocks_by_root`, `execution_payload_envelopes_by_range` and
+    `execution_payload_envelopes_by_root`. The chain task keeps each signed block the
+    store took and each envelope whose payload it verified, as they arrived, and drops
+    them with the store's own pruning at finalization. By range, blocks are those of the
+    chain the head ends, and envelopes only those of payloads that chain went on with —
+    the next block built on it, or the head is the full node
+    (`Store::canonical_payloads`); by root, whatever is held. `Status` therefore names the
+    finalized block's slot as `earliest_available_slot`, not the anchor's (and the slot
+    after the anchor until finality passes it: the checkpoint brought the anchor's state,
+    never its block). That is short of `MIN_EPOCHS_FOR_BLOCK_REQUESTS`: a node further
+    behind than this node's finalized block cannot sync from it. A request is answered
+    with nothing while the chain task's queue is full, there is no limit on how often a
+    peer may ask, and the node itself still asks by range only.
 
 ## What the wire needs that is easy to get wrong
 
@@ -187,14 +304,19 @@ below say exactly what that leaves unverified.
   `ping/1`, `goodbye/1`. Lighthouse treats an unsupported `Status`, `Ping` or `MetaData` as
   fatal for the peer.
 - **`custody_group_count` must be at least `CUSTODY_REQUIREMENT` (4).** Lighthouse answers
-  zero with `Goodbye(Fault)` and a ban, twenty seconds after the handshake. Verity stores no
-  columns; it advertises the floor because the field has no encoding for "none", and does
-  not register the data-column protocols. This overstatement ends when columns are stored.
+  zero with `Goodbye(Fault)` and a ban, twenty seconds after the handshake. Verity
+  advertises what it keeps (decision 18), which is never below eight.
+- **A gossip verdict has a deadline.** Gossipsub keeps a message awaiting validation only
+  while it is in the message cache (about four seconds at these parameters); a verdict
+  reported later forwards nothing.
+- **ENR values are RLP.** `eth2`, `nfd`, `attnets` and `syncnets` are byte strings holding
+  SSZ; `cgc` is an integer (big-endian, no leading zeros). Decoding `eth2` as a list of
+  bytes fails silently.
 - **TCP as well as QUIC.** Containerized devnets publish the TCP port; the lean network is
   QUIC-only. The `tcp` feature of libp2p is enabled for the beacon swarm.
-- **Being dialed needs an ENR.** Verity runs no discovery. With `--enr-address` it signs a
-  record carrying `ip`, `tcp`, `quic` and the `eth2` `ENRForkID`, which is the form
-  Lighthouse's `POST /lighthouse/add_peer` takes.
+- **Being dialed needs an ENR.** With `--enr-address` the record carries the address from
+  the start — the form Lighthouse's `POST /lighthouse/add_peer` and `--boot-nodes` take;
+  without it discovery fills the address in from what peers report.
 
 ## Verifying it
 
@@ -295,7 +417,140 @@ re-org, an attester slashing, an engine that is syncing or returns `INVALID`, an
 past a few epochs. The proposer boost, the PTC thresholds and the optimistic path have
 unit tests and no adversarial run.
 
-### What neither run exercised
+### Aggregation, data columns, relay and discovery (stage 4)
+
+The devnet needs blobs and needs to survive them. Add `additional_services: [spamoor]` with
+a `blob-combined` spammer, and set `supernode: true` on **every** participant. With one
+supernode and two ordinary nodes the Lighthouse nodes ban each other within minutes
+(`NotEnoughResponsesReturned` on `data_column_sidecars_by_root`, peer counts falling to
+0/1/1, finality lost) — seen twice with Verity attached and once, as a control, with no
+Verity on the network at all. It is not something Verity does, and a devnet in that state
+proves nothing about Verity.
+
+1. **Discovery, following and relay.** Run the image on the enclave's docker network — the
+   package publishes no UDP port to the host — with nothing but a bootnode:
+   `docker run --network kt-<enclave> --ip <free address> -v <genesis dir>:/data:ro <image>
+   beacon --network-config /data/config.yaml --checkpoint-sync-url http://<cl-1>:4000
+   --bootnode <cl-1's ENR> --enr-address <the same address>`. Expect `data column custody`,
+   `this node's record`, `dialing a discovered peer`, and within seconds `peer connected …
+   direction=Inbound` from the nodes that were never named: they found the record through
+   the bootnode. `synced … columns=N` shows columns fetched by range. Every thirty seconds
+   a `network` line counts what gossip did: `gossip_forwarded` must track
+   `gossip_accepted`, `gossip_columns` must grow, and `columns_served` grows as Lighthouse
+   asks for columns. `--verbose` adds `held payload imported` each time an envelope that
+   waited for its columns goes in.
+2. **Lighthouse's opinion.** `/lighthouse/peers` on each node must show Verity `connected`
+   with a `lighthouse_score` of 0 and a positive `gossipsub_score`; a node that relays
+   stale or invalid messages loses both.
+3. **As a validator.** The stage 3 steps, with `--target-gas-limit` added. Expect
+   additionally `aggregated … voters=N`, `sync contribution aggregated … participants=N`,
+   `proposer preferences announced` once an epoch per upcoming proposal, and at each
+   proposal `data columns published … published=128` between `proposed` and `payload
+   revealed`. The test for a payload is that the **next** block's
+   `parent_block_hash` is the proposed block's `block_hash`: a payload revealed late or
+   without its columns is voted absent by the PTC and built around, while the block stays
+   canonical.
+
+On 2026-12-20, on three all-supernode participants with 7 to 21 blobs in every block:
+
+- A follower given only node 1's ENR dialled it, was dialled by the other two within six
+  seconds, synced, and stayed connected to all three with a score of 0. In five minutes it
+  accepted and forwarded 26,027 of 27,188 gossip messages (the rest duplicates of an
+  aggregate or contribution already seen, and votes for a payload no engine had judged —
+  it ran without one), verified 360 column sidecars from gossip, imported 44 payloads that
+  had waited for their columns, and served 93 sidecars to Lighthouse. Head roots matched.
+- As the validator of 160–191 of 192, from slot 195 to slot 269: 11 blocks proposed, all
+  canonical on Lighthouse, each with 128 of 128 columns published and 9 to 19 blobs, and
+  all 11 payloads built on by the next proposer. 32 of 32 attestations included in the
+  first full epoch (27 of 32 in the epoch the sync ended in); 66 attestation aggregates
+  and 719 sync contributions published, the contributions with 128 of 128 participants;
+  48 PTC votes, all with `blob_data_available=true`. Lighthouse's gossipsub counted no
+  invalid message on any topic and kept Verity's score at 0. Finalized epochs 5 and 6
+  matched Lighthouse root for root; the run logged no warning.
+
+Four things these runs found, all fixed:
+
+- `get_head` after every gossip message. With every subnet subscribed a slot brings
+  hundreds of votes, the chain task fell tens of seconds behind, and verdicts arrived after
+  gossipsub had dropped the message (`Message not in cache`) — or, worse, in time to
+  forward a sync message that had gone stale (Lighthouse: `PastSlot`). The head is now
+  recomputed at once for a block, a payload or a column, and for votes when the queue is
+  empty; sync-message validation reads the published head; a verdict older than three
+  seconds is not reported at all.
+- The chain task's queue and the network's event buffer were sized for a node that heard
+  seven topics. Both are 2,048.
+- A proposer verified its own custody columns before publishing the rest and the
+  envelope: 2.7 seconds for 21 blobs, in a six-second slot. Four of seven payloads with
+  blobs were built around. Columns and envelope now go out first and the node's own check
+  follows (decision 18).
+- `eth2` in an ENR is sixteen bytes of RLP string, not a list.
+
+What it did **not** exercise: a builder's bid — nothing on the devnet bids, so `on_bid`,
+the choice between a bid and the engine's payload, and a slot whose payload is someone
+else's to reveal have unit tests only. Nor: a column that never arrives (every payload's
+data became available), a by-root column fetch that returns anything (Lighthouse answered
+each of the node's requests with nothing, the columns then arriving by gossip), a peer
+that sends an invalid column, discovery beyond four nodes on one subnet, a record without
+`--enr-address`, and the container image with the last fix in it — the validator run above
+used the host binary with `--peer`, because the registry was unreachable when the image
+was to be rebuilt.
+
+### Beside other clients (stage 4)
+
+The same two checks — a follower found by discovery, then a validator on one
+participant's keys — on devnets where Lighthouse is not the only other client. Each client
+was its default-branch image of the day (`ethpandaops/prysm-beacon-chain:develop`,
+`grandine:develop`, `lodestar:unstable`, `teku:master`, `nimbus-eth2:unstable`), every
+participant a supernode, blobs in every block. Seven participants at once did not hold
+together on an 8 GiB docker host before Verity joined (Lodestar was killed for memory and
+two more left the chain), so the clients were taken three at a time beside a Lighthouse
+whose validators Verity took over.
+
+On 2026-12-21:
+
+- **Prysm and Grandine** (with two Lighthouse, six-second slots). A follower anchored at
+  Grandine's finalized state with Prysm's record as its only bootnode, synced by range from
+  Prysm, and was dialled by the other three within three seconds. As a validator on 160–191
+  it proposed 15 blocks, all canonical with the payload built on and 128 of 128 columns
+  published; 31 and 32 of 32 attestations were included in the two epochs Lighthouse still
+  answered for; it logged no warning, and finalized epoch 15 with the same root as all three.
+- **Lodestar** (with two Lighthouse and a Teku that had left). Verity follows from
+  Lodestar's finalized state and its record, imports Lodestar's blocks, payloads and
+  columns, and all nine blocks it proposed were canonical on Lodestar with the payload
+  built on. But Lodestar bans Verity about a minute after each connection (`Goodbye` 251):
+  it asks the peer a message came from for the block by root, and Verity does not offer
+  `beacon_blocks_by_root`. Everything then reaches Verity through Lighthouse. Serving
+  blocks and envelopes by root is what staying connected to Lodestar and Nimbus needs.
+- **Nimbus** (with two Lighthouse, twelve-second slots — Nimbus refuses less on the mainnet
+  preset). Verity follows from Nimbus's finalized state and record, and syncs by range from
+  it. Nimbus then closes the connection within seconds, each time: it asks for
+  `execution_payload_envelopes_by_root`, which Verity does not offer. As a validator, with
+  Lighthouse as its one lasting peer, the five blocks Verity proposed in 44 slots were
+  canonical on Nimbus with the payload built on, and finalized epoch 4 agreed.
+- **Teku** left the others' chain within the first epoch of both devnets it was on, before
+  Verity was started, and said `Goodbye` (bad score) to Lighthouse; nothing can be said
+  about Verity beside it, except that Teku connected to Verity and took columns from it.
+
+Three things these runs found in Verity, all fixed:
+
+- `Ping` carried sequence number 0 while `MetaData` said 1. Prysm answers that with
+  `invalid sequence number` and drops the peer at the fifth; Lighthouse does not look.
+- The duty task handed its sync-committee messages to the chain task one at a time, each
+  waiting behind every other validator's for the same slot. With four nodes on the host the
+  vote step ended a median 3.5 seconds into a six-second slot and at worst 11.6, and
+  messages handed in after 5.5 seconds were refused as stale — 674 in twenty minutes. They
+  are now handed in together and awaited after.
+- The chain task recomputed the head after every column, thirty-two times a block for this
+  validator. It now does so only when the column released a held payload. With both, the
+  vote step ends a median 2.1 seconds in, at worst 3.8, and nothing is refused.
+
+And one in the network, not in Verity: Lighthouse scores Prysm and Grandine down for
+`NotEnoughResponsesReturned` on column requests even when every node is a supernode, and
+had banned Prysm on both Lighthouse nodes within twenty minutes. Finality held because
+Grandine — and Verity, which no client scored below zero except Lodestar above — stayed
+connected to both sides.
+
+### What no run exercised
 
 What these runs did **not** exercise, because a fresh devnet has none: deposits, exits,
 slashings, consolidations, builder deposits and withdrawals, and the sync-committee
@@ -310,20 +565,22 @@ mainnet's validator count it would not fit. Committee shuffling is likewise comp
 epoch without a cache. Stage 2 is a devnet follower; state diffing, caching and persistence
 belong to the port of the lean node's storage.
 
-## What stages 1 to 3 do not do
+## What stages 1 to 4 do not do
 
-No data availability check and no data-column sidecars, in either direction. No block,
-envelope or column serving; no by-root protocols; no gossip validation verdicts or relay;
-no discovery; no chain state persisted (the slashing-protection record is the one thing
-written to disk). No aggregation duties, no builder bids, no proposer re-orgs (decisions
-10 and 14).
+Blocks, envelopes and columns are served only from the finalized block on (decision 20),
+with no rate limit. No peer scoring, so no `REJECT`. No choice of peers by the subnets or custody they advertise, and no
+long-lived subnet selection: every attestation and sync subnet is joined. No column
+reconstruction and no blobs fetched from the engine: a column comes from gossip or from a
+peer, or the payload waits. No chain state persisted (the slashing-protection record is
+the one thing written to disk). No proposer re-orgs (decision 10). No builder of its own:
+bids are taken, never made.
 
-Stage 3 was taken out of the order this document first planned — the Engine API and
-validator duties arrived before the consensus-spec tests, gossip validation and the port of
-the lean pipeline — at the owner's direction. What that order was protecting is therefore
-still owed, and a validator run on this code is exposed to it until it lands: the
-consensus-spec vectors for the transition and fork choice (the fork-choice additions of
-decision 10 are covered by unit tests and one devnet run, not by the specification's own
-vectors), gossip validation and relay, then the port of the lean node pipeline
+Stages 3 and 4 were taken out of the order this document first planned — duties,
+aggregation and relay arrived before the consensus-spec tests and the port of the lean
+pipeline — at the owner's direction. What that order was protecting is therefore still
+owed, and a validator run on this code is exposed to it until it lands: the consensus-spec
+vectors for the transition, fork choice and gossip validation (the fork-choice additions
+of decision 10 and the gossip rules of decision 15 are covered by unit tests and devnet
+runs, not by the specification's own vectors), then the port of the lean node pipeline
 (verification stage, storage, sync) onto the Gloas types, and the removal of the lean
 code.

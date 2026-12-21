@@ -11,34 +11,57 @@
 //! whether a validator exists — so the checks run inside the import. A stage that batches
 //! the signatures that *can* be hoisted is a later, measurable optimisation.
 //!
-//! # The engine, the pool, and duties
+//! # The engine, the pool, the columns, and duties
 //!
-//! The task also owns the two things that must agree with the store: the execution engine's
-//! view of the head, and the pool of votes a proposer includes. Every payload is put to the
-//! engine as it is imported, and the engine is told the head whenever it moves. Validator
+//! The task also owns what must agree with the store: the execution engine's view of the
+//! head, the pool of votes a proposer includes and an aggregator aggregates, what gossip's
+//! first-seen rules remember, the data columns this node keeps, and the signed blocks and
+//! envelopes it answers peers' requests from. Every payload is put to the engine as it is
+//! imported, and the engine is told the head whenever it moves.
+//!
+//! Gossip validation is this task's verdict too ([`Gossip`]): a message is passed on to
+//! peers only when the handler it was for accepted it (`verity_chain::gloas::gossip`).
+//!
+//! A payload from gossip is imported only once the columns this node samples for its
+//! block are here ([`DATA_UNAVAILABLE`] until then; the envelope waits). One fetched by
+//! range is imported with whatever columns the serving peer had: the chain it is fetched
+//! from has already built on it, and one peer need not custody this node's columns.
+//!
+//! The head is recomputed when a block or a payload may have moved it — a column only when
+//! it released a held payload — and
+//! otherwise once the queue is empty: a slot brings hundreds of votes, and `get_head` after
+//! each would cost more than the votes do. Validator
 //! duties (`duties`) own no chain state: they ask this task what to sign — the store
 //! answers for the instant the question is handled — and hand their signed products back
 //! through the same queue everything else arrives on, waiting for room rather than being
 //! dropped (the lean node's channel ①).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use verity_chain::gloas::fork_choice::{PAYLOAD_DUE_BPS, UNKNOWN_BLOCK};
+pub use verity_chain::gloas::das::DATA_UNAVAILABLE;
+use verity_chain::gloas::das::{self, Columns};
+use verity_chain::gloas::fork_choice::{
+    PAYLOAD_ATTESTATION_DUE_BPS, PAYLOAD_DUE_BPS, UNKNOWN_BLOCK,
+};
+use verity_chain::gloas::gossip::{self, SEEN, Seen};
 use verity_chain::gloas::validator::{
-    self, BlockInputs, Pool, ProposalContext, PtcVote, SlotVotes,
+    self, BlockInputs, Pool, ProposalContext, PtcVote, Signing, SlotVotes,
 };
 use verity_chain::gloas::{
     Bls, ChainConfig, ExecutionHead, Head, Invalid, NoEngine, PayloadStatus, PayloadVerdict, Store,
 };
+use verity_crypto::kzg::Kzg;
 use verity_p2p::beacon::Status;
 use verity_types::gloas::{
-    Attestation, BeaconBlock, BlsPubkey, BlsSignature, Checkpoint, ExecutionPayloadBid, ForkDigest,
-    PayloadAttestationMessage, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
-    SyncCommitteeContribution,
+    Attestation, AttestationData, BeaconBlock, BlsPubkey, BlsSignature, Cell, Checkpoint,
+    DataColumnSidecar, ExecutionAddress, ForkDigest, KzgCommitment, KzgProof,
+    PayloadAttestationMessage, ProposerPreferences, SignedAggregateAndProof, SignedBeaconBlock,
+    SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    SignedProposerPreferences, SingleAttestation, SyncCommitteeContribution, SyncCommitteeMessage,
 };
 use verity_types::{Bytes32, Slot, ZERO_HASH};
 
@@ -47,11 +70,18 @@ use super::engine::EngineClient;
 
 /// Imports waiting for the chain task. Gossip beyond this is dropped before it is decoded
 /// further (the lean node's channel ③): a node that cannot keep up re-syncs by range.
-const QUEUE: usize = 256;
+/// Sized for the burst a slot brings at its attestation deadline, when every sync-committee
+/// member's message and every attester's vote arrive together.
+const QUEUE: usize = 2048;
 
-/// Envelopes kept while their block is still on its way: a self-built payload is gossiped
-/// within the same instant as its block and can overtake it. The oldest is dropped first.
+/// Envelopes kept while their block, or the columns of its blobs, are still on their way:
+/// a payload is gossiped within the same instant as its block and its columns, and can
+/// overtake either. The oldest is dropped first.
 const PENDING_ENVELOPES: usize = 8;
+
+/// The most sidecars one column request is answered with: a peer asking for more is given
+/// the first of them and asks again.
+const MAX_SIDECARS_SERVED: usize = 1024;
 
 /// How far behind the wall clock the head may be and still be told to the engine: one
 /// epoch, which is also as deep as geth lets its head be moved back.
@@ -84,6 +114,21 @@ impl Bls for BlstVerifier {
 
     fn aggregate_signatures(&self, signatures: &[BlsSignature]) -> Option<BlsSignature> {
         verity_crypto::bls::aggregate_signatures(signatures)
+    }
+}
+
+/// `verity-crypto`'s KZG, as the capability a column sidecar is checked with.
+struct CellVerifier(Arc<Kzg>);
+
+impl das::Kzg for CellVerifier {
+    fn verify_cells(
+        &self,
+        commitments: &[KzgCommitment],
+        column: u64,
+        cells: &[Cell],
+        proofs: &[KzgProof],
+    ) -> bool {
+        self.0.verify_cells(commitments, column, cells, proofs)
     }
 }
 
@@ -120,10 +165,12 @@ impl ChainView {
     /// What this node tells a peer about itself.
     ///
     /// The genesis checkpoint's root is zero by definition (`specs/phase0/p2p-interface.md`,
-    /// `Status`); every later one names its block. `earliest_available_slot` is the anchor
-    /// block's slot: nothing before it was ever held.
+    /// `Status`); every later one names its block. `earliest_available_slot` is the
+    /// finalized block's slot: blocks are kept, and served, from there on. The block at
+    /// `anchor_slot` is the exception — the checkpoint brought its state, never the
+    /// block — so until finality passes it the slot after is the earliest.
     #[must_use]
-    pub fn status(&self, fork_digest: ForkDigest, earliest_available_slot: Slot) -> Status {
+    pub fn status(&self, fork_digest: ForkDigest, anchor_slot: Slot) -> Status {
         Status {
             fork_digest,
             finalized_root: if self.finalized.epoch == 0 {
@@ -134,7 +181,11 @@ impl ChainView {
             finalized_epoch: self.finalized.epoch,
             head_root: self.head.root,
             head_slot: self.head.slot,
-            earliest_available_slot,
+            earliest_available_slot: if self.finalized_slot > anchor_slot {
+                self.finalized_slot
+            } else {
+                Slot(anchor_slot.0 + 1)
+            },
         }
     }
 }
@@ -144,17 +195,128 @@ type Reply<T> = oneshot::Sender<Result<T, Invalid>>;
 /// The validators a duty question is asked for.
 pub type Validators = Arc<[u64]>;
 
+/// A message that is validated as gossip: one heard on a topic, or one of this node's own
+/// that is about to be published on it and is held to the same rules.
+#[derive(Debug)]
+pub enum Gossip {
+    /// `beacon_aggregate_and_proof`.
+    Aggregate(SignedAggregateAndProof),
+    /// `beacon_attestation_{subnet}`.
+    Attestation(SingleAttestation, u8),
+    /// `sync_committee_{subnet}`.
+    SyncMessage(SyncCommitteeMessage, u8),
+    /// `sync_committee_contribution_and_proof`.
+    Contribution(SignedContributionAndProof),
+    /// `proposer_preferences`.
+    Preferences(SignedProposerPreferences),
+    /// `execution_payload_bid`.
+    Bid(SignedExecutionPayloadBid),
+    /// `data_column_sidecar_{subnet}`; no subnet for one fetched by request or built here.
+    Column(DataColumnSidecar, Option<u8>),
+}
+
+/// Which sidecars a peer asks for.
+#[derive(Debug)]
+pub enum ColumnsQuery {
+    /// `columns` of the canonical blocks in `[start, start + count)`.
+    Range {
+        /// First slot.
+        start: Slot,
+        /// Number of slots.
+        count: u64,
+        /// The columns.
+        columns: Vec<u64>,
+    },
+    /// Columns of blocks named by root.
+    Roots(Vec<(Bytes32, Vec<u64>)>),
+}
+
+/// Which blocks, or which blocks' payload envelopes, a peer asks for.
+#[derive(Debug)]
+pub enum BlocksQuery {
+    /// Those of the canonical chain in `[start, start + count)`.
+    Range {
+        /// First slot.
+        start: Slot,
+        /// Number of slots.
+        count: u64,
+    },
+    /// Those of the blocks named by root.
+    Roots(Vec<Bytes32>),
+}
+
 enum Command {
-    Block(Box<SignedBeaconBlock>, Reply<Bytes32>),
-    Envelope(Box<SignedExecutionPayloadEnvelope>, Reply<()>),
-    /// A vote: an aggregate from gossip, or one of this node's own.
+    /// A block, and whether it came by gossip.
+    Block(Box<SignedBeaconBlock>, bool, Reply<Bytes32>),
+    /// An envelope, and whether its block's data must be here first.
+    Envelope(Box<SignedExecutionPayloadEnvelope>, bool, Reply<()>),
+    /// One of this node's own attestations.
     Attestation(Box<Attestation>, Reply<()>),
     PayloadAttestation(Box<PayloadAttestationMessage>, Reply<()>),
-    Contribution(Box<SyncCommitteeContribution>, Reply<()>),
+    Gossip(Box<Gossip>, Reply<()>),
     Votes(Slot, Validators, Reply<SlotVotes>),
     PtcVote(Slot, Validators, Reply<Option<PtcVote>>),
     Proposal(Slot, Validators, Reply<Option<ProposalContext>>),
     Produce(Box<Production>, Reply<BeaconBlock>),
+    Aggregate(Box<AttestationData>, u64, Reply<Option<Attestation>>),
+    Contribution(Slot, Bytes32, u8, Reply<Option<SyncCommitteeContribution>>),
+    Preferences(
+        Validators,
+        ExecutionAddress,
+        u64,
+        Reply<Option<(Signing, Vec<ProposerPreferences>)>>,
+    ),
+    Bid(
+        Slot,
+        Bytes32,
+        Bytes32,
+        Reply<Option<SignedExecutionPayloadBid>>,
+    ),
+    MissingColumns(Bytes32, Reply<Vec<u64>>),
+    Columns(ColumnsQuery, Reply<Vec<DataColumnSidecar>>),
+    Blocks(BlocksQuery, Reply<Vec<Arc<SignedBeaconBlock>>>),
+    Envelopes(BlocksQuery, Reply<Vec<Arc<SignedExecutionPayloadEnvelope>>>),
+}
+
+/// What a command leaves owed to the published view, least first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum After {
+    /// A vote, which may move the head: the view is recomputed once the queue is empty.
+    Vote,
+    /// A block or a payload — a held one a column released included: recomputed at once.
+    Publish,
+}
+
+impl After {
+    /// `None` for a command that changes nothing the view shows.
+    const fn of(command: &Command) -> Option<Self> {
+        match command {
+            Command::Block(..) | Command::Envelope(..) => Some(Self::Publish),
+            Command::Attestation(..) | Command::PayloadAttestation(..) => Some(Self::Vote),
+            Command::Gossip(message, _) => match **message {
+                Gossip::Aggregate(_) | Gossip::Attestation(..) => Some(Self::Vote),
+                // A column moves nothing by itself; the payload it releases does
+                // (`apply_pending`).
+                Gossip::Column(..)
+                | Gossip::SyncMessage(..)
+                | Gossip::Contribution(_)
+                | Gossip::Preferences(_)
+                | Gossip::Bid(_) => None,
+            },
+            Command::Votes(..)
+            | Command::PtcVote(..)
+            | Command::Proposal(..)
+            | Command::Produce(..)
+            | Command::Aggregate(..)
+            | Command::Contribution(..)
+            | Command::Preferences(..)
+            | Command::Bid(..)
+            | Command::MissingColumns(..)
+            | Command::Columns(..)
+            | Command::Blocks(..)
+            | Command::Envelopes(..) => None,
+        }
+    }
 }
 
 /// What a proposer hands back once the engine built its payload.
@@ -175,6 +337,7 @@ pub const OPTIMISTIC: Invalid = Invalid("the head is optimistic");
 pub struct ChainHandle {
     commands: mpsc::Sender<Command>,
     view: watch::Receiver<ChainView>,
+    custody: Arc<[u64]>,
 }
 
 impl ChainHandle {
@@ -207,13 +370,19 @@ impl ChainHandle {
         answer.await.map_err(|_| STOPPED)?
     }
 
+    /// The data columns this node keeps, sorted.
+    #[must_use]
+    pub fn custody(&self) -> &[u64] {
+        &self.custody
+    }
+
     /// Imports a block, waiting for room in the queue. Returns its root.
     ///
     /// # Errors
     ///
     /// The [`Invalid`] the store rejected it with.
     pub async fn import_block(&self, block: SignedBeaconBlock) -> Result<Bytes32, Invalid> {
-        self.ask(|reply| Command::Block(Box::new(block), reply))
+        self.ask(|reply| Command::Block(Box::new(block), false, reply))
             .await
     }
 
@@ -221,12 +390,26 @@ impl ChainHandle {
     ///
     /// # Errors
     ///
-    /// The [`Invalid`] the store rejected it with.
+    /// [`DATA_UNAVAILABLE`] while the block's columns are missing — the envelope is kept
+    /// and applied when they arrive — or the [`Invalid`] the store rejected it with.
     pub async fn import_envelope(
         &self,
         envelope: SignedExecutionPayloadEnvelope,
     ) -> Result<(), Invalid> {
-        self.ask(|reply| Command::Envelope(Box::new(envelope), reply))
+        self.ask(|reply| Command::Envelope(Box::new(envelope), true, reply))
+            .await
+    }
+
+    /// Imports a payload envelope fetched by range, with whatever columns were had.
+    ///
+    /// # Errors
+    ///
+    /// The [`Invalid`] the store rejected it with.
+    pub async fn import_synced_envelope(
+        &self,
+        envelope: SignedExecutionPayloadEnvelope,
+    ) -> Result<(), Invalid> {
+        self.ask(|reply| Command::Envelope(Box::new(envelope), false, reply))
             .await
     }
 
@@ -234,9 +417,10 @@ impl ChainHandle {
     ///
     /// # Errors
     ///
-    /// [`BUSY`], or the [`Invalid`] the store rejected it with.
+    /// [`BUSY`]; [`SEEN`] for a block already held, or a second one of its proposer for
+    /// its slot; or the [`Invalid`] the store rejected it with.
     pub async fn offer_block(&self, block: SignedBeaconBlock) -> Result<Bytes32, Invalid> {
-        self.offer(|reply| Command::Block(Box::new(block), reply))
+        self.offer(|reply| Command::Block(Box::new(block), true, reply))
             .await
     }
 
@@ -244,22 +428,35 @@ impl ChainHandle {
     ///
     /// # Errors
     ///
-    /// [`BUSY`], or the [`Invalid`] the store rejected it with.
+    /// [`BUSY`], [`DATA_UNAVAILABLE`] (see [`Self::import_envelope`]), or the [`Invalid`]
+    /// the store rejected it with.
     pub async fn offer_envelope(
         &self,
         envelope: SignedExecutionPayloadEnvelope,
     ) -> Result<(), Invalid> {
-        self.offer(|reply| Command::Envelope(Box::new(envelope), reply))
+        self.offer(|reply| Command::Envelope(Box::new(envelope), true, reply))
             .await
     }
 
-    /// Queues an aggregate from gossip: counted as votes, and kept for a proposal.
+    /// Queues a message from gossip for validation and its handler: [`BUSY`] when the
+    /// queue is full. `Ok` means it may be passed on.
     ///
     /// # Errors
     ///
-    /// [`BUSY`], or the [`Invalid`] the store rejected it with.
-    pub async fn offer_attestation(&self, attestation: Attestation) -> Result<(), Invalid> {
-        self.offer(|reply| Command::Attestation(Box::new(attestation), reply))
+    /// [`BUSY`], or the [`Invalid`] it was refused with.
+    pub async fn gossip(&self, message: Gossip) -> Result<(), Invalid> {
+        self.offer(|reply| Command::Gossip(Box::new(message), reply))
+            .await
+    }
+
+    /// Hands in one of this node's own messages, or a sidecar it fetched, to the same
+    /// validation, waiting for room. `Ok` means it may be published.
+    ///
+    /// # Errors
+    ///
+    /// The [`Invalid`] it was refused with.
+    pub async fn submit(&self, message: Gossip) -> Result<(), Invalid> {
+        self.ask(|reply| Command::Gossip(Box::new(message), reply))
             .await
     }
 
@@ -273,19 +470,6 @@ impl ChainHandle {
         message: PayloadAttestationMessage,
     ) -> Result<(), Invalid> {
         self.offer(|reply| Command::PayloadAttestation(Box::new(message), reply))
-            .await
-    }
-
-    /// Queues a sync-committee contribution from gossip.
-    ///
-    /// # Errors
-    ///
-    /// [`BUSY`], or the [`Invalid`] it was refused with.
-    pub async fn offer_contribution(
-        &self,
-        contribution: SyncCommitteeContribution,
-    ) -> Result<(), Invalid> {
-        self.offer(|reply| Command::Contribution(Box::new(contribution), reply))
             .await
     }
 
@@ -360,7 +544,7 @@ impl ChainHandle {
         context: ProposalContext,
         randao_reveal: BlsSignature,
         graffiti: Bytes32,
-        bid: ExecutionPayloadBid,
+        bid: SignedExecutionPayloadBid,
     ) -> Result<BeaconBlock, Invalid> {
         let production = Box::new(Production {
             context,
@@ -372,18 +556,121 @@ impl ChainHandle {
         });
         self.ask(|reply| Command::Produce(production, reply)).await
     }
+
+    /// The widest aggregate held for `data` from `committee`.
+    ///
+    /// # Errors
+    ///
+    /// Only when the chain task has stopped.
+    pub async fn aggregate(
+        &self,
+        data: AttestationData,
+        committee: u64,
+    ) -> Result<Option<Attestation>, Invalid> {
+        self.ask(|reply| Command::Aggregate(Box::new(data), committee, reply))
+            .await
+    }
+
+    /// What is held of one sync subcommittee's signatures over `root` at `slot`.
+    ///
+    /// # Errors
+    ///
+    /// Only when the chain task has stopped.
+    pub async fn contribution(
+        &self,
+        slot: Slot,
+        root: Bytes32,
+        subcommittee: u8,
+    ) -> Result<Option<SyncCommitteeContribution>, Invalid> {
+        self.ask(|reply| Command::Contribution(slot, root, subcommittee, reply))
+            .await
+    }
+
+    /// The preferences the proposers among `validators` announce for their coming slots.
+    ///
+    /// # Errors
+    ///
+    /// [`OPTIMISTIC`], or when the chain task has stopped.
+    pub async fn preferences(
+        &self,
+        validators: Validators,
+        fee_recipient: ExecutionAddress,
+        target_gas_limit: u64,
+    ) -> Result<Option<(Signing, Vec<ProposerPreferences>)>, Invalid> {
+        self.ask(|reply| Command::Preferences(validators, fee_recipient, target_gas_limit, reply))
+            .await
+    }
+
+    /// The best builder's bid heard for a block at `slot` on `parent_root` whose payload
+    /// builds on `parent_block_hash`.
+    ///
+    /// # Errors
+    ///
+    /// Only when the chain task has stopped.
+    pub async fn bid(
+        &self,
+        slot: Slot,
+        parent_root: Bytes32,
+        parent_block_hash: Bytes32,
+    ) -> Result<Option<SignedExecutionPayloadBid>, Invalid> {
+        self.ask(|reply| Command::Bid(slot, parent_root, parent_block_hash, reply))
+            .await
+    }
+
+    /// The custody columns of `root`'s block that are not here.
+    ///
+    /// # Errors
+    ///
+    /// Only when the chain task has stopped.
+    pub async fn missing_columns(&self, root: Bytes32) -> Result<Vec<u64>, Invalid> {
+        self.ask(|reply| Command::MissingColumns(root, reply)).await
+    }
+
+    /// The sidecars held that `query` names, for a peer that asked.
+    ///
+    /// # Errors
+    ///
+    /// [`BUSY`]: a peer's request does not wait on the chain.
+    pub async fn columns(&self, query: ColumnsQuery) -> Result<Vec<DataColumnSidecar>, Invalid> {
+        self.offer(|reply| Command::Columns(query, reply)).await
+    }
+
+    /// The signed blocks held that `query` names, for a peer that asked.
+    ///
+    /// # Errors
+    ///
+    /// [`BUSY`]: a peer's request does not wait on the chain.
+    pub async fn blocks(&self, query: BlocksQuery) -> Result<Vec<Arc<SignedBeaconBlock>>, Invalid> {
+        self.offer(|reply| Command::Blocks(query, reply)).await
+    }
+
+    /// The payload envelopes held that `query` names, for a peer that asked. By range,
+    /// only those of payloads the canonical chain went on with.
+    ///
+    /// # Errors
+    ///
+    /// [`BUSY`]: a peer's request does not wait on the chain.
+    pub async fn envelopes(
+        &self,
+        query: BlocksQuery,
+    ) -> Result<Vec<Arc<SignedExecutionPayloadEnvelope>>, Invalid> {
+        self.offer(|reply| Command::Envelopes(query, reply)).await
+    }
 }
 
 /// Starts the chain task over `store`. It stops when every handle is dropped.
 ///
 /// Without an `engine` every payload is admitted optimistically and the head is never
-/// anything else: the node follows, and no duty is answered.
+/// anything else: the node follows, and no duty is answered. `custody` is the data columns
+/// the node keeps, sorted.
 #[must_use]
 pub fn spawn(
     store: Store,
     spec: &NetworkSpec,
     genesis_time: u64,
     engine: Option<EngineClient>,
+    custody: Vec<u64>,
+    kzg: Arc<Kzg>,
 ) -> (ChainHandle, JoinHandle<()>) {
     let clock = Clock {
         genesis_time,
@@ -394,6 +681,9 @@ pub fn spawn(
     let task = ChainTask {
         store,
         pool: Pool::default(),
+        seen: Seen::default(),
+        columns: Columns::new(custody.clone()),
+        kzg: CellVerifier(kzg),
         engine,
         told: None,
         config: spec.chain.clone(),
@@ -401,9 +691,16 @@ pub fn spawn(
         queue,
         publish,
         pending: VecDeque::new(),
+        blocks: HashMap::new(),
+        envelopes: HashMap::new(),
+        stale: None,
     };
     (
-        ChainHandle { commands, view },
+        ChainHandle {
+            commands,
+            view,
+            custody: Arc::from(custody),
+        },
         tokio::task::spawn_blocking(move || task.run()),
     )
 }
@@ -478,6 +775,11 @@ struct ChainTask {
     store: Store,
     /// The votes a proposal is filled from.
     pool: Pool,
+    /// What gossip's first-seen rules remember, and the bids and preferences heard.
+    seen: Seen,
+    /// The data columns kept.
+    columns: Columns,
+    kzg: CellVerifier,
     engine: Option<EngineClient>,
     /// What the engine was last told the head is.
     told: Option<ExecutionHead>,
@@ -485,8 +787,15 @@ struct ChainTask {
     clock: Clock,
     queue: mpsc::Receiver<Command>,
     publish: watch::Sender<ChainView>,
-    /// Envelopes whose block is not in the store yet.
+    /// Envelopes whose block, or whose block's columns, are not here yet.
     pending: VecDeque<Box<SignedExecutionPayloadEnvelope>>,
+    /// The signed blocks the store holds, as they arrived, for peers that ask. The
+    /// anchor's is not among them: it was never received.
+    blocks: HashMap<Bytes32, Arc<SignedBeaconBlock>>,
+    /// The envelopes of the payloads the store verified, by block root, likewise.
+    envelopes: HashMap<Bytes32, Arc<SignedExecutionPayloadEnvelope>>,
+    /// What the published view is behind by, if anything.
+    stale: Option<After>,
 }
 
 impl ChainTask {
@@ -496,32 +805,60 @@ impl ChainTask {
             if slot > self.store.current_slot() {
                 self.store.on_tick(slot);
                 self.pool.prune(slot);
+                self.seen.prune(slot);
+                // The votes queued for the new slot now count.
+                self.stale = Some(After::Publish);
             }
+            let after = After::of(&command);
             self.handle(command);
-            self.refresh();
+            self.stale = self.stale.max(after);
+            // A vote may move the head; the view catches up when the burst it came in is
+            // through. Everything else that moves it is published at once.
+            if self.stale == Some(After::Publish)
+                || (self.stale == Some(After::Vote) && self.queue.is_empty())
+            {
+                self.refresh();
+                self.stale = None;
+            }
         }
     }
 
     fn handle(&mut self, command: Command) {
         let bls = &BlstVerifier;
         match command {
-            Command::Block(block, reply) => {
+            Command::Block(block, gossiped, reply) => {
                 let known = self.store.len();
                 let elapsed = self.clock.elapsed_in(block.message.slot);
-                let result = self.store.on_block(&self.config, bls, &block, elapsed);
-                if let (Ok(root), true) = (result, self.store.len() != known) {
-                    self.apply_pending(root);
-                    self.imported(&block);
+                let mut result = self.store.on_block(&self.config, bls, &block, elapsed);
+                if let Ok(root) = result {
+                    let new = self.store.len() != known;
+                    // One block per proposer and slot is passed on: a second is an
+                    // equivocation, which fork choice still has to know of.
+                    let first = self
+                        .seen
+                        .first_block(block.message.slot, block.message.proposer_index.0);
+                    if gossiped && !(new && first) {
+                        result = Err(SEEN);
+                    }
+                    if new {
+                        self.apply_pending(root);
+                        self.imported(&block);
+                        self.blocks.insert(root, Arc::from(block));
+                    }
                 }
                 let _ = reply.send(result);
             }
-            Command::Envelope(envelope, reply) => {
-                let result = self.import_envelope(&envelope);
-                if result == Err(UNKNOWN_BLOCK) {
-                    if self.pending.len() == PENDING_ENVELOPES {
-                        self.pending.pop_front();
-                    }
-                    self.pending.push_back(envelope);
+            Command::Envelope(envelope, data_required, reply) => {
+                let root = envelope.message.beacon_block_root;
+                let result = if self.store.has_payload(&root) {
+                    Err(SEEN)
+                } else {
+                    self.import_envelope(&envelope, data_required)
+                };
+                if result == Err(UNKNOWN_BLOCK) || result == Err(DATA_UNAVAILABLE) {
+                    self.keep_pending(envelope);
+                } else if result.is_ok() {
+                    self.envelopes.insert(root, Arc::from(envelope));
                 }
                 let _ = reply.send(result);
             }
@@ -533,23 +870,64 @@ impl ChainTask {
                 let _ = reply.send(result);
             }
             Command::PayloadAttestation(message, reply) => {
-                let result = self.store.on_payload_attestation_message(
-                    bls,
-                    message.validator_index.0,
-                    &message.data,
-                    &message.signature,
-                );
+                let (slot, member) = (message.data.slot, message.validator_index.0);
+                let result = if self.seen.has_ptc_vote(slot, member) {
+                    Err(SEEN)
+                } else {
+                    self.store.on_payload_attestation_message(
+                        bls,
+                        member,
+                        &message.data,
+                        &message.signature,
+                    )
+                };
                 if result.is_ok() {
+                    self.seen.first_ptc_vote(slot, member);
                     self.pool.insert_payload_attestation(*message);
                 }
                 let _ = reply.send(result);
             }
-            Command::Contribution(contribution, reply) => {
-                let result = validator::verify_contribution(bls, &self.store, &contribution);
-                if result.is_ok() {
-                    self.pool.insert_contribution(*contribution);
-                }
-                let _ = reply.send(result);
+            Command::Gossip(message, reply) => {
+                let _ = reply.send(self.on_gossip(*message));
+            }
+            Command::Aggregate(data, committee, reply) => {
+                let _ = reply.send(Ok(self.pool.aggregate(&data, committee).cloned()));
+            }
+            Command::Contribution(slot, root, subcommittee, reply) => {
+                let held = self
+                    .pool
+                    .contribution(slot, &root, usize::from(subcommittee));
+                let _ = reply.send(Ok(held.cloned()));
+            }
+            Command::Preferences(validators, fee_recipient, target_gas_limit, reply) => {
+                let _ = reply.send(self.judged_head().map(|()| {
+                    validator::proposer_preferences(
+                        &self.store,
+                        &validators,
+                        fee_recipient,
+                        target_gas_limit,
+                    )
+                }));
+            }
+            Command::Bid(slot, parent_root, parent_block_hash, reply) => {
+                let bid = self.seen.bid(slot, &parent_root, &parent_block_hash);
+                let _ = reply.send(Ok(bid.cloned()));
+            }
+            Command::MissingColumns(root, reply) => {
+                let _ = reply.send(Ok(self.columns.missing(&self.store, &root)));
+            }
+            Command::Columns(query, reply) => {
+                let _ = reply.send(Ok(self.sidecars(query)));
+            }
+            Command::Blocks(query, reply) => {
+                let roots = self.roots(query, Store::canonical_roots);
+                let held = roots.iter().filter_map(|root| self.blocks.get(root));
+                let _ = reply.send(Ok(held.cloned().collect()));
+            }
+            Command::Envelopes(query, reply) => {
+                let roots = self.roots(query, Store::canonical_payloads);
+                let held = roots.iter().filter_map(|root| self.envelopes.get(root));
+                let _ = reply.send(Ok(held.cloned().collect()));
             }
             Command::Votes(slot, validators, reply) => {
                 let _ = reply.send(self.judged_head().and_then(|()| {
@@ -557,10 +935,11 @@ impl ChainTask {
                 }));
             }
             Command::PtcVote(slot, validators, reply) => {
-                let _ = reply.send(
-                    self.judged_head()
-                        .and_then(|()| validator::ptc_vote(&self.store, slot, &validators)),
-                );
+                let _ = reply.send(self.judged_head().and_then(|()| {
+                    validator::ptc_vote(&self.store, slot, &validators, |root| {
+                        self.columns.is_available(&self.store, root)
+                    })
+                }));
             }
             Command::Proposal(slot, validators, reply) => {
                 let _ = reply.send(self.judged_head().and_then(|()| {
@@ -591,11 +970,149 @@ impl ChainTask {
         Ok(())
     }
 
+    /// Validation and the handler of one gossip message.
+    fn on_gossip(&mut self, message: Gossip) -> Result<(), Invalid> {
+        let bls = &BlstVerifier;
+        match message {
+            Gossip::Aggregate(signed) => gossip::on_aggregate_and_proof(
+                bls,
+                &mut self.store,
+                &mut self.pool,
+                &mut self.seen,
+                &signed,
+            ),
+            Gossip::Attestation(single, subnet) => gossip::on_single_attestation(
+                bls,
+                &mut self.store,
+                &mut self.pool,
+                &mut self.seen,
+                &single,
+                subnet,
+            ),
+            Gossip::SyncMessage(message, subnet) => {
+                let head_root = self.publish.borrow().head.root;
+                gossip::on_sync_message(
+                    bls,
+                    &self.store,
+                    &mut self.pool,
+                    &mut self.seen,
+                    &message,
+                    subnet,
+                    &head_root,
+                )
+            }
+            Gossip::Contribution(signed) => gossip::on_contribution_and_proof(
+                bls,
+                &self.store,
+                &mut self.pool,
+                &mut self.seen,
+                &signed,
+            ),
+            Gossip::Preferences(signed) => gossip::on_proposer_preferences(
+                &self.config,
+                bls,
+                &self.store,
+                &mut self.seen,
+                &signed,
+            ),
+            Gossip::Bid(signed) => {
+                let previous = Slot(signed.message.slot.0.saturating_sub(1));
+                let after_ptc_deadline = self.clock.elapsed_in(previous)
+                    >= self.config.slot_duration_ms * PAYLOAD_ATTESTATION_DUE_BPS / 10_000;
+                gossip::on_bid(
+                    &self.config,
+                    bls,
+                    &self.store,
+                    &mut self.seen,
+                    &signed,
+                    after_ptc_deadline,
+                )
+            }
+            Gossip::Column(sidecar, subnet) => {
+                let root = sidecar.beacon_block_root;
+                self.columns
+                    .on_sidecar(&self.kzg, &self.store, sidecar, subnet)?;
+                if self.columns.is_available(&self.store, &root) {
+                    self.apply_pending(root);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The sidecars held that a peer's request names, in slot and column order.
+    fn sidecars(&self, query: ColumnsQuery) -> Vec<DataColumnSidecar> {
+        let wanted: Vec<(Bytes32, Vec<u64>)> = match query {
+            ColumnsQuery::Range {
+                start,
+                count,
+                columns,
+            } => self
+                .store
+                .canonical_roots(start)
+                .into_iter()
+                .take_while(|(slot, _)| slot.0 - start.0 < count)
+                .map(|(_, root)| (root, columns.clone()))
+                .collect(),
+            ColumnsQuery::Roots(roots) => roots,
+        };
+        wanted
+            .iter()
+            .flat_map(|(root, columns)| {
+                columns
+                    .iter()
+                    .filter_map(|index| self.columns.get(root, *index))
+            })
+            .take(MAX_SIDECARS_SERVED)
+            .cloned()
+            .collect()
+    }
+
+    /// The block roots a peer's request names, oldest first; by range, those `canonical`
+    /// finds on the chain the head ends.
+    fn roots(
+        &self,
+        query: BlocksQuery,
+        canonical: fn(&Store, Slot) -> Vec<(Slot, Bytes32)>,
+    ) -> Vec<Bytes32> {
+        match query {
+            BlocksQuery::Range { start, count } => canonical(&self.store, start)
+                .into_iter()
+                .take_while(|(slot, _)| slot.0 - start.0 < count)
+                .map(|(_, root)| root)
+                .collect(),
+            BlocksQuery::Roots(roots) => roots,
+        }
+    }
+
+    fn keep_pending(&mut self, envelope: Box<SignedExecutionPayloadEnvelope>) {
+        let root = envelope.message.beacon_block_root;
+        if self
+            .pending
+            .iter()
+            .any(|kept| kept.message.beacon_block_root == root)
+        {
+            return;
+        }
+        if self.pending.len() == PENDING_ENVELOPES {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(envelope);
+    }
+
     fn import_envelope(
         &mut self,
         envelope: &SignedExecutionPayloadEnvelope,
+        data_required: bool,
     ) -> Result<(), Invalid> {
         let block_root = envelope.message.beacon_block_root;
+        // `is_data_available`, where `on_execution_payload_envelope` asserts it.
+        if data_required
+            && self.store.contains(&block_root)
+            && !self.columns.is_available(&self.store, &block_root)
+        {
+            return Err(DATA_UNAVAILABLE);
+        }
         let timely = self.store.slot_of(&block_root).is_some_and(|slot| {
             self.clock.elapsed_in(slot) < self.config.slot_duration_ms * PAYLOAD_DUE_BPS / 10_000
         });
@@ -617,7 +1134,9 @@ impl ChainTask {
         }
     }
 
-    /// Applies the envelope that was waiting for the block just imported, if there is one.
+    /// Applies the envelope that was waiting for the block just imported, or for the
+    /// column that just completed its data, if there is one. One whose columns are still
+    /// missing goes on waiting.
     fn apply_pending(&mut self, block_root: Bytes32) {
         let Some(position) = self
             .pending
@@ -626,10 +1145,19 @@ impl ChainTask {
         else {
             return;
         };
-        if let Some(envelope) = self.pending.remove(position)
-            && let Err(reason) = self.import_envelope(&envelope)
-        {
-            tracing::debug!(block_root = %short(&block_root), %reason, "pending envelope rejected");
+        let Some(envelope) = self.pending.remove(position) else {
+            return;
+        };
+        match self.import_envelope(&envelope, true) {
+            Ok(()) => {
+                self.stale = Some(After::Publish);
+                self.envelopes.insert(block_root, Arc::from(envelope));
+                tracing::debug!(block_root = %short(&block_root), "held payload imported");
+            }
+            Err(reason) if reason == DATA_UNAVAILABLE => self.pending.push_back(envelope),
+            Err(reason) => {
+                tracing::debug!(block_root = %short(&block_root), %reason, "pending envelope rejected");
+            }
         }
     }
 
@@ -675,6 +1203,9 @@ impl ChainTask {
         // Finality advances on an import or on the tick into a new epoch; either way it is
         // first seen here.
         if view.finalized != before.finalized {
+            self.columns.prune(&self.store);
+            self.blocks.retain(|root, _| self.store.contains(root));
+            self.envelopes.retain(|root, _| self.store.contains(root));
             tracing::info!(
                 epoch = view.finalized.epoch,
                 root = %hex::encode(view.finalized.root),

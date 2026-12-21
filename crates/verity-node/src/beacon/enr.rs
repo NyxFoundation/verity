@@ -1,15 +1,18 @@
-//! This node's own ENR: how a beacon client is told where to dial it.
+//! This node's own ENR: how other beacon nodes find it and learn what it serves.
 //!
-//! Verity runs no discovery, so the record is never gossiped. It exists because a record is
-//! the form other clients take a peer in — Lighthouse's `POST /lighthouse/add_peer` and
-//! `--boot-nodes`, for instance — and a node that can only dial is half of an interop test.
+//! The record is what discovery hands out (`super::discovery`), and the form other clients
+//! take a peer in — Lighthouse's `POST /lighthouse/add_peer` and `--boot-nodes`, for
+//! instance.
 //!
-//! The record carries what a dialer reads: `ip`, `tcp`, `quic`, the secp256k1 key the libp2p
-//! identity is derived from, and `eth2`, the `ENRForkID` a peer checks before spending a
-//! connection (`specs/phase0/p2p-interface.md`, "ENR structure").
+//! It carries what a dialer reads — `ip`, `tcp`, `udp` (discovery), `quic`, and the
+//! secp256k1 key the libp2p identity is derived from — and what a peer checks before
+//! spending a connection (`specs/phase0/p2p-interface.md`, "ENR structure", as amended by
+//! Altair and Fulu): `eth2`, the `ENRForkID`; `nfd`, the next fork's digest; `attnets` and
+//! `syncnets`, the subnets joined; and `cgc`, the custody group count.
 
 use std::net::Ipv4Addr;
 
+use discv5::enr::CombinedKey;
 use verity_p2p::identity::Keypair;
 use verity_types::gloas::ForkDigest;
 
@@ -18,38 +21,65 @@ use super::config::NetworkSpec;
 /// `FAR_FUTURE_EPOCH`: the `next_fork_epoch` of a node that knows of no next fork.
 const FAR_FUTURE_EPOCH: u64 = u64::MAX;
 
-type Record = enr::Enr<enr::k256::ecdsa::SigningKey>;
+/// What the record says besides the key.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordFields {
+    /// The IPv4 address peers reach this node at, when known. Without it discovery fills
+    /// it in from what peers report.
+    pub address: Option<Ipv4Addr>,
+    /// The libp2p TCP port.
+    pub tcp_port: u16,
+    /// The discovery UDP port.
+    pub udp_port: u16,
+    /// The libp2p QUIC port.
+    pub quic_port: u16,
+    /// The digest of the fork the node is on.
+    pub fork_digest: ForkDigest,
+    /// The digest of the next scheduled fork; zero when there is none.
+    pub next_fork_digest: ForkDigest,
+    /// How many custody groups the node keeps.
+    pub custody_group_count: u64,
+    /// Whether the node joins every attestation and sync-committee subnet, or none.
+    pub all_subnets: bool,
+}
 
-/// Builds and signs the record, returned in its `enr:` text form.
+/// Builds and signs the record, and returns it with the key that signs its updates.
 ///
 /// # Errors
 ///
 /// A rendered reason when the identity is not secp256k1 or the record cannot be signed.
-pub fn local_enr(
+pub fn local_record(
     keypair: &Keypair,
-    address: Ipv4Addr,
-    tcp_port: u16,
-    quic_port: u16,
-    fork_digest: ForkDigest,
+    fields: &RecordFields,
     spec: &NetworkSpec,
-) -> Result<String, String> {
-    let secret = keypair
+) -> Result<(discv5::Enr, CombinedKey), String> {
+    let mut secret = keypair
         .clone()
         .try_into_secp256k1()
         .map_err(|error| format!("the node identity is not secp256k1: {error}"))?
         .secret()
         .to_bytes();
-    let key = enr::k256::ecdsa::SigningKey::from_slice(&secret)
+    let key = CombinedKey::secp256k1_from_bytes(&mut secret)
         .map_err(|error| format!("the node key cannot sign a record: {error}"))?;
 
-    let record = Record::builder()
-        .ip4(address)
-        .tcp4(tcp_port)
-        .add_value("quic", &quic_port)
-        .add_value("eth2", &enr_fork_id(fork_digest, spec))
+    let subnets = if fields.all_subnets { 0xff } else { 0 };
+    let mut builder = discv5::Enr::builder();
+    if let Some(address) = fields.address {
+        builder.ip4(address);
+    }
+    let record = builder
+        .tcp4(fields.tcp_port)
+        .udp4(fields.udp_port)
+        .add_value("quic", &fields.quic_port)
+        .add_value("eth2", &enr_fork_id(fields.fork_digest, spec))
+        .add_value("nfd", &fields.next_fork_digest)
+        // `Bitvector[64]` and `Bitvector[4]`, as SSZ.
+        .add_value("attnets", &[subnets; 8])
+        .add_value("syncnets", &[subnets & 0x0f; 1])
+        .add_value("cgc", &fields.custody_group_count)
         .build(&key)
         .map_err(|error| format!("cannot build the record: {error}"))?;
-    Ok(record.to_base64())
+    Ok((record, key))
 }
 
 /// `ENRForkID` as SSZ: the current digest, then the next fork's version and epoch — or the
@@ -94,20 +124,36 @@ mod tests {
     #[test]
     fn should_sign_a_record_that_names_this_node_and_its_ports() {
         let keypair = Keypair::generate_secp256k1();
-        let text = local_enr(
-            &keypair,
-            Ipv4Addr::new(10, 0, 0, 7),
-            9000,
-            9001,
-            [0x25, 0x4f, 0xa0, 0xbf],
-            &spec(),
-        )
-        .expect("a record");
+        let fields = RecordFields {
+            address: Some(Ipv4Addr::new(10, 0, 0, 7)),
+            tcp_port: 9000,
+            udp_port: 9000,
+            quic_port: 9001,
+            fork_digest: [0x25, 0x4f, 0xa0, 0xbf],
+            next_fork_digest: [0; 4],
+            custody_group_count: 8,
+            all_subnets: true,
+        };
+        let (record, _) = local_record(&keypair, &fields, &spec()).expect("a record");
+        let text = record.to_base64();
 
-        let record = Record::from_str(&text).expect("the text form parses back");
+        let record = discv5::Enr::from_str(&text).expect("the text form parses back");
         assert!(record.verify());
         assert_eq!(record.ip4(), Some(Ipv4Addr::new(10, 0, 0, 7)));
         assert_eq!(record.tcp4(), Some(9000));
+        assert_eq!(record.udp4(), Some(9000));
+        // What a peer reads before dialing: custody as a minimal big-endian integer, the
+        // subnets as SSZ bitvectors.
+        assert_eq!(record.get_decodable::<u64>("cgc"), Some(Ok(8)));
+        assert_eq!(
+            record.get_decodable::<[u8; 8]>("attnets"),
+            Some(Ok([0xff; 8]))
+        );
+        assert_eq!(
+            record.get_decodable::<[u8; 1]>("syncnets"),
+            Some(Ok([0x0f]))
+        );
+        assert_eq!(record.get_decodable::<[u8; 4]>("nfd"), Some(Ok([0; 4])));
 
         // The reader every bootnode goes through resolves it to this node's own identity.
         let dialable = parse_bootnode(&text).expect("a dialable address");

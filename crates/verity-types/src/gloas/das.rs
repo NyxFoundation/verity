@@ -1,0 +1,49 @@
+//! Data-availability sampling on the wire: the column sidecar, and what a proposer tells
+//! builders (`specs/gloas/p2p-interface.md`, `specs/fulu/das-core.md`).
+
+use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
+use libssz_types::ProgressiveList;
+
+use super::{BlsSignature, ExecutionAddress};
+use crate::primitives::{Bytes32, Slot, ValidatorIndex};
+
+/// `BYTES_PER_CELL`: 64 field elements of 32 bytes.
+pub const BYTES_PER_CELL: usize = 2048;
+/// `NUMBER_OF_COLUMNS`, which is also `CELLS_PER_EXT_BLOB`, `NUMBER_OF_CUSTODY_GROUPS` and
+/// `DATA_COLUMN_SIDECAR_SUBNET_COUNT`: a column is its own custody group and its own subnet.
+pub const NUMBER_OF_COLUMNS: u64 = 128;
+
+/// One cell of an extended blob.
+pub type Cell = [u8; BYTES_PER_CELL];
+/// A KZG proof, compressed.
+pub type KzgProof = [u8; 48];
+
+/// One column of a block's extended blob matrix: a cell and its proof per blob. In Gloas
+/// the commitments are the block's bid's, so the sidecar names its block instead of
+/// carrying a header and an inclusion proof.
+#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+#[ssz(progressive_container)]
+pub struct DataColumnSidecar {
+    pub index: u64,
+    pub column: ProgressiveList<Cell>,
+    pub kzg_proofs: ProgressiveList<KzgProof>,
+    pub slot: Slot,
+    pub beacon_block_root: Bytes32,
+}
+
+/// What a proposer asks of the builders bidding for its slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct ProposerPreferences {
+    pub dependent_root: Bytes32,
+    pub proposal_slot: Slot,
+    pub validator_index: ValidatorIndex,
+    pub fee_recipient: ExecutionAddress,
+    pub target_gas_limit: u64,
+}
+
+/// The `proposer_preferences` gossip payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct SignedProposerPreferences {
+    pub message: ProposerPreferences,
+    pub signature: BlsSignature,
+}

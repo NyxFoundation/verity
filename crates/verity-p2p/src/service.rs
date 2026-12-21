@@ -265,6 +265,7 @@ pub struct NetworkCounters {
     pub(crate) gossip_invalid: AtomicU64,
     pub(crate) events_dropped: AtomicU64,
     pub(crate) mesh_peers: AtomicU64,
+    pub(crate) gossip_forwarded: AtomicU64,
 }
 
 impl NetworkCounters {
@@ -272,6 +273,12 @@ impl NetworkCounters {
     /// last sample (`lean_gossip_mesh_peers`).
     pub fn mesh_peers(&self) -> u64 {
         self.mesh_peers.load(Ordering::Relaxed)
+    }
+
+    /// Gossip messages handed to gossipsub for forwarding after the application accepted
+    /// them. Only the beacon service counts: the lean one forwards without a verdict.
+    pub fn gossip_forwarded(&self) -> u64 {
+        self.gossip_forwarded.load(Ordering::Relaxed)
     }
 
     /// Gossip messages dropped because the event channel was full — the pipeline's one

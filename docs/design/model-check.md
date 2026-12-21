@@ -1,6 +1,6 @@
 ---
 title: Verification Tooling Adoption Strategy
-last_updated: 2026-10-29
+last_updated: 2026-12-20
 tags:
   - verification
   - model-checking
@@ -25,7 +25,7 @@ tags:
 ## Status (2026-10-14)
 
 Kani is adopted: seven crates with Verity-owned decision, arithmetic, or closed state-mutation
-logic carry 50 `#[cfg(kani)]` harnesses next to the code. It runs locally
+logic carry 51 `#[cfg(kani)]` harnesses next to the code. It runs locally
 (`cargo kani --workspace`), not in CI,
 by owner decision; the proofs are re-run on the branch that changes the code they cover and the
 result is stated in the PR. Because Verity is Rust-first, the state transition and fork choice are
@@ -204,6 +204,7 @@ path is later replaced by the proven Lean implementation.
 | chain / slots | `the_walk_is_guarded_and_lands_on_the_target`, `a_walk_beyond_the_history_limit_is_rejected`, `a_walk_only_fills_an_empty_header_state_root` | ST-1 overlap for successful advancement | Successful walk capped at 3; the long-gap guard is proved separately without entering the loop; hashing stubbed |
 | chain / header | `header_checks_are_total_and_ordered`, `an_empty_registry_is_rejected_before_the_parent_check`, `the_first_successful_header_installs_the_block_slot` | Bounded ST-2 overlap for the first-header postcondition | One-validator and empty-registry models; hashing stubbed |
 | chain / attestation topology | `attestation_slots_are_topologically_ordered` | FC-3 overlap for slot ordering | Store lookup and ancestry halves remain outside this scalar harness |
+| chain / Gloas gossip | `gas_limit_target_has_exactly_one_compatible_limit_within_the_step` | No catalog proposition (beacon chain, not leanSpec) | Parent gas limit at most `u64::MAX / 2`, so the EIP-1559 step cannot overflow; target and candidate fully symbolic |
 | p2p / varint | `every_value_round_trips`, `decoding_is_total_and_bounded` | NET-2 overlap only for the length-prefix portion | Decoder input capped at 11 bytes, covering the 10-byte protocol maximum plus one |
 | p2p / payload cap | `the_compressed_bound_covers_every_capped_payload`, `declared_payload_lengths_are_capped_before_allocation` | NET-2 overlap | External snappy decompression is not proved |
 | p2p / frames | `frames_are_classified_without_overrunning_the_payload` | NET-2 overlap for framed-size accounting | Payload capped at 8 bytes; compressed frames hand off to external snap |

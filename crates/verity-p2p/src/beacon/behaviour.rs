@@ -19,7 +19,7 @@ const IDENTIFY_PROTOCOL_VERSION: &str = "eth2/1.0.0";
 pub struct Behaviour {
     /// Peer identification. Its one consumed event is the peer's agent string.
     pub identify: identify::Behaviour,
-    /// Gossip, with application validation gating every forward.
+    /// Gossip, with the application's validation gating every forward.
     pub gossipsub: gossipsub::Behaviour,
     /// The status handshake.
     pub status: request_response::Behaviour<Codec>,
@@ -29,10 +29,18 @@ pub struct Behaviour {
     pub ping: request_response::Behaviour<Codec>,
     /// Subnets and custody.
     pub metadata: request_response::Behaviour<Codec>,
-    /// Blocks by slot range. Requested, never served.
+    /// Blocks by slot range. Requested and served.
     pub blocks_by_range: request_response::Behaviour<Codec>,
-    /// Payload envelopes by slot range. Requested, never served.
+    /// Blocks by root. Served; this node's own sync asks by range only.
+    pub blocks_by_root: request_response::Behaviour<Codec>,
+    /// Payload envelopes by slot range. Requested and served.
     pub envelopes_by_range: request_response::Behaviour<Codec>,
+    /// Payload envelopes by block root. Served; likewise never asked by this node.
+    pub envelopes_by_root: request_response::Behaviour<Codec>,
+    /// Data-column sidecars by slot range. Requested and served.
+    pub columns_by_range: request_response::Behaviour<Codec>,
+    /// Data-column sidecars by block root. Requested and served.
+    pub columns_by_root: request_response::Behaviour<Codec>,
 }
 
 impl Behaviour {
@@ -48,13 +56,15 @@ impl Behaviour {
             goodbye: build_reqresp(Protocol::Goodbye, ProtocolSupport::Full),
             ping: build_reqresp(Protocol::Ping, ProtocolSupport::Full),
             metadata: build_reqresp(Protocol::MetaData, ProtocolSupport::Full),
-            // Outbound only: a protocol offered inbound is a promise to answer it, and a
-            // node that imports no blocks has nothing to answer with.
-            blocks_by_range: build_reqresp(Protocol::BlocksByRange, ProtocolSupport::Outbound),
-            envelopes_by_range: build_reqresp(
-                Protocol::EnvelopesByRange,
-                ProtocolSupport::Outbound,
-            ),
+            // Served as far as the caller holds them: a peer that missed a block on gossip
+            // asks for it by root, and one that is behind asks by range.
+            blocks_by_range: build_reqresp(Protocol::BlocksByRange, ProtocolSupport::Full),
+            blocks_by_root: build_reqresp(Protocol::BlocksByRoot, ProtocolSupport::Full),
+            envelopes_by_range: build_reqresp(Protocol::EnvelopesByRange, ProtocolSupport::Full),
+            envelopes_by_root: build_reqresp(Protocol::EnvelopesByRoot, ProtocolSupport::Full),
+            // Served: a node that advertises custody of a column answers for it.
+            columns_by_range: build_reqresp(Protocol::ColumnsByRange, ProtocolSupport::Full),
+            columns_by_root: build_reqresp(Protocol::ColumnsByRoot, ProtocolSupport::Full),
         })
     }
 }
@@ -73,9 +83,9 @@ fn build_reqresp(
 /// Gossipsub at the specification's parameters (`specs/phase0/p2p-interface.md`, "The gossip
 /// domain"), unsigned and anonymous (`StrictNoSign`).
 ///
-/// `validate_messages` is what keeps this node from relaying: a received message is held
-/// until the application reports a verdict, and the service reports `Ignore` for all of
-/// them (`super`, "Nothing is relayed, deliberately").
+/// `validate_messages` is what ties relaying to validation: a received message is held
+/// until the application reports a verdict, and forwarded only on an accepting one
+/// (`super`, "Relay follows validation").
 fn build_gossipsub() -> Result<gossipsub::Behaviour, &'static str> {
     let config = gossipsub::ConfigBuilder::default()
         .mesh_n(8)

@@ -38,7 +38,7 @@ Owner-ratified ground rules for the first Rust code. Do not re-open these withou
 - **Toolchain**: Rust edition 2024, resolver 3, latest stable pinned via `rust-toolchain.toml` (external floor: leanSig requires ≥1.87; no nightly needed).
 - **License**: MIT (Nyx Foundation copyright).
 - **Devnet**: always track the latest devnet generation; never hardcode a generation in docs or code comments.
-- **Verification harness**: introduced per `docs/design/model-check.md`'s tool-to-zone mapping, not on day one. Today (2026-10-14): proptest is scoped to the SSZ round trip in `verity-types`, and **Kani** supplies 50 bounded checks across seven crates with Verity-owned decision, arithmetic, and closed state-mutation logic (see **Kani** below). bolero, Loom, Shuttle and Miri are still to come.
+- **Verification harness**: introduced per `docs/design/model-check.md`'s tool-to-zone mapping, not on day one. Today (2026-10-14): proptest is scoped to the SSZ round trip in `verity-types`, and **Kani** supplies 51 bounded checks across seven crates with Verity-owned decision, arithmetic, and closed state-mutation logic (see **Kani** below). bolero, Loom, Shuttle and Miri are still to come.
 - Known caveat: leanSig internally depends on `ethereum_ssz`, so two SSZ implementations coexist transitively — harmless, but mind type conversions at the signature boundary.
 
 ## Kani (2026-10-14)
@@ -98,19 +98,23 @@ Moving Verity onto the beacon chain's Gloas fork in stages, **additive** to the 
 (which is untouched and still passes). Stage 1 is wire-level interop with Lighthouse;
 stage 2 follows the chain: BLS, the Gloas state transition, fork choice, range sync and
 gossip import, with head and finality agreeing with Lighthouse; stage 3 adds the Engine API
-and validator duties. The design record is `docs/design/gloas-interop.md`; read it before
+and validator duties; stage 4 adds aggregation, builders' bids, data columns, gossip relay
+and discovery. The design record is `docs/design/gloas-interop.md`; read it before
 extending this. Facts that break interop silently when wrong:
 
-- **Layout**: containers in `verity_types::gloas`; the transition, fork choice and the
-  pure derivation of validator duties (`validator.rs`: what is owed, what is signed, the
-  vote pool) in `verity_chain::gloas`, with BLS and the execution engine passed in as the
-  `Bls` and `ExecutionEngine` traits; `blst` behind `verity_crypto::bls`; beacon wire in
-  `verity_p2p::beacon`; runtime in `verity_node::beacon` — `chain.rs` is the single-writer
-  chain task, `engine.rs` the Engine API client, `duties.rs` the slot-clock duty task,
-  `signer.rs` the keys and slashing protection. Started by the `verity beacon` subcommand
-  (`--network-config`, `--checkpoint-sync-url`, `--peer`, `--listen-port`, `--enr-address`,
-  and for a validator `--execution-endpoint`, `--jwt-secret`, `--validator-keys`,
-  `--slashing-protection`, `--fee-recipient`).
+- **Layout**: containers in `verity_types::gloas`; the transition, fork choice, the pure
+  derivation of validator duties (`validator.rs`: what is owed, what is signed, the vote
+  pool), gossip validation (`gossip.rs`) and data-availability sampling (`das.rs`) in
+  `verity_chain::gloas`, with BLS, KZG and the execution engine passed in as the `Bls`,
+  `das::Kzg` and `ExecutionEngine` traits; `blst` behind `verity_crypto::bls` and
+  `rust_eth_kzg` behind `verity_crypto::kzg`; beacon wire in `verity_p2p::beacon`; runtime
+  in `verity_node::beacon` — `chain.rs` is the single-writer chain task, `engine.rs` the
+  Engine API client, `duties.rs` the slot-clock duty task, `signer.rs` the keys and
+  slashing protection, `discovery.rs` discv5. Started by the `verity beacon` subcommand
+  (`--network-config`, `--checkpoint-sync-url`, `--peer`, `--bootnode`,
+  `--disable-discovery`, `--listen-port`, `--enr-address`, and for a validator
+  `--execution-endpoint`, `--jwt-secret`, `--validator-keys`, `--slashing-protection`,
+  `--fee-recipient`, `--target-gas-limit`).
 - **Joining is checkpoint sync from a Gloas state only** (owner instruction). No pre-Gloas
   container exists and none should be added. Mainnet preset only.
 - **Spec revision is consensus-specs v1.7.0-beta.5**, what Lighthouse tracks — not `master`.
@@ -132,17 +136,68 @@ extending this. Facts that break interop silently when wrong:
   before each signature. A validator it has never seen signs nothing for the slot and
   epoch of first sight. It is not EIP-3076 and imports none. Keys are raw hex secret keys,
   one per line — devnet key handling.
-- **It is a devnet validator, not an honest mainnet one.** It does not aggregate
-  (attestations or sync contributions), takes no builder bid, publishes no data-column
-  sidecar (a proposed payload with blobs will be voted unavailable), never re-orgs as
-  proposer, still relays no gossip and serves no blocks, and has no discovery — it
-  publishes attestations to whichever connected peers subscribe to the subnet.
-- **Fork choice omits** `get_proposer_head`, checkpoint states (weights come from the
-  justified block's state) and data availability. Do not read their absence as a bug.
+- **Gossip is relayed on the chain task's verdict, and the verdict is accept or ignore.**
+  The wire crate hands each message out with its message ID and forwards it only when
+  `BeaconHandle::report` accepts; `verity_chain::gloas::gossip` is the validation. There is
+  no peer scoring, so `REJECT` and `IGNORE` are one thing. A verdict later than gossipsub's
+  message cache (about four seconds) forwards nothing.
+- **A gossip verdict older than three seconds is not reported** (`VERDICT_WINDOW`), and
+  the chain task recomputes the head at once only for a block or a payload (a column
+  counts when it released a held payload) — for votes, when its queue is empty. Both exist because a slow chain task forwarded
+  stale sync messages, which Lighthouse counts as invalid (`PastSlot`). Do not put
+  `refresh()` back after every command.
+- **The duty task hands a slot's sync-committee messages to the chain task together**, not
+  one at a time: each waits behind every other validator's messages for that slot, and
+  paid per message that wait made the vote seconds late on a busy host.
+- **`Ping` carries the node's `MetaData` sequence number** (`METADATA_SEQ`). Prysm drops a
+  peer whose ping names a lower number than its metadata; Lighthouse does not check.
+- **Beside other clients** (default-branch images, 2026-12-21): Prysm and Grandine work
+  as peers, for following and for validating. Lodestar bans Verity within a minute
+  because Verity does not serve `beacon_blocks_by_root`, and Nimbus drops it within
+  seconds for `execution_payload_envelopes_by_root`; both still accept its blocks through
+  Lighthouse. Teku left the chain before Verity joined. Details in the design record.
+- **A proposer publishes its columns and envelope before verifying its own columns.**
+  Verifying first cost 2.7 s for 21 blobs and the payload missed the PTC deadline.
+- **A blob devnet needs `supernode: true` on every Lighthouse participant.** With one
+  supernode the Lighthouse nodes ban each other (`NotEnoughResponsesReturned`) and
+  finality is lost, with or without Verity on the network.
+- **A payload from gossip waits for its data columns** (`DATA_UNAVAILABLE`): the chain
+  task holds the envelope until every custody column of its block is verified, and the
+  node asks the forwarding peer by root for the ones gossip did not bring. A payload
+  fetched *by range* is imported with whatever columns the peer served — deliberate, and
+  the one place availability is not enforced.
+- **Custody is fixed at startup**: eight columns for a follower, one per 32 ETH of the
+  validators' effective balance (at least eight) for a validator, derived from the ENR node
+  id. The node joins those `data_column_sidecar_{subnet}` topics, and all 64 attestation
+  and 4 sync-committee subnets — aggregation needs to hear them, and the long-lived subnet
+  selection by node id is not implemented.
+- **Builders' bids are opt-in through `--target-gas-limit`.** That flag is what makes the
+  node announce `SignedProposerPreferences`, and a bid validates only against announced
+  preferences. A bid is taken when `bid.value` exceeds the engine's `blockValue`; the node
+  then reveals no envelope and publishes no column for that slot.
+- **Discovery is discv5 0.9 on UDP `--listen-port`** (QUIC stays one port up). 0.9 is the
+  line on `enr` 0.13 and the RustCrypto generation libp2p brings; later lines would
+  duplicate both. Without `--enr-address` the record has no address until ten peers agree
+  on one, and a node without an address in its record is not put in anyone's table.
+- **Blocks and envelopes are served, from the finalized block on.** All four protocols
+  (`beacon_blocks_by_range`/`_by_root`, `execution_payload_envelopes_by_range`/`_by_root`)
+  are answered from what the chain task kept as it imported, pruned with the store at
+  finalization; `Status.earliest_available_slot` says so. Envelopes by range are only
+  those the canonical chain went on with (`Store::canonical_payloads`) — the spec forbids
+  serving an empty node's. Refusing these is what made Lodestar ban and Nimbus drop the
+  node.
+- **It is still a devnet node.** It never re-orgs as proposer, serves nothing older than
+  its finalized block, limits no peer's requests, scores no peer, picks no peer by the
+  subnets or custody it advertises, and holds everything — blocks, envelopes and columns
+  — in memory.
+- **Fork choice omits** `get_proposer_head` and checkpoint states (weights come from the
+  justified block's state); `is_data_available` is the chain task's gate, not the store's.
+  Do not read their absence as a bug.
 - **Devnet scale only**: every block keeps its post-state in memory; the only thing
   persisted is the slashing-protection record.
 - **Untested against real blocks**: deposits, exits, slashings, consolidations, builder
-  flows, sync-committee rotation. The consensus-spec vectors are not wired in yet — that
+  flows — a builder's bid included, no devnet so far has had a builder — and
+  sync-committee rotation. The consensus-spec vectors are not wired in yet — that
   now includes the fork-choice rules a validator's votes depend on.
 - **`MetaData.custody_group_count` must be ≥ 4** or Lighthouse bans the peer 20 s after the
   handshake. The fork digest needs `BLOB_SCHEDULE` (EIP-7892), not just the fork version.

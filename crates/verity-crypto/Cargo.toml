@@ -28,6 +28,7 @@ libssz-derive.workspace = true
 libssz-merkle.workspace = true
 libssz-types.workspace = true
 rec_aggregation.workspace = true
+rust_eth_kzg.workspace = true
 serde.workspace = true
 serde_norway.workspace = true
 verity-types.workspace = true

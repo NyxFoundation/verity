@@ -224,6 +224,28 @@ impl NetworkSpec {
         )
     }
 
+    /// The digest the next scheduled change brings — a blob-parameter-only fork, or the
+    /// fork after Gloas — and all zeros when nothing is scheduled: the record's `nfd`
+    /// (`specs/fulu/p2p-interface.md`, "Next fork digest").
+    #[must_use]
+    pub fn next_fork_digest(&self, genesis_validators_root: Bytes32, epoch: Epoch) -> ForkDigest {
+        let next_schedule = self
+            .blob_schedule
+            .iter()
+            .map(|entry| entry.epoch)
+            .filter(|scheduled| *scheduled > epoch && *scheduled < self.next_fork_epoch)
+            .min();
+        match (next_schedule, self.next_fork_version) {
+            (Some(scheduled), _) => self.fork_digest(genesis_validators_root, scheduled),
+            (None, Some(version)) if self.next_fork_epoch != u64::MAX => compute_fork_digest(
+                version,
+                genesis_validators_root,
+                self.blob_parameters(self.next_fork_epoch),
+            ),
+            (None, _) => [0; 4],
+        }
+    }
+
     /// The slot the wall clock is in, `now_ms` being milliseconds since the Unix epoch.
     /// Before genesis this is slot 0.
     #[must_use]

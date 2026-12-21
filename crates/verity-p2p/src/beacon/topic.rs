@@ -1,10 +1,8 @@
 //! The gossip topic grammar: `/eth2/{fork_digest}/{name}/ssz_snappy`.
 //!
 //! The fork digest is rendered as eight lowercase hex digits with no `0x`. The global topics
-//! a node needs to follow a Gloas chain and to fill a block are subscribed
-//! ([`GossipKind::ALL`]). The attestation and sync-committee subnets are named so that a
-//! validator can publish its own messages on them; they are not subscribed, and
-//! data-column subnets are not named at all (`super`, "What is not here yet").
+//! ([`GossipKind::ALL`]) are what every node joins; which attestation, sync-committee and
+//! data-column subnets it joins besides is the caller's choice (`BeaconConfig::topics`).
 
 use std::fmt;
 
@@ -30,21 +28,33 @@ pub enum GossipKind {
     AggregateAndProof,
     /// `SignedContributionAndProof` — a sync subcommittee's aggregated messages.
     SyncContribution,
-    /// `SingleAttestation` on `beacon_attestation_{subnet_id}`. Publish-only.
+    /// `SignedProposerPreferences` — what a coming slot's proposer asks of builders.
+    ProposerPreferences,
+    /// `SingleAttestation` on `beacon_attestation_{subnet_id}`.
     Attestation(u8),
-    /// `SyncCommitteeMessage` on `sync_committee_{subnet_id}`. Publish-only.
+    /// `SyncCommitteeMessage` on `sync_committee_{subnet_id}`.
     SyncCommittee(u8),
+    /// `DataColumnSidecar` on `data_column_sidecar_{subnet_id}`.
+    DataColumnSidecar(u8),
 }
 
+/// `ATTESTATION_SUBNET_COUNT`.
+pub const ATTESTATION_SUBNET_COUNT: u8 = 64;
+/// `SYNC_COMMITTEE_SUBNET_COUNT`.
+pub const SYNC_COMMITTEE_SUBNET_COUNT: u8 = 4;
+/// `DATA_COLUMN_SIDECAR_SUBNET_COUNT`.
+pub const DATA_COLUMN_SIDECAR_SUBNET_COUNT: u8 = 128;
+
 impl GossipKind {
-    /// Every subscribed kind, in subscription order.
-    pub const ALL: [Self; 6] = [
+    /// Every global kind, in subscription order.
+    pub const ALL: [Self; 7] = [
         Self::BeaconBlock,
         Self::ExecutionPayload,
         Self::ExecutionPayloadBid,
         Self::PayloadAttestationMessage,
         Self::AggregateAndProof,
         Self::SyncContribution,
+        Self::ProposerPreferences,
     ];
 
     /// The `name` segment.
@@ -57,14 +67,31 @@ impl GossipKind {
             Self::PayloadAttestationMessage => "payload_attestation_message".to_string(),
             Self::AggregateAndProof => "beacon_aggregate_and_proof".to_string(),
             Self::SyncContribution => "sync_committee_contribution_and_proof".to_string(),
+            Self::ProposerPreferences => "proposer_preferences".to_string(),
             Self::Attestation(subnet) => format!("beacon_attestation_{subnet}"),
             Self::SyncCommittee(subnet) => format!("sync_committee_{subnet}"),
+            Self::DataColumnSidecar(subnet) => format!("data_column_sidecar_{subnet}"),
         }
     }
 
-    /// Only the subscribed kinds parse: nothing arrives on a topic that was never joined.
+    /// A global kind by its name, or a subnet kind by its prefix and a subnet that exists,
+    /// spelled the one way [`name`](Self::name) spells it.
     fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.name() == name)
+        if let Some(kind) = Self::ALL.into_iter().find(|kind| kind.name() == name) {
+            return Some(kind);
+        }
+        let (prefix, subnet) = name.rsplit_once('_')?;
+        let subnet: u8 = subnet.parse().ok()?;
+        let (kind, count) = match prefix {
+            "beacon_attestation" => (Self::Attestation(subnet), ATTESTATION_SUBNET_COUNT),
+            "sync_committee" => (Self::SyncCommittee(subnet), SYNC_COMMITTEE_SUBNET_COUNT),
+            "data_column_sidecar" => (
+                Self::DataColumnSidecar(subnet),
+                DATA_COLUMN_SIDECAR_SUBNET_COUNT,
+            ),
+            _ => return None,
+        };
+        (subnet < count && kind.name() == name).then_some(kind)
     }
 }
 
@@ -160,10 +187,24 @@ mod tests {
 
     #[test]
     fn should_round_trip_when_parsing_formatted_topics() {
-        for kind in GossipKind::ALL {
+        let subnets = [
+            GossipKind::Attestation(0),
+            GossipKind::Attestation(63),
+            GossipKind::SyncCommittee(3),
+            GossipKind::DataColumnSidecar(127),
+        ];
+        for kind in GossipKind::ALL.into_iter().chain(subnets) {
             let topic = GossipTopic::new(kind, DIGEST);
             assert_eq!(GossipTopic::parse(&topic.to_string()), Some(topic));
         }
+        assert_eq!(
+            GossipTopic::new(GossipKind::ProposerPreferences, DIGEST).to_string(),
+            "/eth2/254fa0bf/proposer_preferences/ssz_snappy"
+        );
+        assert_eq!(
+            GossipTopic::new(GossipKind::DataColumnSidecar(5), DIGEST).to_string(),
+            "/eth2/254fa0bf/data_column_sidecar_5/ssz_snappy"
+        );
     }
 
     #[test]
@@ -177,6 +218,11 @@ mod tests {
             "/eth2/254FA0BF/beacon_block/ssz_snappy", // uppercase digest
             "/eth2/0x254fa0/beacon_block/ssz_snappy", // prefixed digest
             "/eth2/254fa0b/beacon_block/ssz_snappy", // short digest
+            "/eth2/254fa0bf/beacon_attestation_64/ssz_snappy", // a subnet that does not exist
+            "/eth2/254fa0bf/sync_committee_4/ssz_snappy",
+            "/eth2/254fa0bf/data_column_sidecar_128/ssz_snappy",
+            "/eth2/254fa0bf/beacon_attestation_07/ssz_snappy", // a second spelling of 7
+            "/eth2/254fa0bf/beacon_attestation_/ssz_snappy",
         ] {
             assert!(GossipTopic::parse(bad).is_none(), "accepted: {bad}");
         }

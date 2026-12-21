@@ -3,6 +3,13 @@
 //! A batch is two requests — blocks, then the payload envelopes of the same slots — imported
 //! in slot order, each block before its own envelope, because the next block may build on
 //! that payload and the store refuses a block whose full parent it has not seen verified.
+//! When a block of the batch commits to blobs there is a third: the sidecars of this node's
+//! custody columns over the same slots, each handed in between its block and its envelope.
+//!
+//! The peer is asked for every column this node keeps and serves the ones *it* keeps; a
+//! column it does not have is not waited for (`super::chain`, on payloads fetched by
+//! range). Choosing peers by the custody they advertise is what a larger network needs
+//! here, and is not done.
 //!
 //! Nothing here judges what it fetches. Linkage, signatures, the state root and the
 //! envelope's match to its bid are all the chain task's verdict (`super::chain`); a peer
@@ -16,15 +23,18 @@ use std::collections::HashMap;
 use libssz::SszDecode;
 use verity_chain::gloas::Invalid;
 use verity_chain::gloas::fork_choice::UNKNOWN_PARENT;
+use verity_chain::gloas::gossip::SEEN;
 use verity_p2p::beacon::{
-    BeaconHandle, BlocksByRangeRequest, Chunk, EnvelopesByRangeRequest, MAX_REQUEST_BLOCKS,
-    Request, Response,
+    BeaconHandle, BlocksByRangeRequest, Chunk, ColumnsByRangeRequest, ColumnsByRootIdentifier,
+    EnvelopesByRangeRequest, MAX_REQUEST_BLOCKS, Request, Response,
 };
 use verity_p2p::{ErrorCode, PeerId, RequestError};
-use verity_types::gloas::{ForkDigest, SignedBeaconBlock, SignedExecutionPayloadEnvelope};
+use verity_types::gloas::{
+    DataColumnSidecar, ForkDigest, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+};
 use verity_types::{Bytes32, Slot};
 
-use super::chain::ChainHandle;
+use super::chain::{ChainHandle, Gossip};
 
 /// Slots asked for in one request. Half the protocol maximum: a batch is two requests
 /// (blocks, then envelopes), and a smaller one keeps a slow peer inside the response timeout.
@@ -93,6 +103,8 @@ pub struct SyncReport {
     pub blocks: u64,
     /// Envelopes the store accepted.
     pub envelopes: u64,
+    /// Column sidecars verified and kept.
+    pub columns: u64,
 }
 
 /// Fetches `[head slot, to_slot]` from `peer` and imports it.
@@ -150,6 +162,24 @@ pub async fn sync(
             .into_iter()
             .map(|envelope| (envelope.message.beacon_block_root, envelope))
             .collect();
+        let commits = |block: &SignedBeaconBlock| {
+            let bid = &block.message.body.signed_execution_payload_bid.message;
+            !bid.blob_kzg_commitments.is_empty()
+        };
+        let mut sidecars: HashMap<Bytes32, Vec<DataColumnSidecar>> = HashMap::new();
+        if blocks.iter().any(commits) && !chain.custody().is_empty() {
+            let request = Request::ColumnsByRange(ColumnsByRangeRequest {
+                start_slot: Slot(start),
+                count,
+                columns: chain.custody().to_vec().try_into().unwrap_or_default(),
+            });
+            for sidecar in columns(handle, peer, fork_digest, request).await {
+                sidecars
+                    .entry(sidecar.beacon_block_root)
+                    .or_default()
+                    .push(sidecar);
+            }
+        }
 
         let mut unlinked = false;
         for block in blocks {
@@ -163,12 +193,23 @@ pub async fn sync(
                 Err(reason) => return Err(SyncError::Rejected { slot, reason }),
             };
             report.blocks += 1;
+            for sidecar in sidecars.remove(&root).unwrap_or_default() {
+                let index = sidecar.index;
+                match chain.submit(Gossip::Column(sidecar, None)).await {
+                    Ok(()) => report.columns += 1,
+                    Err(reason) if reason == SEEN => {}
+                    Err(reason) => {
+                        tracing::debug!(%peer, slot = slot.0, index, %reason, "served column refused");
+                    }
+                }
+            }
             if let Some(envelope) = envelopes.remove(&root) {
-                chain
-                    .import_envelope(envelope)
-                    .await
-                    .map_err(|reason| SyncError::Rejected { slot, reason })?;
-                report.envelopes += 1;
+                match chain.import_synced_envelope(envelope).await {
+                    Ok(()) => report.envelopes += 1,
+                    // The head's payload, asked for again with its slot.
+                    Err(reason) if reason == SEEN => {}
+                    Err(reason) => return Err(SyncError::Rejected { slot, reason }),
+                }
             }
         }
         if unlinked {
@@ -181,6 +222,56 @@ pub async fn sync(
         start += count;
     }
     Ok(report)
+}
+
+/// The sidecars a column request brought. A refusal or a failure is no sidecar: columns
+/// are a peer's to have or not, and their absence is the chain task's to judge.
+async fn columns(
+    handle: &BeaconHandle,
+    peer: PeerId,
+    fork_digest: ForkDigest,
+    request: Request,
+) -> Vec<DataColumnSidecar> {
+    match fetch(
+        handle,
+        peer,
+        fork_digest,
+        request,
+        "Gloas data column sidecar",
+    )
+    .await
+    {
+        Ok(sidecars) => sidecars,
+        Err(error) => {
+            tracing::debug!(%peer, %error, "no columns from the peer");
+            Vec::new()
+        }
+    }
+}
+
+/// Fetches `columns` of `block_root`'s block from `peer` and hands them to the chain
+/// task, which verifies them and applies the envelope that was waiting for them. Returns
+/// how many were kept.
+pub async fn fetch_columns(
+    handle: &BeaconHandle,
+    chain: &ChainHandle,
+    peer: PeerId,
+    fork_digest: ForkDigest,
+    block_root: Bytes32,
+    missing: Vec<u64>,
+) -> u64 {
+    let identifier = ColumnsByRootIdentifier {
+        block_root,
+        columns: missing.try_into().unwrap_or_default(),
+    };
+    let request = Request::ColumnsByRoot(vec![identifier].try_into().unwrap_or_default());
+    let mut kept = 0;
+    for sidecar in columns(handle, peer, fork_digest, request).await {
+        if chain.submit(Gossip::Column(sidecar, None)).await.is_ok() {
+            kept += 1;
+        }
+    }
+    kept
 }
 
 /// One by-range request, its chunks decoded.

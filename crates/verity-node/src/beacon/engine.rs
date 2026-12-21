@@ -79,6 +79,13 @@ pub struct BuiltPayload {
     pub execution_requests: ExecutionRequests,
     /// The commitments of the blobs its transactions carry.
     pub blob_kzg_commitments: Vec<KzgCommitment>,
+    /// Those blobs, in commitment order.
+    pub blobs: Vec<Vec<u8>>,
+    /// Their cell proofs, flat: one per column for the first blob, then the second's, ….
+    pub cell_proofs: Vec<[u8; 48]>,
+    /// `blockValue`: what the payload pays its fee recipient, in wei, saturated. What a
+    /// builder's bid is weighed against.
+    pub value_wei: u128,
 }
 
 /// A client of one execution engine.
@@ -206,6 +213,7 @@ impl EngineClient {
         &self,
         context: &ProposalContext,
         fee_recipient: ExecutionAddress,
+        target_gas_limit: u64,
     ) -> Result<BuiltPayload, EngineError> {
         let withdrawals: Vec<Value> = context.withdrawals.iter().map(withdrawal_to_json).collect();
         let attributes = json!({
@@ -215,7 +223,7 @@ impl EngineClient {
             "withdrawals": withdrawals,
             "parentBeaconBlockRoot": data(&context.parent_root),
             "slotNumber": quantity(context.slot.0),
-            "targetGasLimit": quantity(context.parent_gas_limit),
+            "targetGasLimit": quantity(target_gas_limit),
         });
         let result = self
             .call(
@@ -237,17 +245,28 @@ impl EngineClient {
         let built = self
             .call("engine_getPayloadV6", json!([payload_id]))
             .await?;
-        let commitments = built["blobsBundle"]["commitments"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            .iter()
-            .map(|commitment| fixed::<48>(commitment, "a blob commitment"))
-            .collect::<Result<Vec<_>, _>>()?;
+        let bundle = |field: &str| -> &[Value] {
+            built["blobsBundle"][field]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        };
         Ok(BuiltPayload {
             payload: payload_from_json(&built["executionPayload"])?,
             execution_requests: requests_from_json(&built["executionRequests"])?,
-            blob_kzg_commitments: commitments,
+            blob_kzg_commitments: bundle("commitments")
+                .iter()
+                .map(|commitment| fixed::<48>(commitment, "a blob commitment"))
+                .collect::<Result<Vec<_>, _>>()?,
+            blobs: bundle("blobs")
+                .iter()
+                .map(|blob| bytes(blob, "a blob"))
+                .collect::<Result<Vec<_>, _>>()?,
+            cell_proofs: bundle("proofs")
+                .iter()
+                .map(|proof| fixed::<48>(proof, "a cell proof"))
+                .collect::<Result<Vec<_>, _>>()?,
+            value_wei: wei(&built["blockValue"]),
         })
     }
 }
@@ -323,6 +342,18 @@ fn forkchoice_state(head: &ExecutionHead) -> Value {
 /// `QUANTITY`: hex without leading zeros.
 fn quantity(value: u64) -> String {
     format!("0x{value:x}")
+}
+
+/// A 256-bit `QUANTITY` of wei, saturated to what fits; zero when absent or malformed.
+fn wei(value: &Value) -> u128 {
+    let Some(digits) = value.as_str().and_then(|text| text.strip_prefix("0x")) else {
+        return 0;
+    };
+    let digits = digits.trim_start_matches('0');
+    if digits.len() > 32 {
+        return u128::MAX;
+    }
+    u128::from_str_radix(digits, 16).unwrap_or(0)
 }
 
 /// `DATA`: hex, every byte.
