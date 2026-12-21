@@ -45,6 +45,7 @@
 //!   structural sharing, which arrive with the storage port.
 
 pub mod block;
+pub mod block_hash;
 pub mod config;
 pub mod das;
 pub mod epoch;

@@ -6300,7 +6300,11 @@ dependencies = [
  "libssz-types",
  "serde",
  "serde_json",
+ "serde_norway",
  "sha2",
+ "sha3 0.10.9",
+ "snap",
+ "verity-crypto",
  "verity-types",
 ]
 

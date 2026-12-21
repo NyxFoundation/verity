@@ -20,9 +20,9 @@ pub type KzgProof = [u8; 48];
 
 /// One column of a block's extended blob matrix: a cell and its proof per blob. In Gloas
 /// the commitments are the block's bid's, so the sidecar names its block instead of
-/// carrying a header and an inclusion proof.
+/// carrying a header and an inclusion proof. A plain `Container` in the specification,
+/// unlike most of Gloas: only its two lists are progressive.
 #[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
-#[ssz(progressive_container)]
 pub struct DataColumnSidecar {
     pub index: u64,
     pub column: ProgressiveList<Cell>,

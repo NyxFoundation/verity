@@ -128,7 +128,12 @@ the gossip it validated, and finds its peers by discovery.*
     (counted from the slot after their own), and equivocating indices from the attester
     slashings blocks carry. Still omitted, and named so they are not mistaken for done:
     `get_proposer_head` (re-orging a late block is optional; a proposer here builds on
-    `get_head`), and checkpoint states (weights are read from the justified block's state).
+    `get_head`), and the justified checkpoint's state (weights are read from the justified
+    block's state). A *target's* checkpoint state is kept, for one case only: an
+    attestation whose block is more than an epoch older than its target — a chain with an
+    epoch of empty slots — is read from the target block's state advanced to the target
+    epoch (`Store::target_state`). Every other attestation is read from its block's own
+    state, which already knows the shuffling, so nothing is copied on the ordinary path.
     `is_data_available` is the caller's gate in front of `on_execution_payload_envelope`,
     not the store's (decision 18).
 11. **Duties are derived purely and performed on the clock.**
@@ -201,17 +206,25 @@ the gossip it validated, and finds its peers by discovery.*
     it and puts it to the chain task, and the task's answer is reported back
     (`BeaconHandle::report`). `verity_chain::gloas::gossip` transcribes
     `validate_*_gossip` for aggregates, attestations, sync messages, contributions,
-    proposer preferences and bids, each joined to the handler the message is for; blocks,
-    payload envelopes and PTC messages are validated by the fork-choice handlers
+    proposer preferences, bids and payload envelopes, each joined to the handler the
+    message is for; blocks and PTC messages are validated by the fork-choice handlers
     themselves — a block is relayed once its whole transition held — with only their
     first-seen rules added (one block per proposer and slot, one PTC message per member
-    and slot). Three simplifications, each deliberate:
+    and slot). An envelope goes to its handler after the rules the handler does not hold:
+    first seen from its builder, request, withdrawal and transaction counts within their
+    limits, no empty transaction, and a block hash that is the hash of the header the
+    payload describes (`block_hash.rs`: RLP, Keccak-256 and the ordered trie root, checked
+    against the libraries the specification itself calls). None of that needs an engine,
+    so a node that only follows refuses such a payload too. Three simplifications, each
+    deliberate:
     - **Accept or ignore, never reject.** `REJECT` differs from `IGNORE` only in scoring
       the sender down, and no peer scoring is configured. A peer that sends invalid gossip
       is not forwarded and not penalized.
-    - **Committees are read from the state of the block a message names**, where the
-      specification reads the head's. A message for which the two could differ is refused
-      (`on_attestation` already did this).
+    - **An attestation's committees are read from its target's state**
+      (`Store::target_state`), which is what fork choice counts the vote by, where the
+      specification's gossip rules read the head's. Sync-committee messages and
+      contributions are read from the head's, as specified: the block they sign need not
+      be held.
     - **A vote that the payload is present is relayed only once an engine judged that
       payload**, so a node without an engine counts such votes and passes none on.
 
@@ -338,6 +351,103 @@ release: `VERITY_GLOAS_VECTORS` names a directory holding `state.ssz` / `state.r
 `block_<slot>.ssz` / `block_<slot>.root` and `envelope_<slot>.ssz` fetched from the Beacon
 API, and `cargo test -p verity-types --test gloas_devnet_vectors` compares decode,
 re-encode and `hash_tree_root` with Lighthouse's own. Without the variable the tests skip.
+
+### The consensus-spec vectors
+
+The specification's own vectors are replayed too: release `v1.7.0-beta.5` of
+`ethereum/consensus-specs`, assets `mainnet.tar.gz` and `general.tar.gz`, sha256-pinned in
+`crates/verity-chain/consensus-spec-tests.sha256` and bumped by hand with the
+specification revision. `VERITY_CONSENSUS_SPEC_TESTS` names the directory both were
+extracted into (the one holding `tests/`); without it every harness skips. CI's
+`consensus-spec` job runs them in release mode.
+
+```bash
+VERITY_CONSENSUS_SPEC_TESTS=<dir> cargo test --release \
+  -p verity-chain -p verity-crypto -p verity-p2p
+```
+
+| Harness | Runner | Cases |
+| --- | --- | --- |
+| `verity-chain` `gloas_spec_ssz`, `verity-p2p` `gloas_spec_ssz` | `ssz_static` | 59 containers × 5 |
+| `verity-chain` `gloas_spec_transition` | `operations`, `epoch_processing`, `rewards`, `sanity`, `finality`, `random` | 743 |
+| `verity-chain` `gloas_spec_fork_choice` | `fork_choice` | 55 |
+| `verity-chain` `gloas_spec_networking` | `networking` (custody, ten gossip topics) | 286 |
+| `verity-crypto` `gloas_spec_bls` | `general/altair/bls` | 20 |
+
+Every harness names each handler it runs and fails on one the archive holds and nobody
+names, so a vector cannot go unrun unnoticed. What is deliberately not run is named in
+the same place, with its reason:
+
+- **`fork` and `transition`** start from a Fulu state. There is no pre-Gloas container
+  (decision 1), so their inputs cannot be decoded.
+- **`light_client`**, and the `LightClient*`, `Eth1Block`, `PowBlock`, `MatrixEntry`,
+  `PartialDataColumn*` and `NewPayloadRequest` containers of `ssz_static`: protocols and
+  machinery Verity does not have.
+- **The gossip topics Verity does not subscribe to**: the four operation topics and
+  partial data columns.
+- **The minimal preset** (decision 2).
+
+Gossip validation is compared on one question — is the message passed on — because that
+is the only answer Verity gives (decision 15): `valid` must be accepted, `ignore` and
+`reject` must both be refused. Of 270 gossip cases, 220 agree. The other 50 are listed by
+name and cause in `KNOWN_DIFFERENCES` of `gloas_spec_networking.rs`, and the harness fails
+when one of them starts agreeing as well as when a new one differs:
+
+| Cause | Cases | Direction |
+| --- | --- | --- |
+| The case sets the finalized checkpoint by fiat, which the store cannot be told | 20 | harness limit; 17 are bids refused because no builder is active, 3 are taken that the specification ignores |
+| The clock is the slot, not the millisecond: a message at the far edge of a disparity window | 10 | 8 refused that the specification takes, 2 taken that it ignores |
+| The store's clock does not run backwards: the case holds a block of a later slot than its messages are heard in | 3 | harness limit; the bid's own rules are not reached |
+| A block is relayed only once its whole transition held | 16 | refused that the specification forwards |
+| A bid on the head's parent, beside an equivocating head (no `get_proposer_head`) | 1 | refused that the specification takes |
+
+None of what remains is a message Verity vouches for and the specification rejects. The
+two rows that are not harness limits are both design decisions of this record: the slot
+clock (the gossip functions take no time of their own) and decision 15's rule for
+blocks. Closing the first means passing the time in milliseconds to every
+`validate_*_gossip`; closing the second means a `validate_beacon_block_gossip` of its
+own, run before the transition.
+
+Twenty-one cases that differed when the vectors were first wired in were closed by
+changing the node (2026-12-21):
+
+- **Ten envelopes forwarded that the specification rejects** — too many transactions or
+  requests, an empty transaction, a block hash that is not the header's, a second copy.
+  The envelope's gossip rules are now checked before its handler (decision 15).
+- **Five sync contributions refused** because the block they sign was not held: the
+  committee is read from the head's state, as it already was for a sync message.
+- **Six attestations and aggregates refused** because the attested block was two epochs
+  older than the target: the target's checkpoint state is computed for that case.
+
+What the vectors found, and what changed for them:
+
+- `DataColumnSidecar` is a plain `Container` in Gloas, not a `ProgressiveContainer`: its
+  bytes were right and its root was not.
+- `calculate_committee_fraction` leaves slashed validators out of the committee weight
+  the proposer boost and the re-org thresholds are fractions of.
+- `initiate_validator_exit` refuses a withdrawable epoch that overflows instead of
+  wrapping.
+- `compute_balance_weighted_selection` must terminate for candidates that all have a
+  zero effective balance (a zero weight meets a zero random value); a guard that refused
+  such a selection outright is gone.
+- `on_payload_attestation_message` drops a vote whose slot is not its block's instead of
+  refusing it; the chain task still refuses it for relay.
+- **The anchor has a FULL node only when a block in the store builds on one.** The
+  specification's store starts with no payload verified, so its head at the anchor is
+  EMPTY; a node joined from a checkpoint must still accept the chain that built on the
+  anchor's payload, which it can never verify. Both hold when the anchor's payload counts
+  as present exactly once something is seen to build on it.
+- `Store::on_attester_slashing` exists for a slashing from the wire, with its signature
+  checks; nothing in the node calls it yet.
+- `Store::on_execution_payload_envelope` holds a second copy of a payload it already
+  verified to the block as it did the first, instead of answering `Ok` unread.
+
+The execution block hash is checked against the specification's computation, not
+against a running execution client: every envelope the vectors call valid passes it,
+and the unit tests compare trie roots and a header hash with `rlp` and
+`trie.HexaryTrie`. Whether geth's header at the devnet's image has the same field list
+is the first thing to look at if a node refuses payloads with `the payload's block hash
+is not the hash of its header`.
 
 Running against Lighthouse (needs docker and [Kurtosis](https://docs.kurtosis.com/)):
 
@@ -591,7 +701,8 @@ connected to both sides.
 What these runs did **not** exercise, because a fresh devnet has none: deposits, exits,
 slashings, consolidations, builder deposits and withdrawals, and the sync-committee
 rotation at epoch 256. That code is transcribed from the specification and has not met a
-block that uses it; the consensus-spec test vectors are the next check it needs.
+block that uses it. The consensus-spec vectors above now exercise each of them through
+the transition; what remains unexercised is their passage through a live network.
 
 ## Scale
 
@@ -614,9 +725,8 @@ bids are taken, never made.
 Stages 3 and 4 were taken out of the order this document first planned — duties,
 aggregation and relay arrived before the consensus-spec tests and the port of the lean
 pipeline — at the owner's direction. What that order was protecting is therefore still
-owed, and a validator run on this code is exposed to it until it lands: the consensus-spec
-vectors for the transition, fork choice and gossip validation (the fork-choice additions
-of decision 10 and the gossip rules of decision 15 are covered by unit tests and devnet
-runs, not by the specification's own vectors), then the port of the lean node pipeline
+owed. The first part has landed: the consensus-spec vectors for the transition, fork
+choice and gossip validation run (see *The consensus-spec vectors*), with the gossip
+differences they left listed there. Still owed: the port of the lean node pipeline
 (verification stage, storage, sync) onto the Gloas types, and the removal of the lean
 code.

@@ -632,28 +632,21 @@ fn empty_sync_aggregate() -> SyncAggregate {
     }
 }
 
-/// Checks a sync contribution from the wire as far as including it requires: its block is
-/// known, and its signature is the aggregate of the subcommittee members it names. The
-/// aggregator's selection proof and its outer signature are not checked — they decide
-/// whether the message may be relayed, which this node does not do, and not whether a
-/// block that carries the contribution is valid.
+/// Checks a sync contribution from the wire as far as including it requires: its
+/// signature is the aggregate of the subcommittee members it names. `state` is the head's,
+/// which is where the specification reads the committee from — the block the contribution
+/// signs need not be held. The aggregator's selection proof and its outer signature are
+/// the caller's to check (`gossip::on_contribution_and_proof`): they decide whether the
+/// message may be relayed, not whether a block that carries the contribution is valid.
 ///
 /// # Errors
 ///
 /// [`Invalid`] naming the check that failed.
 pub fn verify_contribution(
     bls: &impl Bls,
-    store: &Store,
+    state: &BeaconState,
     contribution: &SyncCommitteeContribution,
 ) -> Result<(), Invalid> {
-    let state = store
-        .state(&contribution.beacon_block_root)
-        .ok_or(Invalid("the contribution's block is unknown"))?;
-    ensure!(
-        contribution.slot >= state.slot
-            && helpers::epoch_at(contribution.slot) <= helpers::current_epoch(state) + 1,
-        "the contribution's slot does not fit its block"
-    );
     let subcommittee = at(contribution.subcommittee_index);
     ensure!(
         subcommittee < SYNC_COMMITTEE_SUBNET_COUNT,

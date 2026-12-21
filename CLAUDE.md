@@ -194,15 +194,40 @@ extending this. Facts that break interop silently when wrong:
   its finalized block, limits no peer's requests, scores no peer, picks no peer by the
   subnets or custody it advertises, and holds everything — blocks, envelopes and columns
   — in memory.
-- **Fork choice omits** `get_proposer_head` and checkpoint states (weights come from the
-  justified block's state); `is_data_available` is the chain task's gate, not the store's.
-  Do not read their absence as a bug.
+- **Fork choice omits** `get_proposer_head` and the justified checkpoint's state (weights
+  come from the justified block's state); `is_data_available` is the chain task's gate,
+  not the store's. Do not read their absence as a bug. A *target's* checkpoint state is
+  kept only for an attestation whose block is more than an epoch older than its target
+  (`Store::target_state`); every other attestation is read from its block's own state.
+- **A payload envelope's block hash is recomputed** (`verity_chain::gloas::block_hash`:
+  RLP, Keccak-256, the ordered trie root) and its transaction, withdrawal and request
+  counts checked before its handler runs, engine or no engine
+  (`gossip::on_execution_payload_envelope`). The hash is verified against the
+  specification's computation and its vectors, **not yet against a live geth**: if a node
+  refuses every payload with `the payload's block hash is not the hash of its header`,
+  compare the header field list with geth's at the devnet's image first.
 - **Devnet scale only**: every block keeps its post-state in memory; the only thing
   persisted is the slashing-protection record.
 - **Untested against real blocks**: deposits, exits, slashings, consolidations, builder
   flows — a builder's bid included, no devnet so far has had a builder — and
-  sync-committee rotation. The consensus-spec vectors are not wired in yet — that
-  now includes the fork-choice rules a validator's votes depend on.
+  sync-committee rotation. The consensus-spec vectors (next bullet) do exercise them.
+- **The consensus-spec vectors are wired in** (2026-12-21): release `v1.7.0-beta.5`,
+  `mainnet.tar.gz` and `general.tar.gz`, sha256-pinned in
+  `crates/verity-chain/consensus-spec-tests.sha256`. Run with
+  `VERITY_CONSENSUS_SPEC_TESTS=<extracted dir> cargo test --release -p verity-chain
+  -p verity-crypto -p verity-p2p` (the `gloas_spec_*` tests; they skip without the
+  variable, and CI's `consensus-spec` job sets it). `fork`, `transition` and
+  `light_client` are not run — no pre-Gloas container, no light client — and the
+  harnesses fail on any handler nobody names. Gossip validation is compared as
+  forward-or-not, and 50 of its 270 cases are pinned in `KNOWN_DIFFERENCES`
+  (`gloas_spec_networking.rs`) by cause; the test fails when one closes as well as when
+  one opens, so edit that list with the code. What remains is the slot clock (gossip
+  takes no time in milliseconds), blocks relayed only after their transition, and cases
+  the harness cannot set up; none is a message Verity forwards and the spec rejects.
+- **The anchor has a FULL fork-choice node only when a stored block builds on one.**
+  The spec's store starts with no payload verified (head at the anchor is EMPTY); a
+  checkpoint-synced node must still follow the chain built on the anchor's payload. Do
+  not "simplify" this back to always-verified: 55 fork-choice vectors fail.
 - **`MetaData.custody_group_count` must be ≥ 4** or Lighthouse bans the peer 20 s after the
   handshake. The fork digest needs `BLOB_SCHEDULE` (EIP-7892), not just the fork version.
 - **Conformance** is checked against a live Lighthouse: `VERITY_GLOAS_VECTORS=<dir>

@@ -863,7 +863,10 @@ impl ChainTask {
                 let _ = reply.send(result);
             }
             Command::Attestation(attestation, reply) => {
-                let result = self.store.on_attestation(bls, &attestation).map(|_| ());
+                let result = self
+                    .store
+                    .on_attestation(&self.config, bls, &attestation)
+                    .map(|_| ());
                 if result.is_ok() {
                     self.pool.insert_attestation(bls, *attestation);
                 }
@@ -871,8 +874,15 @@ impl ChainTask {
             }
             Command::PayloadAttestation(message, reply) => {
                 let (slot, member) = (message.data.slot, message.validator_index.0);
+                let block_slot = self.store.slot_of(&message.data.beacon_block_root);
                 let result = if self.seen.has_ptc_vote(slot, member) {
                     Err(SEEN)
+                } else if block_slot.is_some_and(|block_slot| block_slot != slot) {
+                    // The store drops such a vote without judging it, as the
+                    // specification does; here that must not read as "valid, relay it".
+                    Err(Invalid(
+                        "the payload attestation is not for its block's slot",
+                    ))
                 } else {
                     self.store.on_payload_attestation_message(
                         bls,
@@ -975,6 +985,7 @@ impl ChainTask {
         let bls = &BlstVerifier;
         match message {
             Gossip::Aggregate(signed) => gossip::on_aggregate_and_proof(
+                &self.config,
                 bls,
                 &mut self.store,
                 &mut self.pool,
@@ -982,6 +993,7 @@ impl ChainTask {
                 &signed,
             ),
             Gossip::Attestation(single, subnet) => gossip::on_single_attestation(
+                &self.config,
                 bls,
                 &mut self.store,
                 &mut self.pool,
@@ -1001,13 +1013,17 @@ impl ChainTask {
                     &head_root,
                 )
             }
-            Gossip::Contribution(signed) => gossip::on_contribution_and_proof(
-                bls,
-                &self.store,
-                &mut self.pool,
-                &mut self.seen,
-                &signed,
-            ),
+            Gossip::Contribution(signed) => {
+                let head_root = self.publish.borrow().head.root;
+                gossip::on_contribution_and_proof(
+                    bls,
+                    &self.store,
+                    &mut self.pool,
+                    &mut self.seen,
+                    &signed,
+                    &head_root,
+                )
+            }
             Gossip::Preferences(signed) => gossip::on_proposer_preferences(
                 &self.config,
                 bls,
@@ -1117,17 +1133,21 @@ impl ChainTask {
             self.clock.elapsed_in(slot) < self.config.slot_duration_ms * PAYLOAD_DUE_BPS / 10_000
         });
         match &self.engine {
-            Some(engine) => self.store.on_execution_payload_envelope(
+            Some(engine) => gossip::on_execution_payload_envelope(
                 &self.config,
                 &BlstVerifier,
                 engine,
+                &mut self.store,
+                &mut self.seen,
                 envelope,
                 timely,
             ),
-            None => self.store.on_execution_payload_envelope(
+            None => gossip::on_execution_payload_envelope(
                 &self.config,
                 &BlstVerifier,
                 &NoEngine,
+                &mut self.store,
+                &mut self.seen,
                 envelope,
                 timely,
             ),

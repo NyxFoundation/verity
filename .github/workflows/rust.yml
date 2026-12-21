@@ -184,3 +184,54 @@ jobs:
           VERITY_FIXTURES: ${{ github.workspace }}/fixtures-prod
           VERITY_TEST_KEYS: ${{ github.workspace }}/test-keys
         run: cargo test --locked --workspace -- --nocapture
+
+  # The Gloas node against `ethereum/consensus-specs`' own vectors. Its own job: the
+  # archive is a gigabyte, and the harnesses run in release mode — a state is hashed whole
+  # at every slot, which unoptimized takes many times longer.
+  consensus-spec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read the vector pin
+        id: pin
+        run: echo "sha256=$(cut -d' ' -f1 crates/verity-chain/consensus-spec-tests.sha256 | tr -d '\n')" >> "$GITHUB_OUTPUT"
+
+      # The archives are cached, not the extracted tree, and the key names the bytes held —
+      # the same arrangement as the leanSpec fixtures above, for the same reason.
+      - name: Cache consensus-spec vectors
+        uses: actions/cache@v4
+        with:
+          path: |
+            mainnet.tar.gz
+            general.tar.gz
+          key: consensus-spec-archives-${{ steps.pin.outputs.sha256 }}
+
+      # The tag is the specification revision `verity_chain::gloas` transcribes. It moves
+      # only together with the pin file and that code.
+      - name: Fetch consensus-spec vectors
+        run: |
+          for archive in mainnet.tar.gz general.tar.gz; do
+            if [ ! -f "$archive" ]; then
+              curl -fL --retry 3 -o "$archive" \
+                "https://github.com/ethereum/consensus-specs/releases/download/v1.7.0-beta.5/$archive"
+            fi
+          done
+          sha256sum -c crates/verity-chain/consensus-spec-tests.sha256
+
+      # Only the Gloas tree of the mainnet preset, which is all Verity has containers for.
+      - name: Extract the Gloas vectors
+        run: |
+          mkdir -p consensus-spec-tests
+          tar -xzf mainnet.tar.gz -C consensus-spec-tests tests/mainnet/gloas
+          tar -xzf general.tar.gz -C consensus-spec-tests
+
+      - name: Consensus-spec conformance
+        env:
+          VERITY_CONSENSUS_SPEC_TESTS: ${{ github.workspace }}/consensus-spec-tests
+        run: cargo test --locked --release -p verity-chain -p verity-crypto -p verity-p2p

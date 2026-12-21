@@ -476,10 +476,9 @@ pub fn balance_weighted_selection(
         .iter()
         .map(|index| validator(state, *index).map(|validator| validator.effective_balance))
         .collect::<Result<Vec<_>, _>>()?;
-    ensure!(
-        balances.iter().any(|balance| *balance > 0),
-        "a balance-weighted selection has no candidate with a balance"
-    );
+    // No guard for candidates that all have a zero balance: a zero weight still meets a
+    // zero random value, so the specification's loop ends there too, only slowly — and
+    // the consensus-spec vectors hold such a state (`slashings_with_random_state`).
     let permutation = shuffle_indices.then(|| shuffled_indices(total, seed));
 
     let mut selected = Vec::with_capacity(size);
@@ -667,7 +666,9 @@ pub fn initiate_validator_exit(
     }
     let effective_balance = validator.effective_balance;
     let exit_epoch = compute_exit_epoch_and_update_churn(config, state, effective_balance)?;
-    let withdrawable_epoch = exit_epoch + config.min_validator_withdrawability_delay;
+    let withdrawable_epoch = exit_epoch
+        .checked_add(config.min_validator_withdrawability_delay)
+        .ok_or(Invalid("the withdrawable epoch overflowed"))?;
     state.validators.edit(|validators| {
         validators[at(index)].exit_epoch = exit_epoch;
         validators[at(index)].withdrawable_epoch = withdrawable_epoch;

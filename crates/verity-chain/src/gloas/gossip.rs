@@ -21,26 +21,36 @@
 //!
 //! # State
 //!
-//! Committees and keys are read from the state of the block a message names, where the
-//! specification reads the head's. The two agree whenever the block and the head share a
-//! shuffling, and a message for which they do not is refused rather than misjudged
-//! (`Store::on_attestation`).
+//! An attestation's committees and keys are read from its target's state
+//! ([`Store::target_state`]), which is what fork choice counts the vote by, where the
+//! specification's gossip rules read the head's. The two agree whenever the target and
+//! the head share a shuffling. A sync-committee message or contribution is read from the
+//! head's, as the specification has it: the block it signs need not be held.
 //!
-//! Blocks, payload envelopes and PTC messages are validated by the fork-choice handlers
-//! themselves — a block is relayed once its whole transition held — and only their
-//! first-seen rules live here ([`Seen::first_block`], [`Seen::first_ptc_vote`]).
+//! Blocks and PTC messages are validated by the fork-choice handlers themselves — a block
+//! is relayed once its whole transition held — and only their first-seen rules live here
+//! ([`Seen::first_block`], [`Seen::first_ptc_vote`]). A payload envelope is validated by
+//! its handler too, after the rules that handler does not hold
+//! ([`on_execution_payload_envelope`]): how much the payload carries, and that the block
+//! hash it names is its own.
 
 use std::collections::{HashMap, HashSet};
 
 use libssz_types::SszBitvector;
 use verity_types::gloas::{
     Epoch, ProposerPreferences, SignedAggregateAndProof, SignedContributionAndProof,
-    SignedExecutionPayloadBid, SignedProposerPreferences, SingleAttestation,
-    SyncAggregatorSelectionData, SyncCommitteeContribution, SyncCommitteeMessage,
+    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+    SingleAttestation, SyncAggregatorSelectionData, SyncCommitteeContribution,
+    SyncCommitteeMessage,
 };
 use verity_types::{Bytes32, Slot};
 
-use super::helpers::{self, Committees, MIN_SEED_LOOKAHEAD, SLOTS_PER_EPOCH, at};
+use super::block::execution_requests_within_limits;
+use super::block_hash::execution_block_hash;
+use super::fork_choice::{ExecutionEngine, UNKNOWN_BLOCK};
+use super::helpers::{
+    self, Committees, MAX_WITHDRAWALS_PER_PAYLOAD, MIN_SEED_LOOKAHEAD, SLOTS_PER_EPOCH, at,
+};
 use super::validator::{
     AttesterDuty, Pool, SYNC_COMMITTEE_SUBNET_COUNT, SYNC_SUBCOMMITTEE_SIZE, Signing,
     attestation_subnet, is_aggregator, is_sync_committee_aggregator, proposer_at, single_vote,
@@ -56,6 +66,9 @@ pub const UNJUDGED: Invalid = Invalid("the payload has not been judged by an eng
 
 /// `ETH_TO_GWEI`.
 const ETH_TO_GWEI: u64 = 1_000_000_000;
+/// `MIN_TRANSACTION_GAS`: no transaction uses less, so a gas limit bounds how many
+/// transactions a payload can hold.
+const MIN_TRANSACTION_GAS: u64 = 4096;
 /// How long a first-seen record is kept, in slots: an attestation is gossiped for two
 /// epochs at most, and nothing else for longer.
 const RETENTION: u64 = 2 * SLOTS_PER_EPOCH;
@@ -70,6 +83,8 @@ pub struct Seen {
     sync_messages: HashSet<(Slot, u64, u8)>,
     sync_aggregators: HashSet<(Slot, u64, u64)>,
     ptc_voters: HashSet<(Slot, u64)>,
+    /// By the payload's slot, its block and its builder.
+    envelopes: HashSet<(Slot, Bytes32, u64)>,
     preferences: HashMap<(Slot, Bytes32), ProposerPreferences>,
     bid_counts: HashMap<(Slot, Bytes32, Bytes32, u64), u64>,
     /// The highest-value valid bid per slot, parent execution block and parent block.
@@ -122,6 +137,7 @@ impl Seen {
         self.sync_messages.retain(|(slot, _, _)| slot_kept(slot));
         self.sync_aggregators.retain(|(slot, _, _)| slot_kept(slot));
         self.ptc_voters.retain(|(slot, _)| slot_kept(slot));
+        self.envelopes.retain(|(slot, _, _)| slot_kept(slot));
         // Preferences and bids are for slots still to come.
         self.preferences
             .retain(|(slot, _), _| *slot >= current_slot);
@@ -146,6 +162,7 @@ fn payload_vote_is_judged(store: &Store, index: u64, block_root: &Bytes32) -> Re
 ///
 /// [`SEEN`], or the [`Invalid`] naming the check that failed.
 pub fn on_aggregate_and_proof(
+    config: &ChainConfig,
     bls: &impl Bls,
     store: &mut Store,
     pool: &mut Pool,
@@ -169,13 +186,11 @@ pub fn on_aggregate_and_proof(
 
     // The votes: placed in the store, for the current or previous epoch, of a committee
     // that exists with bits of its length, at least one voter, and a valid signature.
-    store.on_attestation(bls, aggregate)?;
+    store.on_attestation(config, bls, aggregate)?;
     pool.insert_attestation(bls, aggregate.clone());
 
     // The aggregator: selected, of the committee, and the signer of both proofs.
-    let state = store
-        .state(&data.beacon_block_root)
-        .ok_or(Invalid("the attested block is unknown"))?;
+    let state = store.target_state(config, bls, data)?;
     let committees = Committees::new(state, data.target.epoch);
     let committee = committees.committee(data.slot, committee_index);
     ensure!(
@@ -224,6 +239,7 @@ pub fn on_aggregate_and_proof(
 ///
 /// [`SEEN`], or the [`Invalid`] naming the check that failed.
 pub fn on_single_attestation(
+    config: &ChainConfig,
     bls: &impl Bls,
     store: &mut Store,
     pool: &mut Pool,
@@ -237,13 +253,7 @@ pub fn on_single_attestation(
     if seen.attesters.contains(&key) {
         return Err(SEEN);
     }
-    let state = store
-        .state(&data.beacon_block_root)
-        .ok_or(Invalid("the attested block is unknown"))?;
-    ensure!(
-        helpers::current_epoch(state) + 1 >= data.target.epoch,
-        "the attested block is too old to give its target's committees"
-    );
+    let state = store.target_state(config, bls, data)?;
     let committees = Committees::new(state, data.target.epoch);
     ensure!(
         single.committee_index < committees.per_slot,
@@ -266,7 +276,7 @@ pub fn on_single_attestation(
         subnet,
     };
     let attestation = single_vote(&duty, *data, single.signature);
-    store.on_attestation(bls, &attestation)?;
+    store.on_attestation(config, bls, &attestation)?;
     pool.insert_attestation(bls, attestation);
     payload_vote_is_judged(store, data.index, &data.beacon_block_root)?;
     seen.attesters.insert(key);
@@ -350,7 +360,8 @@ pub fn on_sync_message(
 }
 
 /// `validate_sync_committee_contribution_and_proof_gossip`. As with an aggregate, the
-/// members' signatures are verified and pooled first, the aggregator's after.
+/// members' signatures are verified and pooled first, the aggregator's after. `head_root`
+/// names the state the committee and the keys are read from, as for a sync message.
 ///
 /// # Errors
 ///
@@ -361,6 +372,7 @@ pub fn on_contribution_and_proof(
     pool: &mut Pool,
     seen: &mut Seen,
     signed: &SignedContributionAndProof,
+    head_root: &Bytes32,
 ) -> Result<(), Invalid> {
     let message = &signed.message;
     let contribution = &message.contribution;
@@ -399,16 +411,16 @@ pub fn on_contribution_and_proof(
         return Err(SEEN);
     }
 
-    verify_contribution(bls, store, contribution)?;
+    let state = store
+        .state(head_root)
+        .ok_or(Invalid("the head is not in the store"))?;
+    verify_contribution(bls, state, contribution)?;
     pool.insert_contribution(bls, contribution.clone());
 
     ensure!(
         is_sync_committee_aggregator(&message.selection_proof),
         "the selection proof does not select an aggregator"
     );
-    let state = store
-        .state(&contribution.beacon_block_root)
-        .ok_or(Invalid("the contribution's block is unknown"))?;
     let pubkey = helpers::validator(state, aggregator)?.pubkey;
     ensure!(
         sync_committee_at(state, contribution.slot)
@@ -446,6 +458,72 @@ pub fn on_contribution_and_proof(
         "the aggregator's signature is invalid"
     );
     seen.sync_aggregators.insert(key);
+    Ok(())
+}
+
+/// `validate_execution_payload_envelope_gossip`, with `on_execution_payload_envelope` for
+/// the payload. The handler holds the envelope to its block and its bid, and asks the
+/// engine; what is checked here first is what it does not: that this is the first valid
+/// envelope heard for the block from its builder, that the payload carries no more than
+/// it may, and that the block hash it names is the hash of the header it describes. None
+/// of it needs the engine, so a node without one still refuses such a payload.
+///
+/// # Errors
+///
+/// [`SEEN`], [`UNKNOWN_BLOCK`] when the envelope's block is not held, or the [`Invalid`]
+/// naming the check that failed.
+pub fn on_execution_payload_envelope(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    engine: &impl ExecutionEngine,
+    store: &mut Store,
+    seen: &mut Seen,
+    signed: &SignedExecutionPayloadEnvelope,
+    timely: bool,
+) -> Result<(), Invalid> {
+    let envelope = &signed.message;
+    let payload = &envelope.payload;
+    let key = (
+        Slot(payload.slot_number),
+        envelope.beacon_block_root,
+        envelope.builder_index,
+    );
+    if seen.envelopes.contains(&key) {
+        return Err(SEEN);
+    }
+    let max_gas_limit = store
+        .max_payload_gas_limit(&envelope.beacon_block_root)
+        .ok_or(UNKNOWN_BLOCK)?;
+    ensure!(
+        execution_requests_within_limits(&envelope.execution_requests),
+        "the payload carries too many execution requests"
+    );
+    ensure!(
+        payload.withdrawals.len() <= MAX_WITHDRAWALS_PER_PAYLOAD,
+        "the payload carries too many withdrawals"
+    );
+    ensure!(
+        payload.transactions.len() as u64 <= max_gas_limit / MIN_TRANSACTION_GAS,
+        "the payload carries more transactions than its gas limit allows"
+    );
+    ensure!(
+        payload
+            .transactions
+            .iter()
+            .all(|transaction| !transaction.is_empty()),
+        "the payload contains an empty transaction"
+    );
+    ensure!(
+        payload.block_hash
+            == execution_block_hash(
+                payload,
+                &envelope.parent_beacon_block_root,
+                &envelope.execution_requests
+            ),
+        "the payload's block hash is not the hash of its header"
+    );
+    store.on_execution_payload_envelope(config, bls, engine, signed, timely)?;
+    seen.envelopes.insert(key);
     Ok(())
 }
 

@@ -171,7 +171,9 @@ fn is_eligible(validator: &Validator, previous_epoch: u64) -> bool {
         || (validator.slashed && previous_epoch + 1 < validator.withdrawable_epoch)
 }
 
-fn process_inactivity_updates(config: &ChainConfig, state: &mut BeaconState) {
+/// `process_inactivity_updates`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_inactivity_updates(config: &ChainConfig, state: &mut BeaconState) {
     if helpers::current_epoch(state) == 0 {
         return;
     }
@@ -200,13 +202,43 @@ fn process_inactivity_updates(config: &ChainConfig, state: &mut BeaconState) {
     });
 }
 
-fn process_rewards_and_penalties(
+/// `process_rewards_and_penalties`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_rewards_and_penalties(
     config: &ChainConfig,
     state: &mut BeaconState,
 ) -> Result<(), Invalid> {
     if helpers::current_epoch(state) == 0 {
         return Ok(());
     }
+    let deltas = rewards_and_penalties(config, state)?;
+    state.balances.edit(|balances| {
+        for (rewards, penalties) in &deltas {
+            for (index, balance) in balances.iter_mut().enumerate() {
+                *balance = balance
+                    .checked_add(rewards[index])
+                    .ok_or(Invalid("a balance overflowed"))?
+                    .saturating_sub(penalties[index]);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// One `(rewards, penalties)` pair, a value per validator: the specification's `Deltas`.
+pub type Deltas = (Vec<u64>, Vec<u64>);
+
+/// `get_flag_index_deltas` for the source, target and head flags, then
+/// `get_inactivity_penalty_deltas`: one `(rewards, penalties)` pair each, in the order
+/// `process_rewards_and_penalties` applies them.
+///
+/// # Errors
+///
+/// [`Invalid`] when a reward or a penalty does not fit a `u64`.
+pub fn rewards_and_penalties(
+    config: &ChainConfig,
+    state: &BeaconState,
+) -> Result<Vec<Deltas>, Invalid> {
     let previous_epoch = helpers::previous_epoch(state);
     let total_active_balance = helpers::total_active_balance(state);
     let active_increments = total_active_balance / EFFECTIVE_BALANCE_INCREMENT;
@@ -216,7 +248,7 @@ fn process_rewards_and_penalties(
 
     // One (rewards, penalties) pair per flag, then the inactivity penalties, applied in
     // that order: a penalty saturates at zero, so the order is observable.
-    let mut deltas: Vec<(Vec<u64>, Vec<u64>)> = Vec::with_capacity(4);
+    let mut deltas: Vec<Deltas> = Vec::with_capacity(4);
     for (flag_index, weight) in (0u8..).zip(helpers::PARTICIPATION_FLAG_WEIGHTS) {
         let participating = unslashed_participating(state, flag_index, true);
         let participating_increments =
@@ -259,21 +291,15 @@ fn process_rewards_and_penalties(
         }
     }
     deltas.push((vec![0u64; count], inactivity_penalties));
-
-    state.balances.edit(|balances| {
-        for (rewards, penalties) in &deltas {
-            for (index, balance) in balances.iter_mut().enumerate() {
-                *balance = balance
-                    .checked_add(rewards[index])
-                    .ok_or(Invalid("a balance overflowed"))?
-                    .saturating_sub(penalties[index]);
-            }
-        }
-        Ok(())
-    })
+    Ok(deltas)
 }
 
-fn process_registry_updates(config: &ChainConfig, state: &mut BeaconState) -> Result<(), Invalid> {
+/// `process_registry_updates`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_registry_updates(
+    config: &ChainConfig,
+    state: &mut BeaconState,
+) -> Result<(), Invalid> {
     let current_epoch = helpers::current_epoch(state);
     let activation_epoch = helpers::activation_exit_epoch(current_epoch);
     let finalized_epoch = state.finalized_checkpoint.epoch;
@@ -300,7 +326,9 @@ fn process_registry_updates(config: &ChainConfig, state: &mut BeaconState) -> Re
     Ok(())
 }
 
-fn process_slashings(state: &mut BeaconState) -> Result<(), Invalid> {
+/// `process_slashings`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_slashings(state: &mut BeaconState) -> Result<(), Invalid> {
     let epoch = helpers::current_epoch(state);
     let total_balance = helpers::total_active_balance(state);
     let slashed_sum: u64 = state.slashings.iter().sum();
@@ -325,7 +353,9 @@ fn process_slashings(state: &mut BeaconState) -> Result<(), Invalid> {
     Ok(())
 }
 
-fn process_eth1_data_reset(state: &mut BeaconState) {
+/// `process_eth1_data_reset`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_eth1_data_reset(state: &mut BeaconState) {
     let next_epoch = helpers::current_epoch(state) + 1;
     if next_epoch.is_multiple_of(helpers::EPOCHS_PER_ETH1_VOTING_PERIOD) {
         state.eth1_data_votes = SszList::new();
@@ -398,7 +428,9 @@ fn apply_pending_deposit(
     Ok(())
 }
 
-fn process_pending_deposits(
+/// `process_pending_deposits`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_pending_deposits(
     config: &ChainConfig,
     bls: &impl Bls,
     state: &mut BeaconState,
@@ -456,7 +488,9 @@ fn process_pending_deposits(
     Ok(())
 }
 
-fn process_pending_consolidations(state: &mut BeaconState) -> Result<(), Invalid> {
+/// `process_pending_consolidations`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_pending_consolidations(state: &mut BeaconState) -> Result<(), Invalid> {
     let next_epoch = helpers::current_epoch(state) + 1;
     let pending = state.pending_consolidations.to_vec();
     let mut processed = 0usize;
@@ -484,7 +518,7 @@ fn process_pending_consolidations(state: &mut BeaconState) -> Result<(), Invalid
 }
 
 /// `process_builder_pending_payments`.
-fn process_builder_pending_payments(state: &mut BeaconState) {
+pub fn process_builder_pending_payments(state: &mut BeaconState) {
     let per_slot_balance = helpers::total_active_balance(state) / SLOTS_PER_EPOCH;
     let quorum = per_slot_balance * helpers::BUILDER_PAYMENT_THRESHOLD_NUMERATOR
         / helpers::BUILDER_PAYMENT_THRESHOLD_DENOMINATOR;
@@ -504,7 +538,9 @@ fn process_builder_pending_payments(state: &mut BeaconState) {
     }
 }
 
-fn process_effective_balance_updates(state: &mut BeaconState) {
+/// `process_effective_balance_updates`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_effective_balance_updates(state: &mut BeaconState) {
     let hysteresis_increment = EFFECTIVE_BALANCE_INCREMENT / helpers::HYSTERESIS_QUOTIENT;
     let downward = hysteresis_increment * helpers::HYSTERESIS_DOWNWARD_MULTIPLIER;
     let upward = hysteresis_increment * helpers::HYSTERESIS_UPWARD_MULTIPLIER;
@@ -521,14 +557,18 @@ fn process_effective_balance_updates(state: &mut BeaconState) {
     });
 }
 
-fn process_slashings_reset(state: &mut BeaconState) {
+/// `process_slashings_reset`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_slashings_reset(state: &mut BeaconState) {
     let next_epoch = helpers::current_epoch(state) + 1;
     state.slashings.edit(|slashings| {
         slashings[at(next_epoch % helpers::EPOCHS_PER_SLASHINGS_VECTOR)] = 0;
     });
 }
 
-fn process_randao_mixes_reset(state: &mut BeaconState) {
+/// `process_randao_mixes_reset`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_randao_mixes_reset(state: &mut BeaconState) {
     let current_epoch = helpers::current_epoch(state);
     let mix = helpers::randao_mix(state, current_epoch);
     state.randao_mixes.edit(|mixes| {
@@ -536,7 +576,9 @@ fn process_randao_mixes_reset(state: &mut BeaconState) {
     });
 }
 
-fn process_historical_summaries_update(state: &mut BeaconState) -> Result<(), Invalid> {
+/// `process_historical_summaries_update`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_historical_summaries_update(state: &mut BeaconState) -> Result<(), Invalid> {
     let next_epoch = helpers::current_epoch(state) + 1;
     if next_epoch.is_multiple_of(SLOTS_PER_HISTORICAL_ROOT / SLOTS_PER_EPOCH) {
         let summary = HistoricalSummary {
@@ -551,7 +593,9 @@ fn process_historical_summaries_update(state: &mut BeaconState) -> Result<(), In
     Ok(())
 }
 
-fn process_participation_flag_updates(state: &mut BeaconState) {
+/// `process_participation_flag_updates`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_participation_flag_updates(state: &mut BeaconState) {
     state.previous_epoch_participation = core::mem::take(&mut state.current_epoch_participation);
     state.current_epoch_participation = ProgressiveList::from(vec![0u8; state.validators.len()]);
 }
@@ -587,7 +631,9 @@ fn process_sync_committee_updates(bls: &impl Bls, state: &mut BeaconState) -> Re
     Ok(())
 }
 
-fn process_proposer_lookahead(state: &mut BeaconState) -> Result<(), Invalid> {
+/// `process_proposer_lookahead`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_proposer_lookahead(state: &mut BeaconState) -> Result<(), Invalid> {
     let epoch = helpers::current_epoch(state) + helpers::MIN_SEED_LOOKAHEAD + 1;
     let proposers = helpers::beacon_proposer_indices(state, epoch)?;
     let mut lookahead = state.proposer_lookahead.to_vec();
@@ -599,7 +645,7 @@ fn process_proposer_lookahead(state: &mut BeaconState) -> Result<(), Invalid> {
 }
 
 /// `process_ptc_window`.
-fn process_ptc_window(state: &mut BeaconState) -> Result<(), Invalid> {
+pub fn process_ptc_window(state: &mut BeaconState) -> Result<(), Invalid> {
     let next_epoch = helpers::current_epoch(state) + helpers::MIN_SEED_LOOKAHEAD + 1;
     let committees = Committees::new(state, next_epoch);
     let first_slot = helpers::start_slot(next_epoch).0;

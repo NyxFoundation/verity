@@ -9,9 +9,9 @@ use libssz_types::ProgressiveList;
 use verity_types::gloas::{
     Attestation, AttestationData, AttesterSlashing, BeaconBlock, BeaconBlockBody,
     BeaconBlockHeader, BeaconState, Builder, BuilderDepositRequest, BuilderExitRequest,
-    BuilderPendingPayment, BuilderPendingWithdrawal, ConsolidationRequest, ExecutionRequests,
-    IndexedAttestation, PayloadAttestation, PendingConsolidation, PendingDeposit,
-    PendingPartialWithdrawal, ProposerSlashing, SignedBlsToExecutionChange,
+    BuilderPendingPayment, BuilderPendingWithdrawal, ConsolidationRequest, DepositRequest,
+    ExecutionRequests, IndexedAttestation, PayloadAttestation, PendingConsolidation,
+    PendingDeposit, PendingPartialWithdrawal, ProposerSlashing, SignedBlsToExecutionChange,
     SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedVoluntaryExit, SyncAggregate,
     Withdrawal, WithdrawalRequest,
 };
@@ -45,7 +45,9 @@ pub fn process_block(
 
 // --- Parent execution payload --------------------------------------------------------------
 
-fn process_parent_execution_payload(
+/// `process_parent_execution_payload`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_parent_execution_payload(
     config: &ChainConfig,
     bls: &impl Bls,
     state: &mut BeaconState,
@@ -73,6 +75,17 @@ fn process_parent_execution_payload(
     apply_parent_execution_payload(config, bls, state, requests)
 }
 
+/// `verify_execution_requests_limits`: the request lists are progressive, so their limits
+/// are not in their type and are checked where a payload's requests are met — on gossip,
+/// and again where the next block applies them.
+#[must_use]
+pub fn execution_requests_within_limits(requests: &ExecutionRequests) -> bool {
+    requests.withdrawals.len() <= helpers::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD
+        && requests.consolidations.len() <= helpers::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD
+        && requests.builder_deposits.len() <= helpers::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD
+        && requests.builder_exits.len() <= helpers::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD
+}
+
 /// `apply_parent_execution_payload`.
 fn apply_parent_execution_payload(
     config: &ChainConfig,
@@ -83,10 +96,7 @@ fn apply_parent_execution_payload(
     let parent_slot = state.latest_block_header.slot;
     let parent_epoch = helpers::epoch_at(parent_slot);
     ensure!(
-        requests.withdrawals.len() <= helpers::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD
-            && requests.consolidations.len() <= helpers::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD
-            && requests.builder_deposits.len() <= helpers::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD
-            && requests.builder_exits.len() <= helpers::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,
+        execution_requests_within_limits(requests),
         "the parent payload carries too many execution requests"
     );
 
@@ -107,14 +117,7 @@ fn apply_parent_execution_payload(
     }
 
     for request in &requests.deposits {
-        // `process_deposit_request` (Fulu form).
-        state.pending_deposits.push(PendingDeposit {
-            pubkey: request.pubkey,
-            withdrawal_credentials: request.withdrawal_credentials,
-            amount: request.amount,
-            signature: request.signature,
-            slot: state.slot,
-        });
+        process_deposit_request(state, request);
     }
     for request in &requests.withdrawals {
         process_withdrawal_request(config, state, request)?;
@@ -136,6 +139,17 @@ fn apply_parent_execution_payload(
     Ok(())
 }
 
+/// `process_deposit_request` (Fulu form).
+pub fn process_deposit_request(state: &mut BeaconState, request: &DepositRequest) {
+    state.pending_deposits.push(PendingDeposit {
+        pubkey: request.pubkey,
+        withdrawal_credentials: request.withdrawal_credentials,
+        amount: request.amount,
+        signature: request.signature,
+        slot: state.slot,
+    });
+}
+
 /// `settle_builder_payment`.
 fn settle_builder_payment(state: &mut BeaconState, payment_index: usize) {
     let payment = state.builder_pending_payments[payment_index];
@@ -147,7 +161,9 @@ fn settle_builder_payment(state: &mut BeaconState, payment_index: usize) {
         .edit(|payments| payments[payment_index] = BuilderPendingPayment::default());
 }
 
-fn process_withdrawal_request(
+/// `process_withdrawal_request`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_withdrawal_request(
     config: &ChainConfig,
     state: &mut BeaconState,
     request: &WithdrawalRequest,
@@ -199,7 +215,9 @@ fn process_withdrawal_request(
     Ok(())
 }
 
-fn process_consolidation_request(
+/// `process_consolidation_request`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_consolidation_request(
     config: &ChainConfig,
     state: &mut BeaconState,
     request: &ConsolidationRequest,
@@ -276,7 +294,9 @@ fn builder_index(state: &BeaconState, pubkey: &[u8; 48]) -> Option<usize> {
         .position(|builder| &builder.pubkey == pubkey)
 }
 
-fn process_builder_deposit_request(
+/// `process_builder_deposit_request`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_builder_deposit_request(
     config: &ChainConfig,
     bls: &impl Bls,
     state: &mut BeaconState,
@@ -333,7 +353,9 @@ fn process_builder_deposit_request(
     Ok(())
 }
 
-fn process_builder_exit_request(
+/// `process_builder_exit_request`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_builder_exit_request(
     config: &ChainConfig,
     state: &mut BeaconState,
     request: &BuilderExitRequest,
@@ -358,7 +380,9 @@ fn process_builder_exit_request(
 
 // --- Header, randao, eth1 ------------------------------------------------------------------
 
-fn process_block_header(state: &mut BeaconState, block: &BeaconBlock) -> Result<(), Invalid> {
+/// `process_block_header`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_block_header(state: &mut BeaconState, block: &BeaconBlock) -> Result<(), Invalid> {
     ensure!(
         block.slot == state.slot,
         "the block is not for the state's slot"
@@ -596,7 +620,9 @@ pub(super) fn payload_withdrawals(
     Ok(expected_withdrawals(&state)?.withdrawals)
 }
 
-fn process_withdrawals(state: &mut BeaconState) -> Result<(), Invalid> {
+/// `process_withdrawals`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_withdrawals(state: &mut BeaconState) -> Result<(), Invalid> {
     // Nothing is withdrawn on top of an empty parent: its payload, which would have paid
     // the previous set out, never happened.
     if state.latest_block_hash != state.latest_execution_payload_bid.block_hash {
@@ -656,7 +682,9 @@ fn process_withdrawals(state: &mut BeaconState) -> Result<(), Invalid> {
 
 // --- Execution payload bid -----------------------------------------------------------------
 
-fn process_execution_payload_bid(
+/// `process_execution_payload_bid`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_execution_payload_bid(
     config: &ChainConfig,
     bls: &impl Bls,
     state: &mut BeaconState,
@@ -793,7 +821,9 @@ fn process_operations(
     Ok(())
 }
 
-fn process_proposer_slashing(
+/// `process_proposer_slashing`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_proposer_slashing(
     config: &ChainConfig,
     bls: &impl Bls,
     state: &mut BeaconState,
@@ -869,7 +899,9 @@ fn indexed(attestation: &IndexedAttestation) -> Vec<u64> {
         .collect()
 }
 
-fn process_attester_slashing(
+/// `process_attester_slashing`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_attester_slashing(
     config: &ChainConfig,
     bls: &impl Bls,
     state: &mut BeaconState,
@@ -990,7 +1022,7 @@ fn is_attestation_same_slot(state: &BeaconState, data: &AttestationData) -> Resu
 
 /// `process_attestation`. Every check precedes the first write, so a refused attestation
 /// leaves `state` as it was — which is what lets a proposer try candidates one by one.
-pub(super) fn process_attestation(
+pub fn process_attestation(
     bls: &impl Bls,
     state: &mut BeaconState,
     attestation: &Attestation,
@@ -1105,7 +1137,9 @@ pub(super) fn process_attestation(
     Ok(())
 }
 
-fn process_voluntary_exit(
+/// `process_voluntary_exit`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_voluntary_exit(
     config: &ChainConfig,
     bls: &impl Bls,
     state: &mut BeaconState,
@@ -1139,7 +1173,9 @@ fn process_voluntary_exit(
     helpers::initiate_validator_exit(config, state, index)
 }
 
-fn process_bls_to_execution_change(
+/// `process_bls_to_execution_change`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_bls_to_execution_change(
     config: &ChainConfig,
     bls: &impl Bls,
     state: &mut BeaconState,
@@ -1193,7 +1229,9 @@ pub fn payload_attesting_indices(
     Ok(indices)
 }
 
-fn process_payload_attestation(
+/// `process_payload_attestation`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_payload_attestation(
     bls: &impl Bls,
     state: &BeaconState,
     attestation: &PayloadAttestation,
@@ -1233,7 +1271,9 @@ fn process_payload_attestation(
     Ok(())
 }
 
-fn process_sync_aggregate(
+/// `process_sync_aggregate`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_sync_aggregate(
     bls: &impl Bls,
     state: &mut BeaconState,
     aggregate: &SyncAggregate,

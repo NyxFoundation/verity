@@ -18,16 +18,26 @@ publish = false
 # candidates' canonical encodings, so block building cannot be expressed without one either.
 # Both are the same Serialization capability `verity-types` already depends on, not a new
 # supplier.
+#
+# `sha3` is here for the Gloas execution block hash, which is Keccak-256 over the RLP of the
+# execution header: a hash function beside `sha2`, not a signature scheme.
 [dependencies]
 libssz.workspace = true
 libssz-merkle.workspace = true
 libssz-types.workspace = true
 sha2.workspace = true
+sha3.workspace = true
 verity-types.workspace = true
 
+# `verity-crypto`, `snap` and `serde_norway` are here for the consensus-spec vectors only
+# (`tests/gloas_spec_*.rs`): the vectors carry real BLS signatures and KZG proofs, are
+# snappy-compressed, and are described in YAML. The library itself still links none of them.
 [dev-dependencies]
 serde.workspace = true
 serde_json.workspace = true
+serde_norway.workspace = true
+snap.workspace = true
+verity-crypto.workspace = true
 
 [lints]
 workspace = true

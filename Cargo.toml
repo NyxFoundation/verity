@@ -244,6 +244,9 @@ hex = "0.4"
 # it. This is for `verity-db`'s stored-type manifest digest, which hashes a description of the
 # schema rather than any consensus value.
 sha2 = "0.10"
+# Keccak-256, for one thing: the execution block hash a Gloas payload must carry
+# (`verity_chain::gloas::block_hash`). Already in the tree behind leanSig and `enr`.
+sha3 = "0.10"
 # The Engine API's JWT (HS256): both already in the tree behind libp2p.
 hmac = "0.12"
 base64 = "0.22"

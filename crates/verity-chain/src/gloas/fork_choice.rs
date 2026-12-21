@@ -39,8 +39,9 @@
 use std::collections::{HashMap, HashSet};
 
 use verity_types::gloas::{
-    Attestation, AttesterSlashing, BeaconState, Checkpoint, ExecutionPayloadEnvelope,
-    ExecutionRequests, PayloadAttestationData, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+    Attestation, AttestationData, AttesterSlashing, BeaconState, Checkpoint,
+    ExecutionPayloadEnvelope, ExecutionRequests, PayloadAttestationData, SignedBeaconBlock,
+    SignedExecutionPayloadEnvelope,
 };
 use verity_types::{Bytes32, Slot, ZERO_HASH};
 
@@ -50,7 +51,7 @@ use super::block::{
 };
 use super::epoch::process_justification_and_finalization;
 use super::helpers::{self, Committees, PTC_SIZE, SLOTS_PER_EPOCH, at};
-use super::{Bls, ChainConfig, Invalid, ensure, state_transition};
+use super::{Bls, ChainConfig, Invalid, ensure, process_slots, state_transition};
 
 /// `on_block`: the parent is not in the store. A node that sees this fetches the gap.
 pub const UNKNOWN_PARENT: Invalid = Invalid("the block's parent is unknown");
@@ -222,6 +223,9 @@ pub struct Store {
     /// Votes for the current slot, which count from the next (`validate_on_attestation`'s
     /// last assertion, as a queue instead of a rejection).
     queued_messages: Vec<(u64, LatestMessage)>,
+    /// `store.checkpoint_states`, for the targets no block's own state can speak for: a
+    /// target more than an epoch past the block it names ([`Store::target_state`]).
+    checkpoint_states: HashMap<Checkpoint, BeaconState>,
 }
 
 impl Store {
@@ -264,6 +268,7 @@ impl Store {
             blocks: HashMap::from([(root, entry)]),
             latest_messages: HashMap::new(),
             queued_messages: Vec::new(),
+            checkpoint_states: HashMap::new(),
         }
     }
 
@@ -283,6 +288,22 @@ impl Store {
     #[must_use]
     pub const fn current_slot(&self) -> Slot {
         self.current_slot
+    }
+
+    /// `store.proposer_boost_root`.
+    #[must_use]
+    pub const fn proposer_boost_root(&self) -> Bytes32 {
+        self.proposer_boost_root
+    }
+
+    /// `store.payload_timeliness_vote[root]` and `store.payload_data_availability_vote[root]`
+    /// together, by PTC position: `(payload_present, blob_data_available)`, `None` where
+    /// that member has not voted.
+    #[must_use]
+    pub fn ptc_votes(&self, root: &Bytes32) -> Option<&[Option<(bool, bool)>]> {
+        self.blocks
+            .get(root)
+            .map(|entry| entry.ptc_votes.as_slice())
     }
 
     /// Whether the block is in the store.
@@ -369,6 +390,26 @@ impl Store {
             root = entry.parent_root;
         }
         None
+    }
+
+    /// `get_max_payload_gas_limit`: the highest gas limit the EIP-1559 rule allows the
+    /// payload of `root`, given the payload of its closest full ancestor — and the block's
+    /// own bid when no ancestor held is full. `None` when the block is not held.
+    ///
+    /// A payload's gas limit is its bid's (`verify_execution_payload_envelope`), so the
+    /// parent's is read from its block's bid and its envelope need not have been seen.
+    #[must_use]
+    pub fn max_payload_gas_limit(&self, root: &Bytes32) -> Option<u64> {
+        let mut entry = self.blocks.get(root)?;
+        let own = entry.state.latest_execution_payload_bid.gas_limit;
+        while let Some(parent) = self.blocks.get(&entry.parent_root) {
+            if entry.parent_block_hash == parent.block_hash {
+                let limit = parent.state.latest_execution_payload_bid.gas_limit;
+                return Some(limit + (limit / 1024).saturating_sub(1));
+            }
+            entry = parent;
+        }
+        Some(own)
     }
 
     /// `is_bid_compatible_with_head`, less the branch that re-orgs a late head: this node
@@ -647,7 +688,7 @@ impl Store {
         self.notify_ptc_messages(signed_block, root);
         self.record_block_votes(signed_block, root);
         for slashing in &signed_block.message.body.attester_slashings {
-            self.on_attester_slashing(slashing);
+            self.record_attester_slashing(slashing);
         }
 
         // `update_proposer_boost_root`.
@@ -740,10 +781,11 @@ impl Store {
             .blocks
             .get(&data.beacon_block_root)
             .ok_or(Invalid("the payload attestation's block is unknown"))?;
-        ensure!(
-            data.slot == entry.slot,
-            "the payload attestation is not for its block's slot"
-        );
+        // A PTC vote only speaks for the block of its own slot: any other is dropped,
+        // not refused.
+        if data.slot != entry.slot {
+            return Ok(());
+        }
         ensure!(
             data.slot == self.current_slot,
             "the payload attestation is not for the current slot"
@@ -761,9 +803,50 @@ impl Store {
         self.record_ptc_vote(validator_index, data)
     }
 
-    /// `on_attester_slashing` for a slashing a valid block carried: its signatures were
-    /// checked by the transition.
-    fn on_attester_slashing(&mut self, slashing: &AttesterSlashing) {
+    /// `on_attester_slashing` for a slashing from the wire: both attestations must be
+    /// validly signed, judged against the justified block's state.
+    ///
+    /// # Errors
+    ///
+    /// [`Invalid`] when the two attestations are not slashable or either is not valid.
+    pub fn on_attester_slashing(
+        &mut self,
+        bls: &impl Bls,
+        slashing: &AttesterSlashing,
+    ) -> Result<(), Invalid> {
+        let state = &self
+            .blocks
+            .get(&self.justified.root)
+            .ok_or(Invalid("the justified block is not in the store"))?
+            .state;
+        for attestation in [&slashing.attestation_1, &slashing.attestation_2] {
+            let indices: Vec<u64> = attestation
+                .attesting_indices
+                .iter()
+                .map(|index| index.0)
+                .collect();
+            ensure!(
+                is_valid_indexed_attestation(
+                    bls,
+                    state,
+                    &indices,
+                    &attestation.data,
+                    &attestation.signature
+                ),
+                "a slashing's attestation is not valid"
+            );
+        }
+        ensure!(
+            self.record_attester_slashing(slashing),
+            "the slashing's attestations are not slashable"
+        );
+        Ok(())
+    }
+
+    /// The body of `on_attester_slashing`, which is all of it for a slashing a valid block
+    /// carried: its signatures were checked by the transition. Returns whether the two
+    /// attestations were slashable.
+    fn record_attester_slashing(&mut self, slashing: &AttesterSlashing) -> bool {
         let (first, second) = (&slashing.attestation_1, &slashing.attestation_2);
         // `is_slashable_attestation_data`.
         let double =
@@ -771,7 +854,7 @@ impl Store {
         let surround = first.data.source.epoch < second.data.source.epoch
             && second.data.target.epoch < first.data.target.epoch;
         if !(double || surround) {
-            return;
+            return false;
         }
         let others: HashSet<u64> = second
             .attesting_indices
@@ -785,6 +868,7 @@ impl Store {
                 .map(|index| index.0)
                 .filter(|index| others.contains(index)),
         );
+        true
     }
 
     /// The attestations a block carries move latest messages (`on_attestation` with
@@ -859,26 +943,32 @@ impl Store {
             && self.checkpoint_block(block_root, target.epoch) == Some(target.root)
     }
 
-    /// `on_attestation` for an attestation from the wire. Returns its attesters. The vote
-    /// counts from the slot after its own.
+    /// The state an attestation's committees and keys are read from, once the attestation
+    /// is known to fit the store: `validate_on_attestation`, then
+    /// `store_target_checkpoint_state`.
     ///
-    /// The committees are read from the attested block's state instead of the target's
-    /// checkpoint state, so an attestation whose block is more than an epoch older than its
-    /// target — a chain with an epoch of empty slots — is refused rather than misjudged.
+    /// While the attested block is within an epoch of the target, that is the block's own
+    /// state — it already knows the target epoch's shuffling, and nothing is copied. Past
+    /// that (a chain with an epoch of empty slots) it is the target's checkpoint state:
+    /// the target block's state advanced to the first slot of the target epoch, computed
+    /// once and kept while the target can still be voted for.
     ///
     /// # Errors
     ///
-    /// [`Invalid`] when the attestation cannot be placed in the store, is not for the
-    /// current or previous epoch, or its signature does not verify.
-    pub fn on_attestation(
+    /// [`Invalid`] when the attestation is not for the current or previous epoch, is from
+    /// a future slot, or cannot be placed in the store — all of it before any state is
+    /// advanced, so that what a message can make this node compute is bounded by the
+    /// blocks it holds.
+    pub fn target_state(
         &mut self,
+        config: &ChainConfig,
         bls: &impl Bls,
-        attestation: &Attestation,
-    ) -> Result<Vec<u64>, Invalid> {
-        let data = &attestation.data;
+        data: &AttestationData,
+    ) -> Result<&BeaconState, Invalid> {
+        let target = data.target;
         let current_epoch = helpers::epoch_at(self.current_slot);
         ensure!(
-            data.target.epoch == current_epoch || data.target.epoch + 1 == current_epoch,
+            target.epoch == current_epoch || target.epoch + 1 == current_epoch,
             "the attestation is not for the current or previous epoch"
         );
         ensure!(
@@ -886,14 +976,42 @@ impl Store {
             "the attestation is from a future slot"
         );
         ensure!(
-            self.is_vote_placeable(data.beacon_block_root, data.slot, data.index, data.target),
+            self.is_vote_placeable(data.beacon_block_root, data.slot, data.index, target),
             "the attestation does not fit the store"
         );
-        let state = &self.blocks[&data.beacon_block_root].state;
-        ensure!(
-            helpers::current_epoch(state) + 1 >= data.target.epoch,
-            "the attested block is too old to give its target's committees"
-        );
+        let block = &self.blocks[&data.beacon_block_root].state;
+        if helpers::current_epoch(block) + 1 >= target.epoch {
+            return Ok(&self.blocks[&data.beacon_block_root].state);
+        }
+        if !self.checkpoint_states.contains_key(&target) {
+            let mut state = self.blocks[&target.root].state.clone();
+            let start = helpers::start_slot(target.epoch);
+            if state.slot < start {
+                process_slots(config, bls, &mut state, start)?;
+            }
+            // Only the current and the previous epoch can be voted for.
+            self.checkpoint_states
+                .retain(|kept, _| kept.epoch + 1 >= current_epoch);
+            self.checkpoint_states.insert(target, state);
+        }
+        Ok(&self.checkpoint_states[&target])
+    }
+
+    /// `on_attestation` for an attestation from the wire. Returns its attesters. The vote
+    /// counts from the slot after its own.
+    ///
+    /// # Errors
+    ///
+    /// [`Invalid`] when the attestation cannot be placed in the store, is not for the
+    /// current or previous epoch, or its signature does not verify.
+    pub fn on_attestation(
+        &mut self,
+        config: &ChainConfig,
+        bls: &impl Bls,
+        attestation: &Attestation,
+    ) -> Result<Vec<u64>, Invalid> {
+        let data = &attestation.data;
+        let state = self.target_state(config, bls, data)?;
         let committees = Committees::new(state, data.target.epoch);
         let attesters = attesting_indices(&committees, attestation)?;
         ensure!(
@@ -936,10 +1054,16 @@ impl Store {
             .blocks
             .get_mut(&envelope.beacon_block_root)
             .ok_or(UNKNOWN_BLOCK)?;
-        if entry.payload_verified() {
+        // The anchor's payload is trusted with the checkpoint: its block's state has
+        // moved past the block, and no envelope can be held to it.
+        if matches!(entry.payload, Payload::Trusted) {
             return Ok(());
         }
         verify_execution_payload_envelope(config, bls, &entry.state, signed_envelope)?;
+        // A second copy is held to the block like the first, and changes nothing.
+        if entry.payload_verified() {
+            return Ok(());
+        }
         let versioned_hashes: Vec<Bytes32> = entry
             .state
             .latest_execution_payload_bid
@@ -1045,6 +1169,8 @@ impl Store {
             .retain(|_, message| blocks.contains_key(&message.root));
         self.queued_messages
             .retain(|(_, message)| blocks.contains_key(&message.root));
+        self.checkpoint_states
+            .retain(|target, _| blocks.contains_key(&target.root));
     }
 
     /// `is_previous_slot_payload_decision`.
@@ -1193,7 +1319,19 @@ impl Store {
                 root: node.root,
                 status: PayloadStatus::Empty,
             }];
-            if self.is_payload_verified(&node.root) {
+            // The anchor's payload was never seen, so by the specification's rule it has
+            // no FULL node. A chain joined from a checkpoint may nonetheless build on
+            // it, and nothing local can verify that envelope after the fact — so the
+            // anchor has a FULL node exactly when a block in the store builds on one.
+            let full = match self.blocks.get(&node.root).map(|entry| &entry.payload) {
+                Some(Payload::Verified { .. }) => true,
+                Some(Payload::Trusted) => self.blocks.values().any(|entry| {
+                    entry.parent_root == node.root
+                        && self.parent_status(entry) == Some(PayloadStatus::Full)
+                }),
+                Some(Payload::Unseen) | None => false,
+            };
+            if full {
                 children.push(Node {
                     root: node.root,
                     status: PayloadStatus::Full,
@@ -1282,11 +1420,15 @@ impl Store {
                 if !helpers::is_active(validator, epoch) {
                     continue;
                 }
-                // `get_total_active_balance` counts a slashed validator until it exits;
-                // `get_attestation_score` does not let it vote.
+                // `calculate_committee_fraction` and `get_attestation_score` both leave
+                // a slashed validator out; an equivocating one still counts towards the
+                // committee's weight, and does not vote.
+                if validator.slashed {
+                    continue;
+                }
                 total += validator.effective_balance;
                 let index = index as u64;
-                if validator.slashed || self.equivocating.contains(&index) {
+                if self.equivocating.contains(&index) {
                     continue;
                 }
                 if let Some(node) = self
@@ -1814,6 +1956,55 @@ mod tests {
         store.on_tick(Slot(3));
         assert_eq!(store.head().root, [2; 32]);
         assert!(store.queued_messages.is_empty());
+    }
+
+    #[test]
+    fn should_read_a_target_from_its_checkpoint_state_once_the_block_is_too_old() {
+        let config = ChainConfig::default();
+        // Enough validators for every slot of an epoch to have a committee, which the
+        // epoch transition needs to fill the PTC window.
+        let mut store = Store::new(state(64));
+        let anchor = store.finalized().root;
+        let vote = |slot: u64| AttestationData {
+            slot: Slot(slot),
+            index: 0,
+            beacon_block_root: anchor,
+            source: Checkpoint::default(),
+            target: Checkpoint {
+                epoch: slot / SLOTS_PER_EPOCH,
+                root: anchor,
+            },
+        };
+
+        // Within an epoch of its block, the block's own state answers and none is kept.
+        store.on_tick(Slot(SLOTS_PER_EPOCH + 1));
+        let state = store
+            .target_state(&config, &NoBls, &vote(SLOTS_PER_EPOCH))
+            .expect("placeable");
+        assert_eq!(state.slot, Slot(0));
+        assert!(store.checkpoint_states.is_empty());
+
+        // Two epochs of empty slots on: the anchor's state, advanced to the target epoch.
+        store.on_tick(Slot(2 * SLOTS_PER_EPOCH + 5));
+        let data = vote(2 * SLOTS_PER_EPOCH + 3);
+        let state = store
+            .target_state(&config, &NoBls, &data)
+            .expect("placeable");
+        assert_eq!(state.slot, Slot(2 * SLOTS_PER_EPOCH));
+        assert!(store.target_state(&config, &NoBls, &data).is_ok());
+        assert_eq!(store.checkpoint_states.len(), 1);
+
+        // A target outside the window is refused before any state is advanced.
+        let future = vote(9 * SLOTS_PER_EPOCH);
+        assert!(store.target_state(&config, &NoBls, &future).is_err());
+        assert_eq!(store.checkpoint_states.len(), 1);
+
+        // And a kept state goes once its epoch can no longer be voted for.
+        store.on_tick(Slot(4 * SLOTS_PER_EPOCH));
+        let data = vote(4 * SLOTS_PER_EPOCH);
+        assert!(store.target_state(&config, &NoBls, &data).is_ok());
+        assert_eq!(store.checkpoint_states.len(), 1);
+        assert!(store.checkpoint_states.contains_key(&data.target));
     }
 
     #[test]
