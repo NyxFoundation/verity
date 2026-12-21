@@ -8,7 +8,7 @@ use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::{ProgressiveList, SszBitvector, SszList, SszVector};
 
 use super::builder::{Builder, BuilderPendingPayment, BuilderPendingWithdrawal};
-use super::execution::{ExecutionPayloadBid, Withdrawal};
+use super::execution::{ExecutionPayloadBid, Withdrawals};
 use super::misc::{
     BeaconBlockHeader, Checkpoint, Epoch, Eth1Data, Fork, HistoricalSummary, PendingConsolidation,
     PendingDeposit, PendingPartialWithdrawal, SyncCommittee, Validator,
@@ -69,6 +69,6 @@ pub struct BeaconState {
     pub builder_pending_payments: SszVector<BuilderPendingPayment, BUILDER_PENDING_PAYMENTS_LENGTH>,
     pub builder_pending_withdrawals: ProgressiveList<BuilderPendingWithdrawal>,
     pub latest_execution_payload_bid: ExecutionPayloadBid,
-    pub payload_expected_withdrawals: ProgressiveList<Withdrawal>,
+    pub payload_expected_withdrawals: Withdrawals,
     pub ptc_window: SszVector<SszVector<ValidatorIndex, PTC_SIZE>, PTC_WINDOW_LENGTH>,
 }

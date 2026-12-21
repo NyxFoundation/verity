@@ -6,7 +6,7 @@
 //! blob-parameter-only fork changes the digest without changing the fork version.
 //!
 //! Source: `specs/phase0/beacon-chain.md` (`compute_fork_data_root`) and
-//! `specs/fulu/beacon-chain.md` (`compute_fork_digest`) at `v1.7.0-beta.5`.
+//! `specs/fulu/beacon-chain.md` (`compute_fork_digest`) at `v1.7.0`.
 
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_merkle::{HashTreeRoot, Sha2Hasher};

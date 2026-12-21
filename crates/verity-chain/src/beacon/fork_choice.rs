@@ -1,6 +1,6 @@
 //! Gloas fork choice: LMD-GHOST over (block, payload status) nodes.
 //!
-//! Transcribed from `specs/gloas/fork-choice.md` at `v1.7.0-beta.5`, with the handlers it
+//! Transcribed from `specs/gloas/fork-choice.md` at `v1.7.0`, with the handlers it
 //! inherits from `specs/phase0/fork-choice.md`. A Gloas block is three nodes — `PENDING`,
 //! then `EMPTY` or `FULL` — because the chain can build on a block with or without its
 //! payload, and attesters vote on which.
@@ -1564,10 +1564,10 @@ mod tests {
                 slot: Slot(0),
                 value: 0,
                 execution_payment: 0,
-                blob_kzg_commitments: ProgressiveList::new(),
+                blob_kzg_commitments: Default::default(),
                 execution_requests_root: [0u8; 32],
             },
-            payload_expected_withdrawals: ProgressiveList::new(),
+            payload_expected_withdrawals: Default::default(),
             ptc_window: vector(vector(ValidatorIndex(0), 512), 96),
         }
     }
@@ -1612,10 +1612,10 @@ mod tests {
     fn requests() -> ExecutionRequests {
         ExecutionRequests {
             deposits: ProgressiveList::new(),
-            withdrawals: ProgressiveList::new(),
-            consolidations: ProgressiveList::new(),
-            builder_deposits: ProgressiveList::new(),
-            builder_exits: ProgressiveList::new(),
+            withdrawals: Default::default(),
+            consolidations: Default::default(),
+            builder_deposits: Default::default(),
+            builder_exits: Default::default(),
         }
     }
 
@@ -1764,21 +1764,21 @@ mod tests {
                     randao_reveal: [0u8; 96],
                     eth1_data: Eth1Data::default(),
                     graffiti: [0u8; 32],
-                    proposer_slashings: ProgressiveList::new(),
-                    attester_slashings: ProgressiveList::new(),
-                    attestations: ProgressiveList::new(),
-                    deposits: ProgressiveList::new(),
-                    voluntary_exits: ProgressiveList::new(),
+                    proposer_slashings: Default::default(),
+                    attester_slashings: Default::default(),
+                    attestations: Default::default(),
+                    deposits: Default::default(),
+                    voluntary_exits: Default::default(),
                     sync_aggregate: SyncAggregate {
                         sync_committee_bits: SszBitvector::new(),
                         sync_committee_signature: [0u8; 96],
                     },
-                    bls_to_execution_changes: ProgressiveList::new(),
+                    bls_to_execution_changes: Default::default(),
                     signed_execution_payload_bid: SignedExecutionPayloadBid {
                         message: bid,
                         signature: [0u8; 96],
                     },
-                    payload_attestations: ProgressiveList::new(),
+                    payload_attestations: Default::default(),
                     parent_execution_requests: requests(),
                 },
             },

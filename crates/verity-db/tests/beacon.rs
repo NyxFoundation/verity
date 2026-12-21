@@ -22,10 +22,10 @@ fn vector<T: Clone, V: TryFrom<Vec<T>>>(value: T, length: usize) -> V {
 fn requests() -> ExecutionRequests {
     ExecutionRequests {
         deposits: ProgressiveList::new(),
-        withdrawals: ProgressiveList::new(),
-        consolidations: ProgressiveList::new(),
-        builder_deposits: ProgressiveList::new(),
-        builder_exits: ProgressiveList::new(),
+        withdrawals: Default::default(),
+        consolidations: Default::default(),
+        builder_deposits: Default::default(),
+        builder_exits: Default::default(),
     }
 }
 
@@ -41,7 +41,7 @@ fn bid(slot: u64) -> ExecutionPayloadBid {
         slot: Slot(slot),
         value: 0,
         execution_payment: 0,
-        blob_kzg_commitments: ProgressiveList::new(),
+        blob_kzg_commitments: Default::default(),
         execution_requests_root: [0; 32],
     }
 }
@@ -97,7 +97,7 @@ fn state(slot: u64) -> BeaconState {
         builder_pending_payments: vector(Default::default(), 64),
         builder_pending_withdrawals: ProgressiveList::new(),
         latest_execution_payload_bid: bid(slot),
-        payload_expected_withdrawals: ProgressiveList::new(),
+        payload_expected_withdrawals: Default::default(),
         ptc_window: vector(vector(ValidatorIndex(0), 512), 96),
     }
 }
@@ -113,21 +113,21 @@ fn block(slot: u64) -> SignedBeaconBlock {
                 randao_reveal: [0; 96],
                 eth1_data: Eth1Data::default(),
                 graffiti: [0; 32],
-                proposer_slashings: ProgressiveList::new(),
-                attester_slashings: ProgressiveList::new(),
-                attestations: ProgressiveList::new(),
-                deposits: ProgressiveList::new(),
-                voluntary_exits: ProgressiveList::new(),
+                proposer_slashings: Default::default(),
+                attester_slashings: Default::default(),
+                attestations: Default::default(),
+                deposits: Default::default(),
+                voluntary_exits: Default::default(),
                 sync_aggregate: SyncAggregate {
                     sync_committee_bits: SszBitvector::new(),
                     sync_committee_signature: [0; 96],
                 },
-                bls_to_execution_changes: ProgressiveList::new(),
+                bls_to_execution_changes: Default::default(),
                 signed_execution_payload_bid: SignedExecutionPayloadBid {
                     message: bid(slot),
                     signature: [0; 96],
                 },
-                payload_attestations: ProgressiveList::new(),
+                payload_attestations: Default::default(),
                 parent_execution_requests: requests(),
             },
         },
@@ -152,8 +152,8 @@ fn envelope(root: Bytes32, slot: u64) -> SignedExecutionPayloadEnvelope {
                 extra_data: SszList::new(),
                 base_fee_per_gas: [0; 32],
                 block_hash: [0xe0; 32],
-                transactions: ProgressiveList::new(),
-                withdrawals: ProgressiveList::new(),
+                transactions: Default::default(),
+                withdrawals: Default::default(),
                 blob_gas_used: 0,
                 excess_blob_gas: 0,
                 block_access_list: ProgressiveList::new(),
@@ -171,8 +171,8 @@ fn envelope(root: Bytes32, slot: u64) -> SignedExecutionPayloadEnvelope {
 fn sidecar(root: Bytes32, slot: u64, index: u64) -> DataColumnSidecar {
     DataColumnSidecar {
         index,
-        column: ProgressiveList::new(),
-        kzg_proofs: ProgressiveList::new(),
+        column: Default::default(),
+        kzg_proofs: Default::default(),
         slot: Slot(slot),
         beacon_block_root: root,
     }

@@ -4,7 +4,8 @@
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::{ProgressiveList, SszList};
 
-use super::preset::{BYTES_PER_LOGS_BLOOM, MAX_EXTRA_DATA_BYTES};
+use super::limit::Limited;
+use super::preset::{self, BYTES_PER_LOGS_BLOOM, MAX_EXTRA_DATA_BYTES};
 use super::{
     BlsPubkey, BlsSignature, BuilderDepositRequest, BuilderExitRequest, BuilderIndex,
     ExecutionAddress, Gwei, KzgCommitment,
@@ -51,10 +52,10 @@ pub struct ConsolidationRequest {
 #[ssz(progressive_container)]
 pub struct ExecutionRequests {
     pub deposits: ProgressiveList<DepositRequest>,
-    pub withdrawals: ProgressiveList<WithdrawalRequest>,
-    pub consolidations: ProgressiveList<ConsolidationRequest>,
-    pub builder_deposits: ProgressiveList<BuilderDepositRequest>,
-    pub builder_exits: ProgressiveList<BuilderExitRequest>,
+    pub withdrawals: WithdrawalRequests,
+    pub consolidations: ConsolidationRequests,
+    pub builder_deposits: BuilderDepositRequests,
+    pub builder_exits: BuilderExitRequests,
 }
 
 /// An execution block. `base_fee_per_gas` is a `uint256`, kept as its 32 little-endian
@@ -76,8 +77,8 @@ pub struct ExecutionPayload {
     pub extra_data: SszList<u8, MAX_EXTRA_DATA_BYTES>,
     pub base_fee_per_gas: Bytes32,
     pub block_hash: Bytes32,
-    pub transactions: ProgressiveList<ProgressiveList<u8>>,
-    pub withdrawals: ProgressiveList<Withdrawal>,
+    pub transactions: Transactions,
+    pub withdrawals: Withdrawals,
     pub blob_gas_used: u64,
     pub excess_blob_gas: u64,
     pub block_access_list: ProgressiveList<u8>,
@@ -99,7 +100,7 @@ pub struct ExecutionPayloadBid {
     pub slot: Slot,
     pub value: Gwei,
     pub execution_payment: Gwei,
-    pub blob_kzg_commitments: ProgressiveList<KzgCommitment>,
+    pub blob_kzg_commitments: BlobKzgCommitments,
     pub execution_requests_root: Bytes32,
 }
 
@@ -128,3 +129,35 @@ pub struct SignedExecutionPayloadEnvelope {
     pub message: ExecutionPayloadEnvelope,
     pub signature: BlsSignature,
 }
+
+/// `WithdrawalRequests`: at most `MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD` of them.
+pub type WithdrawalRequests =
+    Limited<ProgressiveList<WithdrawalRequest>, { preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD }>;
+
+/// `ConsolidationRequests`: at most `MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD` of them.
+pub type ConsolidationRequests = Limited<
+    ProgressiveList<ConsolidationRequest>,
+    { preset::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD },
+>;
+
+/// `BuilderDepositRequests`: at most `MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD` of them.
+pub type BuilderDepositRequests = Limited<
+    ProgressiveList<BuilderDepositRequest>,
+    { preset::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD },
+>;
+
+/// `BuilderExitRequests`: at most `MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD` of them.
+pub type BuilderExitRequests =
+    Limited<ProgressiveList<BuilderExitRequest>, { preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD }>;
+
+/// `Transactions`: at most `MAX_TRANSACTIONS_PER_PAYLOAD` of them.
+pub type Transactions =
+    Limited<ProgressiveList<ProgressiveList<u8>>, { preset::MAX_TRANSACTIONS_PER_PAYLOAD }>;
+
+/// `Withdrawals`: at most `MAX_WITHDRAWALS_PER_PAYLOAD` of them.
+pub type Withdrawals =
+    Limited<ProgressiveList<Withdrawal>, { preset::MAX_WITHDRAWALS_PER_PAYLOAD }>;
+
+/// `BlobKZGCommitments`: at most `MAX_BLOB_COMMITMENTS_PER_BLOCK` of them.
+pub type BlobKzgCommitments =
+    Limited<ProgressiveList<KzgCommitment>, { preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>;

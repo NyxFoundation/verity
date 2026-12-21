@@ -17,7 +17,7 @@
 //! between a message and those calls — the clock, the first-seen rule for blocks and PTC
 //! votes — are repeated in [`World`].
 //!
-//! Source: `ethereum/consensus-specs` release `v1.7.0-beta.5`, `mainnet.tar.gz`.
+//! Source: `ethereum/consensus-specs` release `v1.7.0`, `mainnet.tar.gz`.
 
 mod beacon_spec;
 

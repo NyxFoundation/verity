@@ -12,7 +12,7 @@
 //! Every handler the vectors hold must be named here: a handler nobody runs fails
 //! [`should_name_every_handler_the_vectors_hold`] instead of going unnoticed.
 //!
-//! Source: `ethereum/consensus-specs` release `v1.7.0-beta.5`, `mainnet.tar.gz`. See
+//! Source: `ethereum/consensus-specs` release `v1.7.0`, `mainnet.tar.gz`. See
 //! `beacon_spec/mod.rs` for how the vectors are found.
 
 mod beacon_spec;

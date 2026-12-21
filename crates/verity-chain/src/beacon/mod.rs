@@ -2,7 +2,7 @@
 //!
 //! # What this is
 //!
-//! A transcription of `ethereum/consensus-specs` at tag `v1.7.0-beta.5` — the Gloas
+//! A transcription of `ethereum/consensus-specs` at tag `v1.7.0` — the Gloas
 //! `beacon-chain.md` and `fork-choice.md`, and the functions they inherit unchanged from
 //! phase0 through Fulu — as pure functions over the container shapes. Like the lean
 //! transition beside it, nothing here reads a clock, a socket, or a database. Where this

@@ -5,7 +5,7 @@
 //! Shapes, and the one function the wire needs before any state transition exists: the fork
 //! digest. Every container is transcribed field for field, in the specification's order, from
 //! `ethereum/consensus-specs` `specs/gloas/beacon-chain.md` and the forks it inherits from, read
-//! at tag `v1.7.0-beta.5` — the release the interoperating Lighthouse build tracks. Where a Verity
+//! at tag `v1.7.0`. Where a Verity
 //! document disagrees with that text, the specification wins.
 //!
 //! # What does not
@@ -33,27 +33,34 @@ pub mod builder;
 pub mod das;
 pub mod execution;
 pub mod fork;
+pub mod limit;
 pub mod misc;
 pub mod operations;
 pub mod preset;
 pub mod state;
 
-pub use block::{BeaconBlock, BeaconBlockBody, SignedBeaconBlock};
+pub use block::{
+    Attestations, AttesterSlashings, BeaconBlock, BeaconBlockBody, BlsToExecutionChanges, Deposits,
+    PayloadAttestations, ProposerSlashings, SignedBeaconBlock, VoluntaryExits,
+};
 pub use builder::{
     Builder, BuilderDepositRequest, BuilderExitRequest, BuilderPendingPayment,
     BuilderPendingWithdrawal, IndexedPayloadAttestation, PayloadAttestation,
     PayloadAttestationData, PayloadAttestationMessage,
 };
 pub use das::{
-    BYTES_PER_CELL, Cell, DataColumnSidecar, KzgProof, NUMBER_OF_COLUMNS, ProposerPreferences,
-    SignedProposerPreferences,
+    BYTES_PER_CELL, Cell, DataColumn, DataColumnSidecar, KzgProof, KzgProofs, NUMBER_OF_COLUMNS,
+    ProposerPreferences, SignedProposerPreferences,
 };
 pub use execution::{
-    ConsolidationRequest, DepositRequest, ExecutionPayload, ExecutionPayloadBid,
+    BlobKzgCommitments, BuilderDepositRequests, BuilderExitRequests, ConsolidationRequest,
+    ConsolidationRequests, DepositRequest, ExecutionPayload, ExecutionPayloadBid,
     ExecutionPayloadEnvelope, ExecutionRequests, SignedExecutionPayloadBid,
-    SignedExecutionPayloadEnvelope, Withdrawal, WithdrawalRequest,
+    SignedExecutionPayloadEnvelope, Transactions, Withdrawal, WithdrawalRequest,
+    WithdrawalRequests, Withdrawals,
 };
 pub use fork::{BlobParameters, ForkData, compute_fork_data_root, compute_fork_digest};
+pub use limit::Limited;
 pub use misc::{
     BeaconBlockHeader, Checkpoint, ContributionAndProof, Epoch, Eth1Data, Fork, HistoricalSummary,
     PendingConsolidation, PendingDeposit, PendingPartialWithdrawal, SignedBeaconBlockHeader,
@@ -61,9 +68,10 @@ pub use misc::{
     SyncCommitteeContribution, SyncCommitteeMessage, Validator,
 };
 pub use operations::{
-    AggregateAndProof, Attestation, AttestationData, AttesterSlashing, BlsToExecutionChange,
-    Deposit, DepositData, IndexedAttestation, ProposerSlashing, SignedAggregateAndProof,
-    SignedBlsToExecutionChange, SignedVoluntaryExit, SingleAttestation, VoluntaryExit,
+    AggregateAndProof, AggregationBits, Attestation, AttestationData, AttesterSlashing,
+    AttestingIndices, BlsToExecutionChange, Deposit, DepositData, IndexedAttestation,
+    ProposerSlashing, SignedAggregateAndProof, SignedBlsToExecutionChange, SignedVoluntaryExit,
+    SingleAttestation, VoluntaryExit,
 };
 pub use state::BeaconState;
 

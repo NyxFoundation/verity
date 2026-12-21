@@ -1518,10 +1518,10 @@ mod tests {
     fn requests() -> ExecutionRequests {
         ExecutionRequests {
             deposits: ProgressiveList::new(),
-            withdrawals: ProgressiveList::new(),
-            consolidations: ProgressiveList::new(),
-            builder_deposits: ProgressiveList::new(),
-            builder_exits: ProgressiveList::new(),
+            withdrawals: Default::default(),
+            consolidations: Default::default(),
+            builder_deposits: Default::default(),
+            builder_exits: Default::default(),
         }
     }
 
@@ -1537,16 +1537,16 @@ mod tests {
                     randao_reveal: [0; 96],
                     eth1_data: Eth1Data::default(),
                     graffiti: [0; 32],
-                    proposer_slashings: ProgressiveList::new(),
-                    attester_slashings: ProgressiveList::new(),
-                    attestations: ProgressiveList::new(),
-                    deposits: ProgressiveList::new(),
-                    voluntary_exits: ProgressiveList::new(),
+                    proposer_slashings: Default::default(),
+                    attester_slashings: Default::default(),
+                    attestations: Default::default(),
+                    deposits: Default::default(),
+                    voluntary_exits: Default::default(),
                     sync_aggregate: SyncAggregate {
                         sync_committee_bits: SszBitvector::new(),
                         sync_committee_signature: [0; 96],
                     },
-                    bls_to_execution_changes: ProgressiveList::new(),
+                    bls_to_execution_changes: Default::default(),
                     signed_execution_payload_bid: SignedExecutionPayloadBid {
                         message: ExecutionPayloadBid {
                             parent_block_hash: [built_on; 32],
@@ -1559,12 +1559,12 @@ mod tests {
                             slot: Slot(slot),
                             value: 0,
                             execution_payment: 0,
-                            blob_kzg_commitments: ProgressiveList::new(),
+                            blob_kzg_commitments: Default::default(),
                             execution_requests_root: [0; 32],
                         },
                         signature: [0; 96],
                     },
-                    payload_attestations: ProgressiveList::new(),
+                    payload_attestations: Default::default(),
                     parent_execution_requests: requests(),
                 },
             },
@@ -1590,8 +1590,8 @@ mod tests {
                     extra_data: SszList::new(),
                     base_fee_per_gas: [0; 32],
                     block_hash: [hash; 32],
-                    transactions: ProgressiveList::new(),
-                    withdrawals: ProgressiveList::new(),
+                    transactions: Default::default(),
+                    withdrawals: Default::default(),
                     blob_gas_used: 0,
                     excess_blob_gas: 0,
                     block_access_list: ProgressiveList::new(),

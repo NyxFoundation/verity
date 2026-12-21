@@ -345,12 +345,12 @@ mod tests {
             extra_data: SszList::try_from(b"verity".to_vec()).expect("within the limit"),
             base_fee_per_gas,
             block_hash: [0; 32],
-            transactions: ProgressiveList::from(
+            transactions: verity_types::beacon::Transactions::from(
                 (0..130)
                     .map(|index| ProgressiveList::from(value(index)))
                     .collect::<Vec<_>>(),
             ),
-            withdrawals: ProgressiveList::from(
+            withdrawals: verity_types::beacon::Withdrawals::from(
                 (0..3u8)
                     .map(|index| Withdrawal {
                         index: u64::from(index),
@@ -367,14 +367,14 @@ mod tests {
         };
         let requests = ExecutionRequests {
             deposits: ProgressiveList::new(),
-            withdrawals: ProgressiveList::from(vec![WithdrawalRequest {
+            withdrawals: verity_types::beacon::WithdrawalRequests::from(vec![WithdrawalRequest {
                 source_address: [0x88; 20],
                 validator_pubkey: [0x99; 48],
                 amount: 5,
             }]),
-            consolidations: ProgressiveList::new(),
-            builder_deposits: ProgressiveList::new(),
-            builder_exits: ProgressiveList::new(),
+            consolidations: Default::default(),
+            builder_deposits: Default::default(),
+            builder_exits: Default::default(),
         };
         assert_eq!(
             hex(&execution_block_hash(&payload, &[0x77; 32], &requests)),

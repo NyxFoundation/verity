@@ -1,7 +1,7 @@
 //! What every consensus-spec vector harness shares: where the vectors are, how a case is
 //! read, and the capabilities the transition asks for.
 //!
-//! The vectors are `ethereum/consensus-specs` release `v1.7.0-beta.5`, asset
+//! The vectors are `ethereum/consensus-specs` release `v1.7.0`, asset
 //! `mainnet.tar.gz` — the revision `verity_chain::beacon` transcribes, at the one preset
 //! `verity_types::beacon` has. They are not checked in. Set `VERITY_CONSENSUS_SPEC_TESTS`
 //! to the directory the archive was extracted into (the one holding `tests/`); without it

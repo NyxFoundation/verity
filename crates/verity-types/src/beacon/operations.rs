@@ -3,7 +3,9 @@
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::{ProgressiveBitlist, ProgressiveList, SszBitvector, SszVector};
 
+use super::limit::Limited;
 use super::misc::{Checkpoint, Epoch, SignedBeaconBlockHeader};
+use super::preset;
 use super::preset::{DEPOSIT_PROOF_LENGTH, MAX_COMMITTEES_PER_SLOT};
 use super::{BlsPubkey, BlsSignature, ExecutionAddress, Gwei};
 use crate::primitives::{Bytes32, Slot, ValidatorIndex};
@@ -23,7 +25,7 @@ pub struct AttestationData {
 #[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
 #[ssz(progressive_container)]
 pub struct Attestation {
-    pub aggregation_bits: ProgressiveBitlist,
+    pub aggregation_bits: AggregationBits,
     pub data: AttestationData,
     pub signature: BlsSignature,
     pub committee_bits: SszBitvector<MAX_COMMITTEES_PER_SLOT>,
@@ -33,7 +35,7 @@ pub struct Attestation {
 #[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
 #[ssz(progressive_container)]
 pub struct IndexedAttestation {
-    pub attesting_indices: ProgressiveList<ValidatorIndex>,
+    pub attesting_indices: AttestingIndices,
     pub data: AttestationData,
     pub signature: BlsSignature,
 }
@@ -120,3 +122,10 @@ pub struct SignedBlsToExecutionChange {
     pub message: BlsToExecutionChange,
     pub signature: BlsSignature,
 }
+
+/// `AttestingIndices`: at most `MAX_ATTESTERS_PER_SLOT` of them.
+pub type AttestingIndices =
+    Limited<ProgressiveList<ValidatorIndex>, { preset::MAX_ATTESTERS_PER_SLOT }>;
+
+/// `AggregationBits`: one bit per member of every committee of a slot.
+pub type AggregationBits = Limited<ProgressiveBitlist, { preset::MAX_ATTESTERS_PER_SLOT }>;

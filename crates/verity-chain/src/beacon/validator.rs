@@ -1,7 +1,7 @@
 //! Validator duties on a Gloas chain: what is owed in a slot, and what exactly is signed.
 //!
 //! Transcribed from the honest-validator documents of `ethereum/consensus-specs` at
-//! `v1.7.0-beta.5` — `specs/gloas/validator.md` and `builder.md`, and what they inherit from
+//! `v1.7.0` — `specs/gloas/validator.md` and `builder.md`, and what they inherit from
 //! `phase0`, `altair` and `electra`. Everything here is a pure function of the fork-choice
 //! [`Store`] and of the [`Pool`] of votes seen: it reads no clock, holds no key and signs
 //! nothing. The caller owns the keys; it is handed the object and its signing root
@@ -293,7 +293,7 @@ pub fn single_vote(duty: &AttesterDuty, data: AttestationData, signature: [u8; 9
     let mut committee_bits = SszBitvector::new();
     let _ = committee_bits.set(at(duty.committee_index), true);
     Attestation {
-        aggregation_bits,
+        aggregation_bits: aggregation_bits.into(),
         data,
         signature,
         committee_bits,
@@ -524,7 +524,7 @@ impl Pool {
                     signatures.push(attestation.signature);
                 }
                 Some(Attestation {
-                    aggregation_bits,
+                    aggregation_bits: aggregation_bits.into(),
                     data: *data,
                     signature: bls.aggregate_signatures(&signatures)?,
                     committee_bits,
@@ -836,7 +836,7 @@ pub fn self_build_bid(
         slot: context.slot,
         value: 0,
         execution_payment: 0,
-        blob_kzg_commitments: ProgressiveList::from(blob_kzg_commitments),
+        blob_kzg_commitments: blob_kzg_commitments.into(),
         execution_requests_root: helpers::root(execution_requests),
     };
     SignedExecutionPayloadBid {
@@ -848,10 +848,10 @@ pub fn self_build_bid(
 fn no_requests() -> ExecutionRequests {
     ExecutionRequests {
         deposits: ProgressiveList::new(),
-        withdrawals: ProgressiveList::new(),
-        consolidations: ProgressiveList::new(),
-        builder_deposits: ProgressiveList::new(),
-        builder_exits: ProgressiveList::new(),
+        withdrawals: Default::default(),
+        consolidations: Default::default(),
+        builder_deposits: Default::default(),
+        builder_exits: Default::default(),
     }
 }
 
@@ -927,19 +927,21 @@ pub fn produce_block(
         Vec::new()
     };
 
-    let body = |attestations, payload_attestations, sync_aggregate| BeaconBlockBody {
+    let body = |attestations: Vec<Attestation>,
+                payload_attestations: Vec<PayloadAttestation>,
+                sync_aggregate| BeaconBlockBody {
         randao_reveal,
         eth1_data: state.eth1_data,
         graffiti,
-        proposer_slashings: ProgressiveList::new(),
-        attester_slashings: ProgressiveList::new(),
-        attestations: ProgressiveList::from(attestations),
-        deposits: ProgressiveList::new(),
-        voluntary_exits: ProgressiveList::new(),
+        proposer_slashings: Default::default(),
+        attester_slashings: Default::default(),
+        attestations: attestations.into(),
+        deposits: Default::default(),
+        voluntary_exits: Default::default(),
         sync_aggregate,
-        bls_to_execution_changes: ProgressiveList::new(),
+        bls_to_execution_changes: Default::default(),
         signed_execution_payload_bid: bid.clone(),
-        payload_attestations: ProgressiveList::from(payload_attestations),
+        payload_attestations: payload_attestations.into(),
         parent_execution_requests: parent_execution_requests.clone(),
     };
     let block_with = |body| BeaconBlock {

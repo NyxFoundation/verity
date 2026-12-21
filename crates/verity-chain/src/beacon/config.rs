@@ -3,7 +3,7 @@
 //!
 //! Presets (mainnet, compile-time) are constants in [`super::helpers`]; these are the
 //! per-network values a devnet may change. Defaults are `configs/mainnet.yaml` at
-//! `v1.7.0-beta.5`.
+//! `v1.7.0`.
 
 use verity_types::beacon::{BlobParameters, Epoch, Version};
 

@@ -1,7 +1,7 @@
 //! Gossip validation: what must hold before a message heard on a topic is passed on.
 //!
 //! Transcribed from the `validate_*_gossip` functions of `ethereum/consensus-specs` at
-//! `v1.7.0-beta.5` — `specs/gloas/p2p-interface.md`, and `specs/altair/p2p-interface.md`
+//! `v1.7.0` — `specs/gloas/p2p-interface.md`, and `specs/altair/p2p-interface.md`
 //! for the two sync-committee topics. Each function here is one topic's validation
 //! *together with* the handler the message is for: the vote is counted and pooled, the
 //! preferences and the bid are remembered. `Ok` means the message may be forwarded.
@@ -45,12 +45,9 @@ use verity_types::beacon::{
 };
 use verity_types::{Bytes32, Slot};
 
-use super::block::execution_requests_within_limits;
 use super::block_hash::execution_block_hash;
 use super::fork_choice::{ExecutionEngine, UNKNOWN_BLOCK};
-use super::helpers::{
-    self, Committees, MAX_WITHDRAWALS_PER_PAYLOAD, MIN_SEED_LOOKAHEAD, SLOTS_PER_EPOCH, at,
-};
+use super::helpers::{self, Committees, MIN_SEED_LOOKAHEAD, SLOTS_PER_EPOCH, at};
 use super::validator::{
     AttesterDuty, Pool, SYNC_COMMITTEE_SUBNET_COUNT, SYNC_SUBCOMMITTEE_SIZE, Signing,
     attestation_subnet, is_aggregator, is_sync_committee_aggregator, proposer_at, single_vote,
@@ -494,14 +491,6 @@ pub fn on_execution_payload_envelope(
     let max_gas_limit = store
         .max_payload_gas_limit(&envelope.beacon_block_root)
         .ok_or(UNKNOWN_BLOCK)?;
-    ensure!(
-        execution_requests_within_limits(&envelope.execution_requests),
-        "the payload carries too many execution requests"
-    );
-    ensure!(
-        payload.withdrawals.len() <= MAX_WITHDRAWALS_PER_PAYLOAD,
-        "the payload carries too many withdrawals"
-    );
     ensure!(
         payload.transactions.len() as u64 <= max_gas_limit / MIN_TRANSACTION_GAS,
         "the payload carries more transactions than its gas limit allows"

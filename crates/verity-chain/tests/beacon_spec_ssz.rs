@@ -8,7 +8,7 @@
 //! This sits beside the transition harnesses rather than in `verity-types` only so that
 //! one module reads the vectors; the types under test are `verity_types::beacon`.
 //!
-//! Source: `ethereum/consensus-specs` release `v1.7.0-beta.5`, `mainnet.tar.gz`.
+//! Source: `ethereum/consensus-specs` release `v1.7.0`, `mainnet.tar.gz`.
 
 mod beacon_spec;
 
@@ -16,20 +16,23 @@ use beacon_spec::{hex, root, run, yaml};
 use libssz::{SszDecode, SszEncode};
 use libssz_merkle::HashTreeRoot;
 use verity_types::beacon::{
-    AggregateAndProof, Attestation, AttestationData, AttesterSlashing, BeaconBlock,
-    BeaconBlockBody, BeaconBlockHeader, BeaconState, BlsToExecutionChange, Builder,
-    BuilderDepositRequest, BuilderExitRequest, BuilderPendingPayment, BuilderPendingWithdrawal,
-    Checkpoint, ConsolidationRequest, ContributionAndProof, DataColumnSidecar, Deposit,
-    DepositData, DepositRequest, Eth1Data, ExecutionPayload, ExecutionPayloadBid,
-    ExecutionPayloadEnvelope, ExecutionRequests, Fork, ForkData, HistoricalSummary,
-    IndexedAttestation, IndexedPayloadAttestation, PayloadAttestation, PayloadAttestationData,
-    PayloadAttestationMessage, PendingConsolidation, PendingDeposit, PendingPartialWithdrawal,
-    ProposerPreferences, ProposerSlashing, SignedAggregateAndProof, SignedBeaconBlock,
+    AggregateAndProof, AggregationBits, Attestation, AttestationData, Attestations,
+    AttesterSlashing, AttesterSlashings, AttestingIndices, BeaconBlock, BeaconBlockBody,
+    BeaconBlockHeader, BeaconState, BlobKzgCommitments, BlsToExecutionChange,
+    BlsToExecutionChanges, Builder, BuilderDepositRequest, BuilderDepositRequests,
+    BuilderExitRequest, BuilderExitRequests, BuilderPendingPayment, BuilderPendingWithdrawal,
+    Checkpoint, ConsolidationRequest, ConsolidationRequests, ContributionAndProof, DataColumn,
+    DataColumnSidecar, Deposit, DepositData, DepositRequest, Deposits, Eth1Data, ExecutionPayload,
+    ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests, Fork, ForkData,
+    HistoricalSummary, IndexedAttestation, IndexedPayloadAttestation, KzgProofs,
+    PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage, PayloadAttestations,
+    PendingConsolidation, PendingDeposit, PendingPartialWithdrawal, ProposerPreferences,
+    ProposerSlashing, ProposerSlashings, SignedAggregateAndProof, SignedBeaconBlock,
     SignedBeaconBlockHeader, SignedBlsToExecutionChange, SignedContributionAndProof,
     SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     SignedVoluntaryExit, SingleAttestation, SyncAggregate, SyncAggregatorSelectionData,
-    SyncCommittee, SyncCommitteeContribution, SyncCommitteeMessage, Validator, VoluntaryExit,
-    Withdrawal, WithdrawalRequest,
+    SyncCommittee, SyncCommitteeContribution, SyncCommitteeMessage, Transactions, Validator,
+    VoluntaryExit, VoluntaryExits, Withdrawal, WithdrawalRequest, WithdrawalRequests, Withdrawals,
 };
 
 /// Containers the vectors hold and `verity_types::beacon` does not, each for a reason:
@@ -43,11 +46,13 @@ use verity_types::beacon::{
 ///   node joining from a Gloas checkpoint never runs;
 /// - the `LightClient*` containers belong to the light-client protocol, which Verity
 ///   does not serve;
-/// - `MatrixEntry` is column reconstruction and the `PartialDataColumn*` containers are
-///   partial column dissemination, neither of which Verity implements;
+/// - `MatrixEntry` is column reconstruction and the `PartialDataColumn*` containers, with
+///   their `CellsBitList`, are partial column dissemination, neither of which Verity
+///   implements;
 /// - `NewPayloadRequest` is the specification's in-memory argument to the engine, never
 ///   serialized by a client.
 const NOT_TRANSCRIBED: &[&str] = &[
+    "CellsBitList",
     "DataColumnsByRootIdentifier",
     "DepositMessage",
     "Eth1Block",
@@ -68,6 +73,18 @@ const NOT_TRANSCRIBED: &[&str] = &[
 fn container<T: SszDecode + SszEncode + HashTreeRoot>(name: &str) {
     run("ssz_static", name, |case| {
         let bytes = beacon_spec::bytes(case, "serialized").expect("serialized");
+        // The `ssz_limit` suite: a list one past the `LIMIT` its type declares must not
+        // decode. A case without `meta.yaml` is valid.
+        if yaml(case, "meta")
+            .get("valid")
+            .and_then(|valid| valid.as_bool())
+            == Some(false)
+        {
+            return match T::from_ssz_bytes(&bytes) {
+                Ok(_) => Err("decoded a value the specification refuses".to_string()),
+                Err(_) => Ok(()),
+            };
+        }
         let value = T::from_ssz_bytes(&bytes).map_err(|error| format!("{error:?}"))?;
         if value.to_ssz() != bytes {
             return Err("re-encoding differs".to_string());
@@ -96,6 +113,24 @@ macro_rules! containers {
 }
 
 containers! {
+    should_match_the_spec_for_aggregation_bits: AggregationBits = "AggregationBits",
+    should_match_the_spec_for_attestations: Attestations = "Attestations",
+    should_match_the_spec_for_attester_slashings: AttesterSlashings = "AttesterSlashings",
+    should_match_the_spec_for_attesting_indices: AttestingIndices = "AttestingIndices",
+    should_match_the_spec_for_bls_to_execution_changes: BlsToExecutionChanges = "BLSToExecutionChanges",
+    should_match_the_spec_for_blob_kzg_commitments: BlobKzgCommitments = "BlobKZGCommitments",
+    should_match_the_spec_for_builder_deposit_requests: BuilderDepositRequests = "BuilderDepositRequests",
+    should_match_the_spec_for_builder_exit_requests: BuilderExitRequests = "BuilderExitRequests",
+    should_match_the_spec_for_consolidation_requests: ConsolidationRequests = "ConsolidationRequests",
+    should_match_the_spec_for_data_column: DataColumn = "DataColumn",
+    should_match_the_spec_for_deposits: Deposits = "Deposits",
+    should_match_the_spec_for_kzg_proofs: KzgProofs = "KZGProofs",
+    should_match_the_spec_for_payload_attestations: PayloadAttestations = "PayloadAttestations",
+    should_match_the_spec_for_proposer_slashings: ProposerSlashings = "ProposerSlashings",
+    should_match_the_spec_for_transactions: Transactions = "Transactions",
+    should_match_the_spec_for_voluntary_exits: VoluntaryExits = "VoluntaryExits",
+    should_match_the_spec_for_withdrawal_requests: WithdrawalRequests = "WithdrawalRequests",
+    should_match_the_spec_for_withdrawals: Withdrawals = "Withdrawals",
     should_match_the_spec_for_aggregate_and_proof: AggregateAndProof = "AggregateAndProof",
     should_match_the_spec_for_attestation: Attestation = "Attestation",
     should_match_the_spec_for_attestation_data: AttestationData = "AttestationData",

@@ -2,7 +2,7 @@
 //! in this crate: `DataColumnsByRootIdentifier`. The rest are checked beside the
 //! transition, in `verity-chain`'s `beacon_spec_ssz`.
 //!
-//! Source: `ethereum/consensus-specs` release `v1.7.0-beta.5`, `mainnet.tar.gz`. Set
+//! Source: `ethereum/consensus-specs` release `v1.7.0`, `mainnet.tar.gz`. Set
 //! `VERITY_CONSENSUS_SPEC_TESTS` to the directory the archive was extracted into; without
 //! it the test passes vacuously.
 

@@ -117,7 +117,14 @@ extending this. Facts that break interop silently when wrong:
   `--fee-recipient`, `--target-gas-limit`).
 - **Joining is checkpoint sync from a Gloas state only** (owner instruction). No pre-Gloas
   container exists and none should be added. Mainnet preset only.
-- **Spec revision is consensus-specs v1.7.0-beta.5**, what Lighthouse tracks — not `master`.
+- **Spec revision is consensus-specs v1.7.0** (since 2026-12-22; v1.7.0-beta.5, what
+  Lighthouse `v8.4.0-rc.2` tracks, before) — not `master`. The devnet runs recorded here
+  were made at beta.5.
+- **A list's `LIMIT` is its type's, held at the decoder** (`verity_types::beacon::limit`,
+  `Limited<ProgressiveList<T>, N>`, aliased as the specification names them:
+  `Attestations`, `Withdrawals`, `Deposits` with limit 0, …). v1.7.0 moved the bounds
+  there from `process_operations` and gossip; do not put the counting back, and give a
+  new bounded progressive list its alias instead of a bare `ProgressiveList`.
 - **Engine API shapes come from the Lighthouse and geth sources**, not a published text:
   `engine_newPayloadV5` (payload with `blockAccessList` and `slotNumber`, versioned hashes,
   parent beacon block root, EIP-7685 request list with types 0x00–0x04),
@@ -221,7 +228,7 @@ extending this. Facts that break interop silently when wrong:
 - **Untested against real blocks**: deposits, exits, slashings, consolidations, builder
   flows — a builder's bid included, no devnet so far has had a builder — and
   sync-committee rotation. The consensus-spec vectors (next bullet) do exercise them.
-- **The consensus-spec vectors are wired in** (2026-12-21): release `v1.7.0-beta.5`,
+- **The consensus-spec vectors are wired in** (2026-12-21): release `v1.7.0`,
   `mainnet.tar.gz` and `general.tar.gz`, sha256-pinned in
   `crates/verity-chain/consensus-spec-tests.sha256`. Run with
   `VERITY_CONSENSUS_SPEC_TESTS=<extracted dir> cargo test --release -p verity-chain

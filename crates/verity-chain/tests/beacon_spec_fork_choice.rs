@@ -9,7 +9,7 @@
 //! told how far into it an event arrived. This harness is the clock in between: it holds
 //! the script's time and hands each handler the slot and the offset.
 //!
-//! Source: `ethereum/consensus-specs` release `v1.7.0-beta.5`, `mainnet.tar.gz`.
+//! Source: `ethereum/consensus-specs` release `v1.7.0`, `mainnet.tar.gz`.
 
 mod beacon_spec;
 

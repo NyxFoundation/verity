@@ -4,6 +4,8 @@
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::ProgressiveList;
 
+use super::limit::Limited;
+use super::preset;
 use super::{BlsSignature, ExecutionAddress};
 use crate::primitives::{Bytes32, Slot, ValidatorIndex};
 
@@ -25,8 +27,8 @@ pub type KzgProof = [u8; 48];
 #[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
 pub struct DataColumnSidecar {
     pub index: u64,
-    pub column: ProgressiveList<Cell>,
-    pub kzg_proofs: ProgressiveList<KzgProof>,
+    pub column: DataColumn,
+    pub kzg_proofs: KzgProofs,
     pub slot: Slot,
     pub beacon_block_root: Bytes32,
 }
@@ -47,3 +49,9 @@ pub struct SignedProposerPreferences {
     pub message: ProposerPreferences,
     pub signature: BlsSignature,
 }
+
+/// `DataColumn`: at most `MAX_BLOB_COMMITMENTS_PER_BLOCK` of them.
+pub type DataColumn = Limited<ProgressiveList<Cell>, { preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>;
+
+/// `KZGProofs`: at most `MAX_BLOB_COMMITMENTS_PER_BLOCK` of them.
+pub type KzgProofs = Limited<ProgressiveList<KzgProof>, { preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>;

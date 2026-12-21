@@ -485,8 +485,8 @@ fn payload_from_json(value: &Value) -> Result<ExecutionPayload, EngineError> {
             .map_err(|_| EngineError::Malformed("extraData is too long"))?,
         base_fee_per_gas: base_fee_from_json(&value["baseFeePerGas"])?,
         block_hash: fixed(&value["blockHash"], "blockHash")?,
-        transactions: ProgressiveList::from(transactions),
-        withdrawals: ProgressiveList::from(withdrawals),
+        transactions: transactions.into(),
+        withdrawals: withdrawals.into(),
         blob_gas_used: number(&value["blobGasUsed"], "blobGasUsed")?,
         excess_blob_gas: number(&value["excessBlobGas"], "excessBlobGas")?,
         block_access_list: ProgressiveList::from(bytes(
@@ -543,10 +543,10 @@ fn requests_from_json(value: &Value) -> Result<ExecutionRequests, EngineError> {
     const WHAT: &str = "an execution request";
     let mut requests = ExecutionRequests {
         deposits: ProgressiveList::new(),
-        withdrawals: ProgressiveList::new(),
-        consolidations: ProgressiveList::new(),
-        builder_deposits: ProgressiveList::new(),
-        builder_exits: ProgressiveList::new(),
+        withdrawals: Default::default(),
+        consolidations: Default::default(),
+        builder_deposits: Default::default(),
+        builder_exits: Default::default(),
     };
     let mut previous = None;
     for item in value
@@ -605,8 +605,8 @@ mod tests {
             extra_data: SszList::try_from(vec![0xde, 0xad]).expect("short extra data"),
             base_fee_per_gas: base_fee,
             block_hash: [7; 32],
-            transactions: ProgressiveList::from(vec![ProgressiveList::from(vec![0x02, 0xf8])]),
-            withdrawals: ProgressiveList::from(vec![Withdrawal {
+            transactions: vec![ProgressiveList::from(vec![0x02, 0xf8])].into(),
+            withdrawals: verity_types::beacon::Withdrawals::from(vec![Withdrawal {
                 index: 9,
                 validator_index: ValidatorIndex(11),
                 address: [8; 20],
@@ -652,11 +652,12 @@ mod tests {
         let mut requests = requests_from_json(&json!([])).expect("no requests");
         assert!(requests_to_json(&requests).is_empty());
 
-        requests.withdrawals = ProgressiveList::from(vec![WithdrawalRequest {
-            source_address: [1; 20],
-            validator_pubkey: [2; 48],
-            amount: 5,
-        }]);
+        requests.withdrawals =
+            verity_types::beacon::WithdrawalRequests::from(vec![WithdrawalRequest {
+                source_address: [1; 20],
+                validator_pubkey: [2; 48],
+                amount: 5,
+            }]);
         let json = requests_to_json(&requests);
         assert_eq!(json.len(), 1);
         // Type 0x01, then address ‖ pubkey ‖ little-endian amount.

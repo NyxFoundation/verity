@@ -1,7 +1,7 @@
 //! Data-availability sampling: which columns this node keeps, what a column sidecar must
 //! satisfy, and when a block's blob data counts as available.
 //!
-//! Transcribed from `ethereum/consensus-specs` at `v1.7.0-beta.5` —
+//! Transcribed from `ethereum/consensus-specs` at `v1.7.0` —
 //! `specs/fulu/das-core.md` (custody), `specs/fulu/validator.md` (validator custody),
 //! `specs/gloas/p2p-interface.md` (`verify_data_column_sidecar`,
 //! `validate_data_column_sidecar_gossip`), `specs/gloas/builder.md`
@@ -22,7 +22,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use libssz_types::ProgressiveList;
 use verity_types::beacon::{
     BeaconState, Cell, DataColumnSidecar, KzgCommitment, KzgProof, NUMBER_OF_COLUMNS,
 };
@@ -129,10 +128,10 @@ pub fn sidecars(
     (0..NUMBER_OF_COLUMNS)
         .map(|index| DataColumnSidecar {
             index,
-            column: ProgressiveList::from(
+            column: verity_types::beacon::DataColumn::from(
                 cells.iter().map(|blob| blob[at(index)]).collect::<Vec<_>>(),
             ),
-            kzg_proofs: ProgressiveList::from(
+            kzg_proofs: verity_types::beacon::KzgProofs::from(
                 proofs
                     .iter()
                     .map(|blob| blob[at(index)])

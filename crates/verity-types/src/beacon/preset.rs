@@ -2,7 +2,7 @@
 //!
 //! Only lengths and limits that appear in a type are here. Values that steer behaviour —
 //! churn limits, reward quotients — arrive with the state transition that reads them.
-//! Source: `presets/mainnet/*.yaml` at `v1.7.0-beta.5`.
+//! Source: `presets/mainnet/*.yaml` at `v1.7.0`.
 
 /// Slots in an epoch.
 pub const SLOTS_PER_EPOCH: usize = 32;
@@ -41,3 +41,36 @@ pub const PTC_SIZE: usize = 512;
 pub const PTC_WINDOW_LENGTH: usize = (MIN_SEED_LOOKAHEAD + 2) * SLOTS_PER_EPOCH;
 /// Length of `builder_pending_payments`: `2 * SLOTS_PER_EPOCH`.
 pub const BUILDER_PENDING_PAYMENTS_LENGTH: usize = 2 * SLOTS_PER_EPOCH;
+
+/// `MAX_VALIDATORS_PER_COMMITTEE`.
+pub const MAX_VALIDATORS_PER_COMMITTEE: usize = 2048;
+/// The `LIMIT` of `AggregationBits` and `AttestingIndices`: every committee of a slot.
+pub const MAX_ATTESTERS_PER_SLOT: usize = MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT;
+/// `MAX_PROPOSER_SLASHINGS`.
+pub const MAX_PROPOSER_SLASHINGS: usize = 16;
+/// `MAX_ATTESTER_SLASHINGS_ELECTRA`.
+pub const MAX_ATTESTER_SLASHINGS_ELECTRA: usize = 1;
+/// `MAX_ATTESTATIONS_ELECTRA`.
+pub const MAX_ATTESTATIONS_ELECTRA: usize = 8;
+/// The `LIMIT` of `Deposits`: a Gloas block carries none.
+pub const MAX_DEPOSITS_GLOAS: usize = 0;
+/// `MAX_VOLUNTARY_EXITS`.
+pub const MAX_VOLUNTARY_EXITS: usize = 16;
+/// `MAX_BLS_TO_EXECUTION_CHANGES`.
+pub const MAX_BLS_TO_EXECUTION_CHANGES: usize = 16;
+/// `MAX_PAYLOAD_ATTESTATIONS`.
+pub const MAX_PAYLOAD_ATTESTATIONS: usize = 4;
+/// `MAX_WITHDRAWALS_PER_PAYLOAD`.
+pub const MAX_WITHDRAWALS_PER_PAYLOAD: usize = 16;
+/// `MAX_TRANSACTIONS_PER_PAYLOAD`.
+pub const MAX_TRANSACTIONS_PER_PAYLOAD: usize = 1 << 20;
+/// `MAX_BLOB_COMMITMENTS_PER_BLOCK`.
+pub const MAX_BLOB_COMMITMENTS_PER_BLOCK: usize = 4096;
+/// `MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD`.
+pub const MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD: usize = 16;
+/// `MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD`.
+pub const MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD: usize = 2;
+/// `MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD`.
+pub const MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD: usize = 64;
+/// `MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD`.
+pub const MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD: usize = 16;

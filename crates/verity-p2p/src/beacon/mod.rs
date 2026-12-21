@@ -48,7 +48,8 @@
 //! # Source
 //!
 //! `ethereum/consensus-specs` `specs/{phase0,altair,fulu,gloas}/p2p-interface.md` at tag
-//! `v1.7.0-beta.5`, checked against Lighthouse `v8.4.0-rc.2` on a local Gloas devnet.
+//! `v1.7.0`; checked against Lighthouse `v8.4.0-rc.2` on a local Gloas devnet at
+//! `v1.7.0-beta.5`.
 
 pub mod behaviour;
 pub mod codec;

@@ -75,17 +75,6 @@ pub fn process_parent_execution_payload(
     apply_parent_execution_payload(config, bls, state, requests)
 }
 
-/// `verify_execution_requests_limits`: the request lists are progressive, so their limits
-/// are not in their type and are checked where a payload's requests are met — on gossip,
-/// and again where the next block applies them.
-#[must_use]
-pub fn execution_requests_within_limits(requests: &ExecutionRequests) -> bool {
-    requests.withdrawals.len() <= helpers::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD
-        && requests.consolidations.len() <= helpers::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD
-        && requests.builder_deposits.len() <= helpers::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD
-        && requests.builder_exits.len() <= helpers::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD
-}
-
 /// `apply_parent_execution_payload`.
 fn apply_parent_execution_payload(
     config: &ChainConfig,
@@ -95,10 +84,6 @@ fn apply_parent_execution_payload(
 ) -> Result<(), Invalid> {
     let parent_slot = state.latest_block_header.slot;
     let parent_epoch = helpers::epoch_at(parent_slot);
-    ensure!(
-        execution_requests_within_limits(requests),
-        "the parent payload carries too many execution requests"
-    );
 
     // The builder's payment is settled before the requests, so that a builder exit request
     // is rejected while the payment is still pending.
@@ -676,7 +661,7 @@ pub fn process_withdrawals(state: &mut BeaconState) -> Result<(), Invalid> {
         }
     };
     state.next_withdrawal_validator_index = ValidatorIndex(next_validator_index);
-    state.payload_expected_withdrawals = ProgressiveList::from(expected.withdrawals);
+    state.payload_expected_withdrawals = expected.withdrawals.into();
     Ok(())
 }
 
@@ -786,16 +771,9 @@ fn process_operations(
     body: &BeaconBlockBody,
     parent_slot: Slot,
 ) -> Result<(), Invalid> {
-    ensure!(body.deposits.is_empty(), "the block carries eth1 deposits");
-    ensure!(
-        body.proposer_slashings.len() <= helpers::MAX_PROPOSER_SLASHINGS
-            && body.attester_slashings.len() <= helpers::MAX_ATTESTER_SLASHINGS_ELECTRA
-            && body.attestations.len() <= helpers::MAX_ATTESTATIONS_ELECTRA
-            && body.voluntary_exits.len() <= helpers::MAX_VOLUNTARY_EXITS
-            && body.bls_to_execution_changes.len() <= helpers::MAX_BLS_TO_EXECUTION_CHANGES
-            && body.payload_attestations.len() <= helpers::MAX_PAYLOAD_ATTESTATIONS,
-        "the block carries more operations than allowed"
-    );
+    // How many of each operation a block may carry — no deposit at all — is the `LIMIT`
+    // of its list's type (`verity_types::beacon::limit`): a body that arrived was held
+    // to it when it was decoded.
 
     for slashing in &body.proposer_slashings {
         process_proposer_slashing(config, bls, state, slashing)?;

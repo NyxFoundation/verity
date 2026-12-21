@@ -1,6 +1,6 @@
 ---
 title: Gloas Interop
-last_updated: 2026-12-21
+last_updated: 2026-12-22
 tags:
   - gloas
   - networking
@@ -22,9 +22,11 @@ tags:
 > relay, discovery) implemented in `crates/verity-types/src/beacon/`,
 > `crates/verity-chain/src/beacon/`, `crates/verity-crypto/src/bls.rs`,
 > `crates/verity-p2p/src/beacon/` and `crates/verity-node/src/beacon/`, started with
-> `verity beacon`. Read against consensus-specs **v1.7.0-beta.5**, the revision Lighthouse
-> `v8.4.0-rc.2` tracks; consensus-specs `master` has moved past it and is *not* what a
-> Lighthouse devnet runs. Verified against a Lighthouse + geth devnet on 2026-12-20, stage 3
+> `verity beacon`. Read against consensus-specs **v1.7.0** (2026-12-22; `v1.7.0-beta.5`,
+> the revision Lighthouse `v8.4.0-rc.2` tracks, until then), not `master`. The devnet
+> verification below was made at `v1.7.0-beta.5` and has not been repeated since: what
+> `v1.7.0` changes on the wire is that a list longer than the `LIMIT` its type declares no
+> longer decodes. Verified against a Lighthouse + geth devnet on 2026-12-20, stage 3
 > by running Verity as the validator client and beacon node of 32 of its 192 validators.
 > Stage 4 (decisions 15 to 19) adds `crates/verity-chain/src/beacon/{gossip,das}.rs`,
 > `crates/verity-crypto/src/kzg.rs` and `crates/verity-node/src/beacon/discovery.rs`, and
@@ -77,7 +79,14 @@ the gossip it validated, and finds its peers by discovery.*
 5. **libssz 0.3.0.** Gloas containers are EIP-7688 progressive containers. libssz 0.2.2
    merkleized them with the subtree and the remainder swapped relative to the current
    EIP-7916 text; every Gloas root came out wrong while every byte round-tripped. 0.3.0
-   fixes the order and adds `#[ssz(progressive_container)]`.
+   fixes the order and adds `#[ssz(progressive_container)]`. A progressive list has no
+   capacity, so `v1.7.0` puts a list's bound on its type (`class Attestations` with
+   `LIMIT = MAX_ATTESTATIONS_ELECTRA`) and has decoders refuse a longer one, where
+   `v1.7.0-beta.5` counted in `process_operations` and on gossip. libssz has no such
+   type; `verity_types::beacon::limit::Limited` wraps the list and checks the count when
+   it decodes, and the lists are named as the specification names them
+   (`Attestations`, `Withdrawals`, …). The counting in the transition is gone with the
+   specification's.
 
 6. **The transition is a pure function in `verity-chain`, with its capabilities passed
    in.** `verity_chain::beacon` transcribes `process_slots`, `process_epoch`,
@@ -399,7 +408,7 @@ re-encode and `hash_tree_root` with Lighthouse's own. Without the variable the t
 
 ### The consensus-spec vectors
 
-The specification's own vectors are replayed too: release `v1.7.0-beta.5` of
+The specification's own vectors are replayed too: release `v1.7.0` of
 `ethereum/consensus-specs`, assets `mainnet.tar.gz` and `general.tar.gz`, sha256-pinned in
 `crates/verity-chain/consensus-spec-tests.sha256` and bumped by hand with the
 specification revision. `VERITY_CONSENSUS_SPEC_TESTS` names the directory both were

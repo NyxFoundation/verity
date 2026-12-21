@@ -1,6 +1,6 @@
 //! Constants, accessors, predicates and mutators the Gloas transition is built from.
 //!
-//! Each function is the specification function its doc comment names, at `v1.7.0-beta.5`.
+//! Each function is the specification function its doc comment names, at `v1.7.0`.
 //! Validator indices are bare `u64`s inside this module and wrapped only where a container
 //! field requires the newtype.
 
@@ -48,21 +48,17 @@ pub const PROPORTIONAL_SLASHING_MULTIPLIER_BELLATRIX: u64 = 3;
 pub const MIN_SLASHING_PENALTY_QUOTIENT_ELECTRA: u64 = 4096;
 pub const WHISTLEBLOWER_REWARD_QUOTIENT_ELECTRA: u64 = 4096;
 
-pub const MAX_PROPOSER_SLASHINGS: usize = 16;
-pub const MAX_ATTESTER_SLASHINGS_ELECTRA: usize = 1;
-pub const MAX_ATTESTATIONS_ELECTRA: usize = 8;
-pub const MAX_VOLUNTARY_EXITS: usize = 16;
-pub const MAX_BLS_TO_EXECUTION_CHANGES: usize = 16;
-pub const MAX_PAYLOAD_ATTESTATIONS: usize = 4;
-pub const MAX_WITHDRAWALS_PER_PAYLOAD: usize = 16;
 pub const MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP: u64 = 16_384;
 pub const MAX_BUILDERS_PER_WITHDRAWALS_SWEEP: usize = 16_384;
 pub const MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP: usize = 8;
 pub const MAX_PENDING_DEPOSITS_PER_EPOCH: usize = 16;
-pub const MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD: usize = 16;
-pub const MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD: usize = 2;
-pub const MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD: usize = 64;
-pub const MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD: usize = 16;
+/// The limits the containers declare, which the transition also counts against.
+pub use verity_types::beacon::preset::{
+    MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_BLS_TO_EXECUTION_CHANGES,
+    MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD, MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,
+    MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD, MAX_PAYLOAD_ATTESTATIONS, MAX_PROPOSER_SLASHINGS,
+    MAX_VOLUNTARY_EXITS, MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD, MAX_WITHDRAWALS_PER_PAYLOAD,
+};
 pub const PENDING_PARTIAL_WITHDRAWALS_LIMIT: usize = 1 << 27;
 pub const PENDING_CONSOLIDATIONS_LIMIT: usize = 1 << 18;
 

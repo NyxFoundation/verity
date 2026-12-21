@@ -4,7 +4,7 @@
 //! cases a library call alone does not settle: no keys, the identity key, a key that is
 //! not a point.
 //!
-//! Source: `ethereum/consensus-specs` release `v1.7.0-beta.5`, `general.tar.gz`
+//! Source: `ethereum/consensus-specs` release `v1.7.0`, `general.tar.gz`
 //! (`tests/general/altair/bls`, format in `consensus-specs/tests/formats/bls/`). Set
 //! `VERITY_CONSENSUS_SPEC_TESTS` to the directory the archive was extracted into; without
 //! it the tests pass vacuously, as the leanSpec fixture tests do.
