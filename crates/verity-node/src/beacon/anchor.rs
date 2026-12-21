@@ -74,10 +74,17 @@ impl Anchor {
     ///
     /// A rendered reason when the state is not a usable Gloas anchor for `spec`'s network.
     pub fn of_state(state: &BeaconState, spec: &NetworkSpec) -> Result<Self, String> {
-        if state.fork.current_version != spec.gloas_fork_version {
+        // Gloas, or the fork after it: the state's own shape says which, and its fork
+        // version must be that fork's on this network.
+        let expected = if state.is_heze() {
+            spec.next_fork_version
+        } else {
+            Some(spec.gloas_fork_version)
+        };
+        if Some(state.fork.current_version) != expected {
             return Err(format!(
-                "the state is on fork version 0x{}, not Gloas (0x{}): checkpoint sync must \
-                 start from a Gloas state",
+                "the state is on fork version 0x{}, not Gloas (0x{}) or the fork after it: \
+                 checkpoint sync must start from a Gloas state or later",
                 hex::encode(state.fork.current_version),
                 hex::encode(spec.gloas_fork_version),
             ));

@@ -26,7 +26,7 @@ pub struct NetworkSpec {
     /// names one.
     pub next_fork_version: Option<Version>,
     /// The epoch of the first fork after Gloas (`HEZE_FORK_EPOCH`), or `u64::MAX` when
-    /// none is scheduled. Verity has no types for it, so reaching it is a stop.
+    /// none is scheduled.
     pub next_fork_epoch: Epoch,
     /// `BLOB_SCHEDULE`, in file order.
     pub blob_schedule: Vec<BlobParameters>,
@@ -180,17 +180,30 @@ impl NetworkSpec {
             return Err(malformed("a churn limit quotient is zero"));
         }
 
+        let next_fork_version = match &raw.heze_fork_version {
+            Some(version) => Some(version.version("HEZE_FORK_VERSION")?),
+            None => None,
+        };
+        let next_fork_epoch = match &raw.heze_fork_epoch {
+            Some(epoch) => epoch.uint("HEZE_FORK_EPOCH")?,
+            None => u64::MAX,
+        };
+        // The transition upgrades the state at this epoch; without a version there is
+        // nothing to upgrade it to.
+        if let Some(version) = next_fork_version {
+            chain.heze_fork_version = version;
+            chain.heze_fork_epoch = next_fork_epoch;
+        } else if next_fork_epoch != u64::MAX {
+            return Err(malformed(
+                "HEZE_FORK_EPOCH is set and HEZE_FORK_VERSION is not",
+            ));
+        }
+
         Ok(Self {
             gloas_fork_version: raw.gloas_fork_version.version("GLOAS_FORK_VERSION")?,
             gloas_fork_epoch,
-            next_fork_version: match &raw.heze_fork_version {
-                Some(version) => Some(version.version("HEZE_FORK_VERSION")?),
-                None => None,
-            },
-            next_fork_epoch: match &raw.heze_fork_epoch {
-                Some(epoch) => epoch.uint("HEZE_FORK_EPOCH")?,
-                None => u64::MAX,
-            },
+            next_fork_version,
+            next_fork_epoch,
             blob_schedule,
             electra_blob_parameters: BlobParameters {
                 epoch: raw.electra_fork_epoch.uint("ELECTRA_FORK_EPOCH")?,
@@ -213,12 +226,48 @@ impl NetworkSpec {
             .unwrap_or(self.electra_blob_parameters)
     }
 
-    /// The Gloas fork digest in force at `epoch` on the chain with this genesis-validators
-    /// root.
+    /// Whether the fork after Gloas is in force at `epoch`.
+    #[must_use]
+    pub const fn is_next_fork_past(&self, epoch: Epoch) -> bool {
+        self.next_fork_version.is_some() && epoch >= self.next_fork_epoch
+    }
+
+    /// `compute_fork_version`: Gloas, or the fork after it from its epoch on.
+    #[must_use]
+    pub fn fork_version(&self, epoch: Epoch) -> Version {
+        match self.next_fork_version {
+            Some(version) if epoch >= self.next_fork_epoch => version,
+            _ => self.gloas_fork_version,
+        }
+    }
+
+    /// Every digest this network has from Gloas on, each with the epoch it starts at: one
+    /// per fork and per blob-parameter change.
+    #[must_use]
+    pub fn fork_digests(&self, genesis_validators_root: Bytes32) -> ForkDigests {
+        let mut epochs: Vec<Epoch> = self
+            .blob_schedule
+            .iter()
+            .map(|entry| entry.epoch)
+            .filter(|epoch| *epoch > self.gloas_fork_epoch)
+            .chain([self.gloas_fork_epoch])
+            .chain(self.next_fork_version.map(|_| self.next_fork_epoch))
+            .filter(|epoch| *epoch != u64::MAX)
+            .collect();
+        epochs.sort_unstable();
+        epochs.dedup();
+        ForkDigests::of(
+            epochs
+                .into_iter()
+                .map(|epoch| (epoch, self.fork_digest(genesis_validators_root, epoch))),
+        )
+    }
+
+    /// The fork digest in force at `epoch` on the chain with this genesis-validators root.
     #[must_use]
     pub fn fork_digest(&self, genesis_validators_root: Bytes32, epoch: Epoch) -> ForkDigest {
         compute_fork_digest(
-            self.gloas_fork_version,
+            self.fork_version(epoch),
             genesis_validators_root,
             self.blob_parameters(epoch),
         )
@@ -233,15 +282,22 @@ impl NetworkSpec {
             .blob_schedule
             .iter()
             .map(|entry| entry.epoch)
-            .filter(|scheduled| *scheduled > epoch && *scheduled < self.next_fork_epoch)
+            .filter(|scheduled| {
+                *scheduled > epoch
+                    && (*scheduled < self.next_fork_epoch || self.is_next_fork_past(epoch))
+            })
             .min();
         match (next_schedule, self.next_fork_version) {
             (Some(scheduled), _) => self.fork_digest(genesis_validators_root, scheduled),
-            (None, Some(version)) if self.next_fork_epoch != u64::MAX => compute_fork_digest(
-                version,
-                genesis_validators_root,
-                self.blob_parameters(self.next_fork_epoch),
-            ),
+            (None, Some(version))
+                if self.next_fork_epoch != u64::MAX && !self.is_next_fork_past(epoch) =>
+            {
+                compute_fork_digest(
+                    version,
+                    genesis_validators_root,
+                    self.blob_parameters(self.next_fork_epoch),
+                )
+            }
             (None, _) => [0; 4],
         }
     }
@@ -252,6 +308,40 @@ impl NetworkSpec {
     pub fn slot_at(&self, genesis_time: u64, now_ms: u64) -> Slot {
         let genesis_ms = genesis_time.saturating_mul(1000);
         Slot(now_ms.saturating_sub(genesis_ms) / self.slot_duration_ms)
+    }
+}
+
+/// The fork digests of one network, each from the epoch it starts at, in order. A
+/// response chunk is typed by the digest of its own slot's epoch, which is not the
+/// node's current one for a block from before a fork.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkDigests(Vec<(Epoch, ForkDigest)>);
+
+impl ForkDigests {
+    /// The digests `schedule` lists, each with the epoch it starts at.
+    #[must_use]
+    pub fn of(schedule: impl IntoIterator<Item = (Epoch, ForkDigest)>) -> Self {
+        let mut schedule: Vec<_> = schedule.into_iter().collect();
+        schedule.sort_unstable_by_key(|(epoch, _)| *epoch);
+        Self(schedule)
+    }
+
+    /// The digest in force at `slot`: the context of a chunk that holds something of it.
+    #[must_use]
+    pub fn at(&self, slot: Slot) -> ForkDigest {
+        let epoch = epoch_of(slot);
+        self.0
+            .iter()
+            .rev()
+            .find(|(start, _)| *start <= epoch)
+            .or(self.0.first())
+            .map_or([0; 4], |(_, digest)| *digest)
+    }
+
+    /// Whether `digest` is one of this network's.
+    #[must_use]
+    pub fn knows(&self, digest: ForkDigest) -> bool {
+        self.0.iter().any(|(_, known)| *known == digest)
     }
 }
 
@@ -382,6 +472,41 @@ BLOB_SCHEDULE:
   - EPOCH: 0
     MAX_BLOBS_PER_BLOCK: 21
 ";
+
+    #[test]
+    fn should_move_to_the_next_fork_at_its_epoch() {
+        let spec = NetworkSpec::parse(&DEVNET.replace("18446744073709551615", "4"))
+            .expect("a devnet config");
+        assert_eq!(spec.chain.heze_fork_epoch, 4);
+        assert_eq!(spec.chain.heze_fork_version, [0x90, 0x00, 0x00, 0x38]);
+        assert_eq!(spec.fork_version(3), [0x80, 0x00, 0x00, 0x38]);
+        assert_eq!(spec.fork_version(4), [0x90, 0x00, 0x00, 0x38]);
+        assert!(!spec.is_next_fork_past(3));
+        assert!(spec.is_next_fork_past(4));
+
+        let root = [7; 32];
+        let (before, after) = (spec.fork_digest(root, 3), spec.fork_digest(root, 4));
+        assert_ne!(before, after);
+        // Until the fork the next digest is the fork's; after it there is none.
+        assert_eq!(spec.next_fork_digest(root, 3), after);
+        assert_eq!(spec.next_fork_digest(root, 4), [0; 4]);
+        // A chunk is typed by its own slot's fork, whichever the node is on.
+        let digests = spec.fork_digests(root);
+        assert_eq!(digests.at(Slot(4 * 32 - 1)), before);
+        assert_eq!(digests.at(Slot(4 * 32)), after);
+        assert!(digests.knows(before) && digests.knows(after));
+        assert!(!digests.knows([0xde, 0xad, 0xbe, 0xef]));
+    }
+
+    #[test]
+    fn should_schedule_no_upgrade_when_the_next_fork_is_never() {
+        let spec = NetworkSpec::parse(DEVNET).expect("a devnet config");
+        assert_eq!(spec.chain.heze_fork_epoch, u64::MAX);
+        assert_eq!(
+            spec.fork_digests([7; 32]),
+            ForkDigests::of([(0, spec.fork_digest([7; 32], 0))])
+        );
+    }
 
     #[test]
     fn should_read_the_keys_the_wire_needs_from_a_generated_config() {

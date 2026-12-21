@@ -669,6 +669,8 @@ pub fn initiate_validator_exit(
         validators[at(index)].exit_epoch = exit_epoch;
         validators[at(index)].withdrawable_epoch = withdrawable_epoch;
     });
+    // [New in Heze:EIP8483]
+    super::pq_registration::remove_validator_pq_registration(state, index);
     Ok(())
 }
 

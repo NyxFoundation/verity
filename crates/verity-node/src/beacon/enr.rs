@@ -33,6 +33,9 @@ pub struct RecordFields {
     pub udp_port: u16,
     /// The libp2p QUIC port.
     pub quic_port: u16,
+    /// The epoch the record is made in: it decides whether the fork after Gloas is still
+    /// the next one.
+    pub epoch: u64,
     /// The digest of the fork the node is on.
     pub fork_digest: ForkDigest,
     /// The digest of the next scheduled fork; zero when there is none.
@@ -71,7 +74,7 @@ pub fn local_record(
         .tcp4(fields.tcp_port)
         .udp4(fields.udp_port)
         .add_value("quic", &fields.quic_port)
-        .add_value("eth2", &enr_fork_id(fields.fork_digest, spec))
+        .add_value("eth2", &enr_fork_id(fields.fork_digest, fields.epoch, spec))
         .add_value("nfd", &fields.next_fork_digest)
         // `Bitvector[64]` and `Bitvector[4]`, as SSZ.
         .add_value("attnets", &[subnets; 8])
@@ -84,12 +87,14 @@ pub fn local_record(
 
 /// `ENRForkID` as SSZ: the current digest, then the next fork's version and epoch — or the
 /// current version and the far-future epoch when none is scheduled.
-fn enr_fork_id(fork_digest: ForkDigest, spec: &NetworkSpec) -> [u8; 16] {
+fn enr_fork_id(fork_digest: ForkDigest, epoch: u64, spec: &NetworkSpec) -> [u8; 16] {
     let (next_version, next_epoch) = match spec.next_fork_version {
-        Some(version) if spec.next_fork_epoch != FAR_FUTURE_EPOCH => {
+        Some(version)
+            if spec.next_fork_epoch != FAR_FUTURE_EPOCH && !spec.is_next_fork_past(epoch) =>
+        {
             (version, spec.next_fork_epoch)
         }
-        Some(_) | None => (spec.gloas_fork_version, FAR_FUTURE_EPOCH),
+        Some(_) | None => (spec.fork_version(epoch), FAR_FUTURE_EPOCH),
     };
     let mut id = [0u8; 16];
     id[..4].copy_from_slice(&fork_digest);
@@ -129,6 +134,7 @@ mod tests {
             tcp_port: 9000,
             udp_port: 9000,
             quic_port: 9001,
+            epoch: 0,
             fork_digest: [0x25, 0x4f, 0xa0, 0xbf],
             next_fork_digest: [0; 4],
             custody_group_count: 8,
@@ -168,7 +174,7 @@ mod tests {
 
     #[test]
     fn should_advertise_no_next_fork_when_none_is_scheduled() {
-        let id = enr_fork_id([1, 2, 3, 4], &spec());
+        let id = enr_fork_id([1, 2, 3, 4], 0, &spec());
         assert_eq!(&id[..4], &[1, 2, 3, 4]);
         assert_eq!(&id[4..8], &[0x80, 0, 0, 0x38]);
         assert_eq!(&id[8..], &u64::MAX.to_le_bytes());
@@ -178,8 +184,17 @@ mod tests {
     fn should_advertise_the_next_fork_when_one_is_scheduled() {
         let mut spec = spec();
         spec.next_fork_epoch = 512;
-        let id = enr_fork_id([1, 2, 3, 4], &spec);
+        let id = enr_fork_id([1, 2, 3, 4], 0, &spec);
         assert_eq!(&id[4..8], &[0x90, 0, 0, 0x38]);
         assert_eq!(&id[8..], &512u64.to_le_bytes());
+    }
+
+    #[test]
+    fn should_advertise_the_fork_it_is_on_when_the_scheduled_one_has_come() {
+        let mut spec = spec();
+        spec.next_fork_epoch = 512;
+        let id = enr_fork_id([1, 2, 3, 4], 512, &spec);
+        assert_eq!(&id[4..8], &[0x90, 0, 0, 0x38]);
+        assert_eq!(&id[8..], &u64::MAX.to_le_bytes());
     }
 }

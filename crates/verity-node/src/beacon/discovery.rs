@@ -143,6 +143,7 @@ mod tests {
             tcp_port: port,
             udp_port: port,
             quic_port: port + 1,
+            epoch: 0,
             fork_digest: DIGEST,
             next_fork_digest: [0; 4],
             custody_group_count: 8,

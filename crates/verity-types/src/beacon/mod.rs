@@ -33,6 +33,7 @@ pub mod builder;
 pub mod das;
 pub mod execution;
 pub mod fork;
+mod layout;
 pub mod limit;
 pub mod misc;
 pub mod operations;
@@ -53,10 +54,11 @@ pub use das::{
     ProposerPreferences, SignedProposerPreferences,
 };
 pub use execution::{
-    BlobKzgCommitments, BuilderDepositRequests, BuilderExitRequests, ConsolidationRequest,
-    ConsolidationRequests, DepositRequest, ExecutionPayload, ExecutionPayloadBid,
-    ExecutionPayloadEnvelope, ExecutionRequests, SignedExecutionPayloadBid,
-    SignedExecutionPayloadEnvelope, Transactions, Withdrawal, WithdrawalRequest,
+    BlobKzgCommitments, BuilderDepositRequests, BuilderExitRequests, BuilderPqRegistrationRequest,
+    BuilderPqRegistrationRequests, ConsolidationRequest, ConsolidationRequests, DepositRequest,
+    ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests,
+    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, Transactions,
+    ValidatorPqRegistrationRequest, ValidatorPqRegistrationRequests, Withdrawal, WithdrawalRequest,
     WithdrawalRequests, Withdrawals,
 };
 pub use fork::{BlobParameters, ForkData, compute_fork_data_root, compute_fork_digest};
@@ -73,7 +75,7 @@ pub use operations::{
     ProposerSlashing, SignedAggregateAndProof, SignedBlsToExecutionChange, SignedVoluntaryExit,
     SingleAttestation, VoluntaryExit,
 };
-pub use state::BeaconState;
+pub use state::{BeaconState, BuilderPqRegistration, ValidatorPqRegistration};
 
 /// A BLS12-381 public key, compressed.
 pub type BlsPubkey = [u8; 48];

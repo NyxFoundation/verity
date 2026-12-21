@@ -1478,7 +1478,7 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use libssz_types::{ProgressiveList, SszBitvector, SszList};
     use verity_types::ValidatorIndex;
     use verity_types::beacon::{
@@ -1494,7 +1494,7 @@ mod tests {
     }
 
     /// A state with `validators` active validators of 32 ETH and nothing else.
-    fn state(validators: usize) -> BeaconState {
+    pub(crate) fn state(validators: usize) -> BeaconState {
         let committee = || SyncCommittee {
             pubkeys: vector([0u8; 48], 512),
             aggregate_pubkey: [0u8; 48],
@@ -1510,6 +1510,8 @@ mod tests {
             withdrawable_epoch: u64::MAX,
         };
         BeaconState {
+            validator_pq_registrations: None,
+            builder_pq_registrations: None,
             genesis_time: 0,
             genesis_validators_root: [0u8; 32],
             slot: Slot(0),
@@ -1611,6 +1613,8 @@ mod tests {
 
     fn requests() -> ExecutionRequests {
         ExecutionRequests {
+            validator_pq_registrations: None,
+            builder_pq_registrations: None,
             deposits: ProgressiveList::new(),
             withdrawals: Default::default(),
             consolidations: Default::default(),

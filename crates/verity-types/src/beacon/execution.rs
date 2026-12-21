@@ -4,6 +4,7 @@
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::{ProgressiveList, SszList};
 
+use super::layout::{forked, layout, offset_at};
 use super::limit::Limited;
 use super::preset::{self, BYTES_PER_LOGS_BLOOM, MAX_EXTRA_DATA_BYTES};
 use super::{
@@ -47,16 +48,125 @@ pub struct ConsolidationRequest {
     pub target_pubkey: BlsPubkey,
 }
 
+/// A validator's registration of post-quantum material (Heze, EIP-8483): the 150-byte
+/// record its predeploy contract returns. `pq_data` whose first 32 bytes are zero asks
+/// instead for a consolidation into the validator whose public key is its last 48.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct ValidatorPqRegistrationRequest {
+    pub source_address: ExecutionAddress,
+    pub validator_pubkey: BlsPubkey,
+    pub pq_data: [u8; 80],
+    pub sweep_threshold: u16,
+}
+
+/// A builder's registration of post-quantum material (Heze, EIP-8483): the 108-byte
+/// record its predeploy contract returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct BuilderPqRegistrationRequest {
+    pub source_address: ExecutionAddress,
+    pub builder_pubkey: BlsPubkey,
+    pub pq_data: [u8; 40],
+}
+
 /// Everything the execution layer asks the beacon chain to do for one payload.
-#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
-#[ssz(progressive_container)]
+///
+/// Heze adds the two lists of registration requests: they are `Some` in a Heze value and
+/// `None` in a Gloas one, and that is what tells the two apart (see [`super::layout`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionRequests {
     pub deposits: ProgressiveList<DepositRequest>,
     pub withdrawals: WithdrawalRequests,
     pub consolidations: ConsolidationRequests,
     pub builder_deposits: BuilderDepositRequests,
     pub builder_exits: BuilderExitRequests,
+    pub validator_pq_registrations: Option<ValidatorPqRegistrationRequests>,
+    pub builder_pq_registrations: Option<BuilderPqRegistrationRequests>,
 }
+
+impl ExecutionRequests {
+    /// Whether these are Heze requests.
+    #[must_use]
+    pub const fn is_heze(&self) -> bool {
+        self.validator_pq_registrations.is_some()
+    }
+
+    /// `ExecutionRequests.empty()` of the fork `heze` says.
+    #[must_use]
+    pub fn empty(heze: bool) -> Self {
+        Self {
+            deposits: ProgressiveList::new(),
+            withdrawals: Default::default(),
+            consolidations: Default::default(),
+            builder_deposits: Default::default(),
+            builder_exits: Default::default(),
+            validator_pq_registrations: heze.then(Default::default),
+            builder_pq_registrations: heze.then(Default::default),
+        }
+    }
+
+    /// The same requests as the Gloas container, which is what a bid from before the
+    /// fork committed to (`process_parent_execution_payload`).
+    #[must_use]
+    pub fn as_gloas(&self) -> Self {
+        Self {
+            validator_pq_registrations: None,
+            builder_pq_registrations: None,
+            ..self.clone()
+        }
+    }
+
+    /// The same requests as the Heze container, with no registration request when they
+    /// had none: what a proposer makes of a parent's requests from before the fork.
+    #[must_use]
+    pub fn into_heze(self) -> Self {
+        Self {
+            validator_pq_registrations: Some(self.validator_pq_registrations.unwrap_or_default()),
+            builder_pq_registrations: Some(self.builder_pq_registrations.unwrap_or_default()),
+            ..self
+        }
+    }
+}
+
+layout! {
+    #[ssz(progressive_container)]
+    GloasRequests of ExecutionRequests {
+        deposits: ProgressiveList<DepositRequest>,
+        withdrawals: WithdrawalRequests,
+        consolidations: ConsolidationRequests,
+        builder_deposits: BuilderDepositRequests,
+        builder_exits: BuilderExitRequests,
+    }
+    absent {
+        validator_pq_registrations: None,
+        builder_pq_registrations: None,
+    }
+}
+
+layout! {
+    #[ssz(progressive_container)]
+    HezeRequests of ExecutionRequests {
+        deposits: ProgressiveList<DepositRequest>,
+        withdrawals: WithdrawalRequests,
+        consolidations: ConsolidationRequests,
+        builder_deposits: BuilderDepositRequests,
+        builder_exits: BuilderExitRequests,
+        validator_pq_registrations: ValidatorPqRegistrationRequests,
+        builder_pq_registrations: BuilderPqRegistrationRequests,
+    }
+    absent {}
+}
+
+/// Every field is a list, so the fixed part is one offset each: seven in Heze, and the
+/// first of them says so.
+const HEZE_REQUESTS_FIXED_LENGTH: usize = 28;
+
+forked!(ExecutionRequests: GloasRequests, HezeRequests, |bytes| {
+    if offset_at(bytes, 0) == Some(HEZE_REQUESTS_FIXED_LENGTH) {
+        HezeRequests::from_ssz_bytes(bytes).map(HezeRequests::into_container)
+    } else {
+        GloasRequests::from_ssz_bytes(bytes).map(GloasRequests::into_container)
+    }
+});
 
 /// An execution block. `base_fee_per_gas` is a `uint256`, kept as its 32 little-endian
 /// bytes: nothing on this side of the engine API does arithmetic on it, and the bytes
@@ -161,3 +271,69 @@ pub type Withdrawals =
 /// `BlobKZGCommitments`: at most `MAX_BLOB_COMMITMENTS_PER_BLOCK` of them.
 pub type BlobKzgCommitments =
     Limited<ProgressiveList<KzgCommitment>, { preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>;
+
+/// `ValidatorPQRegistrationRequests`: at most
+/// `MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` of them.
+pub type ValidatorPqRegistrationRequests = Limited<
+    ProgressiveList<ValidatorPqRegistrationRequest>,
+    { preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD },
+>;
+
+/// `BuilderPQRegistrationRequests`: at most
+/// `MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` of them.
+pub type BuilderPqRegistrationRequests = Limited<
+    ProgressiveList<BuilderPqRegistrationRequest>,
+    { preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD },
+>;
+
+#[cfg(test)]
+mod tests {
+    use libssz::{SszDecode, SszEncode};
+    use libssz_merkle::{HashTreeRoot, Sha2Hasher};
+
+    use super::*;
+
+    fn registration() -> ValidatorPqRegistrationRequest {
+        ValidatorPqRegistrationRequest {
+            source_address: [1; 20],
+            validator_pubkey: [2; 48],
+            pq_data: [3; 80],
+            sweep_threshold: 7,
+        }
+    }
+
+    #[test]
+    fn should_decode_requests_as_the_fork_that_encoded_them() {
+        for heze in [false, true] {
+            let requests = ExecutionRequests::empty(heze);
+            let decoded = ExecutionRequests::from_ssz_bytes(&requests.to_ssz()).expect("decodes");
+            assert_eq!(decoded.is_heze(), heze);
+            assert_eq!(decoded, requests);
+        }
+    }
+
+    #[test]
+    fn should_keep_a_registration_request_when_heze_requests_are_round_tripped() {
+        let mut requests = ExecutionRequests::empty(true);
+        requests.validator_pq_registrations = Some(vec![registration()].into());
+        // 20 + 48 + 80 + 2 bytes, fixed.
+        assert_eq!(registration().to_ssz().len(), 150);
+        assert_eq!(
+            ExecutionRequests::from_ssz_bytes(&requests.to_ssz()).expect("decodes"),
+            requests
+        );
+    }
+
+    #[test]
+    fn should_hash_the_same_requests_differently_in_each_fork() {
+        let gloas = ExecutionRequests::empty(false);
+        let heze = gloas.clone().into_heze();
+        assert!(heze.is_heze());
+        assert_ne!(
+            gloas.hash_tree_root(&Sha2Hasher),
+            heze.hash_tree_root(&Sha2Hasher)
+        );
+        // What a bid from before the fork committed to is recovered from the new shape.
+        assert_eq!(heze.as_gloas(), gloas);
+    }
+}

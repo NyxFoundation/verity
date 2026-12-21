@@ -174,6 +174,15 @@ fn requests_hash(requests: &ExecutionRequests) -> Bytes32 {
             requests.builder_exits.is_empty(),
             requests.builder_exits.to_ssz(),
         ),
+        // [New in Heze:EIP8483] Types 0x05 and 0x06; a Gloas value has neither.
+        requests.validator_pq_registrations.as_ref().map_or_else(
+            || (true, Vec::new()),
+            |list| (list.is_empty(), list.to_ssz()),
+        ),
+        requests.builder_pq_registrations.as_ref().map_or_else(
+            || (true, Vec::new()),
+            |list| (list.is_empty(), list.to_ssz()),
+        ),
     ];
     let mut hashes = Vec::new();
     for (request_type, (empty, ssz)) in (0u8..).zip(&lists) {
@@ -366,6 +375,8 @@ mod tests {
             slot_number: 123_456,
         };
         let requests = ExecutionRequests {
+            validator_pq_registrations: None,
+            builder_pq_registrations: None,
             deposits: ProgressiveList::new(),
             withdrawals: verity_types::beacon::WithdrawalRequests::from(vec![WithdrawalRequest {
                 source_address: [0x88; 20],

@@ -253,7 +253,7 @@ impl EngineClient {
         };
         Ok(BuiltPayload {
             payload: payload_from_json(&built["executionPayload"])?,
-            execution_requests: requests_from_json(&built["executionRequests"])?,
+            execution_requests: requests_from_json(&built["executionRequests"], context.heze)?,
             blob_kzg_commitments: bundle("commitments")
                 .iter()
                 .map(|commitment| fixed::<48>(commitment, "a blob commitment"))
@@ -503,6 +503,9 @@ const WITHDRAWAL: u8 = 1;
 const CONSOLIDATION: u8 = 2;
 const BUILDER_DEPOSIT: u8 = 3;
 const BUILDER_EXIT: u8 = 4;
+/// The two Heze adds (EIP-8483).
+const VALIDATOR_PQ_REGISTRATION: u8 = 5;
+const BUILDER_PQ_REGISTRATION: u8 = 6;
 
 fn requests_to_json(requests: &ExecutionRequests) -> Vec<String> {
     let mut items = Vec::new();
@@ -536,18 +539,20 @@ fn requests_to_json(requests: &ExecutionRequests) -> Vec<String> {
         requests.builder_exits.is_empty(),
         requests.builder_exits.to_ssz(),
     );
+    if let Some(list) = &requests.validator_pq_registrations {
+        push(VALIDATOR_PQ_REGISTRATION, list.is_empty(), list.to_ssz());
+    }
+    if let Some(list) = &requests.builder_pq_registrations {
+        push(BUILDER_PQ_REGISTRATION, list.is_empty(), list.to_ssz());
+    }
     items
 }
 
-fn requests_from_json(value: &Value) -> Result<ExecutionRequests, EngineError> {
+/// `get_execution_requests`, into the container of the fork `heze` says: only Heze has
+/// the two registration request types.
+fn requests_from_json(value: &Value, heze: bool) -> Result<ExecutionRequests, EngineError> {
     const WHAT: &str = "an execution request";
-    let mut requests = ExecutionRequests {
-        deposits: ProgressiveList::new(),
-        withdrawals: Default::default(),
-        consolidations: Default::default(),
-        builder_deposits: Default::default(),
-        builder_exits: Default::default(),
-    };
+    let mut requests = ExecutionRequests::empty(heze);
     let mut previous = None;
     for item in value
         .as_array()
@@ -574,6 +579,14 @@ fn requests_from_json(value: &Value) -> Result<ExecutionRequests, EngineError> {
             }
             BUILDER_EXIT => {
                 requests.builder_exits = SszDecode::from_ssz_bytes(ssz).map_err(malformed)?;
+            }
+            VALIDATOR_PQ_REGISTRATION if heze => {
+                requests.validator_pq_registrations =
+                    Some(SszDecode::from_ssz_bytes(ssz).map_err(malformed)?);
+            }
+            BUILDER_PQ_REGISTRATION if heze => {
+                requests.builder_pq_registrations =
+                    Some(SszDecode::from_ssz_bytes(ssz).map_err(malformed)?);
             }
             _ => return Err(EngineError::Malformed("an unknown execution request type")),
         }
@@ -638,6 +651,30 @@ mod tests {
     }
 
     #[test]
+    fn should_read_a_registration_request_only_into_heze_requests() {
+        // Type 0x05: one 150-byte `ValidatorPQRegistrationRequest`.
+        let item = format!("0x05{}", "11".repeat(150));
+        let requests = requests_from_json(&json!([item]), true).expect("a Heze request");
+        assert_eq!(
+            requests
+                .validator_pq_registrations
+                .as_ref()
+                .map(|list| list.len()),
+            Some(1)
+        );
+        assert_eq!(
+            requests
+                .builder_pq_registrations
+                .as_ref()
+                .map(|list| list.len()),
+            Some(0)
+        );
+        assert_eq!(requests_to_json(&requests), std::slice::from_ref(&item));
+        // Gloas has no such type.
+        assert!(requests_from_json(&json!([item]), false).is_err());
+    }
+
+    #[test]
     fn should_refuse_a_payload_with_a_field_missing_or_misshapen() {
         let mut json = payload_to_json(&payload());
         json["blockHash"] = json!("0x1234");
@@ -649,7 +686,7 @@ mod tests {
 
     #[test]
     fn should_carry_requests_as_typed_items_and_only_the_types_present() {
-        let mut requests = requests_from_json(&json!([])).expect("no requests");
+        let mut requests = requests_from_json(&json!([]), false).expect("no requests");
         assert!(requests_to_json(&requests).is_empty());
 
         requests.withdrawals =
@@ -664,14 +701,14 @@ mod tests {
         assert!(json[0].starts_with("0x010101"));
         assert_eq!(json[0].len(), 2 + 2 * (1 + 20 + 48 + 8));
         assert_eq!(
-            requests_from_json(&json!(json)).expect("round trip"),
+            requests_from_json(&json!(json), false).expect("round trip"),
             requests
         );
 
         // The same type twice is not a canonical list.
         let twice = json!([json[0], json[0]]);
-        assert!(requests_from_json(&twice).is_err());
-        assert!(requests_from_json(&json!(["0x09ff"])).is_err());
+        assert!(requests_from_json(&twice, false).is_err());
+        assert!(requests_from_json(&json!(["0x09ff"]), false).is_err());
     }
 
     #[test]

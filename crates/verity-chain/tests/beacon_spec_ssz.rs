@@ -21,7 +21,8 @@ use verity_types::beacon::{
     BeaconBlockHeader, BeaconState, BlobKzgCommitments, BlsToExecutionChange,
     BlsToExecutionChanges, Builder, BuilderDepositRequest, BuilderDepositRequests,
     BuilderExitRequest, BuilderExitRequests, BuilderPendingPayment, BuilderPendingWithdrawal,
-    Checkpoint, ConsolidationRequest, ConsolidationRequests, ContributionAndProof, DataColumn,
+    BuilderPqRegistration, BuilderPqRegistrationRequest, BuilderPqRegistrationRequests, Checkpoint,
+    ConsolidationRequest, ConsolidationRequests, ContributionAndProof, DataColumn,
     DataColumnSidecar, Deposit, DepositData, DepositRequest, Deposits, Eth1Data, ExecutionPayload,
     ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests, Fork, ForkData,
     HistoricalSummary, IndexedAttestation, IndexedPayloadAttestation, KzgProofs,
@@ -32,6 +33,7 @@ use verity_types::beacon::{
     SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     SignedVoluntaryExit, SingleAttestation, SyncAggregate, SyncAggregatorSelectionData,
     SyncCommittee, SyncCommitteeContribution, SyncCommitteeMessage, Transactions, Validator,
+    ValidatorPqRegistration, ValidatorPqRegistrationRequest, ValidatorPqRegistrationRequests,
     VoluntaryExit, VoluntaryExits, Withdrawal, WithdrawalRequest, WithdrawalRequests, Withdrawals,
 };
 
@@ -71,6 +73,15 @@ const NOT_TRANSCRIBED: &[&str] = &[
 ];
 
 fn container<T: SszDecode + SszEncode + HashTreeRoot>(name: &str) {
+    // What one fork has and the other does not is not there to run.
+    let absent = if beacon_spec::is_heze() {
+        GLOAS_ONLY
+    } else {
+        HEZE_ONLY
+    };
+    if absent.contains(&name) {
+        return;
+    }
     run("ssz_static", name, |case| {
         let bytes = beacon_spec::bytes(case, "serialized").expect("serialized");
         // The `ssz_limit` suite: a list one past the `LIMIT` its type declares must not
@@ -112,7 +123,25 @@ macro_rules! containers {
     };
 }
 
+/// The containers EIP-8015 takes out of Heze, and with them out of its vectors.
+const GLOAS_ONLY: &[&str] = &["Deposit", "Deposits", "Eth1Block", "Eth1Data"];
+/// The containers EIP-8483 brings into Heze.
+const HEZE_ONLY: &[&str] = &[
+    "BuilderPQRegistration",
+    "BuilderPQRegistrationRequest",
+    "BuilderPQRegistrationRequests",
+    "ValidatorPQRegistration",
+    "ValidatorPQRegistrationRequest",
+    "ValidatorPQRegistrationRequests",
+];
+
 containers! {
+    should_match_the_spec_for_builder_pq_registration: BuilderPqRegistration = "BuilderPQRegistration",
+    should_match_the_spec_for_builder_pq_registration_request: BuilderPqRegistrationRequest = "BuilderPQRegistrationRequest",
+    should_match_the_spec_for_builder_pq_registration_requests: BuilderPqRegistrationRequests = "BuilderPQRegistrationRequests",
+    should_match_the_spec_for_validator_pq_registration: ValidatorPqRegistration = "ValidatorPQRegistration",
+    should_match_the_spec_for_validator_pq_registration_request: ValidatorPqRegistrationRequest = "ValidatorPQRegistrationRequest",
+    should_match_the_spec_for_validator_pq_registration_requests: ValidatorPqRegistrationRequests = "ValidatorPQRegistrationRequests",
     should_match_the_spec_for_aggregation_bits: AggregationBits = "AggregationBits",
     should_match_the_spec_for_attestations: Attestations = "Attestations",
     should_match_the_spec_for_attester_slashings: AttesterSlashings = "AttesterSlashings",
@@ -196,7 +225,17 @@ fn should_account_for_every_container_the_vectors_hold() {
     let Some(vectors) = beacon_spec::vectors() else {
         return;
     };
-    let mut accounted: Vec<&str> = NAMED.iter().chain(NOT_TRANSCRIBED).copied().collect();
+    let absent = if beacon_spec::is_heze() {
+        GLOAS_ONLY
+    } else {
+        HEZE_ONLY
+    };
+    let mut accounted: Vec<&str> = NAMED
+        .iter()
+        .chain(NOT_TRANSCRIBED)
+        .copied()
+        .filter(|name| !absent.contains(name))
+        .collect();
     accounted.sort_unstable();
     assert_eq!(beacon_spec::handlers(&vectors, "ssz_static"), accounted);
 }

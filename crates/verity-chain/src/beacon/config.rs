@@ -16,6 +16,10 @@ pub struct ChainConfig {
     pub capella_fork_version: Version,
     /// `GLOAS_FORK_EPOCH`.
     pub gloas_fork_epoch: Epoch,
+    /// `HEZE_FORK_VERSION`: what the state's fork becomes at the upgrade.
+    pub heze_fork_version: Version,
+    /// `HEZE_FORK_EPOCH`: where a Gloas state is upgraded. `u64::MAX` is never.
+    pub heze_fork_epoch: Epoch,
     /// `SLOT_DURATION_MS`.
     pub slot_duration_ms: u64,
     /// `SHARD_COMMITTEE_PERIOD`.
@@ -50,6 +54,8 @@ impl Default for ChainConfig {
             genesis_fork_version: [0, 0, 0, 0],
             capella_fork_version: [3, 0, 0, 0],
             gloas_fork_epoch: u64::MAX,
+            heze_fork_version: [8, 0, 0, 0],
+            heze_fork_epoch: u64::MAX,
             slot_duration_ms: 12_000,
             shard_committee_period: 256,
             min_validator_withdrawability_delay: 256,

@@ -23,6 +23,10 @@ use super::helpers::{
     Edit, FAR_FUTURE_EPOCH, MAX_WITHDRAWALS_PER_PAYLOAD, MIN_ACTIVATION_BALANCE, PROPOSER_WEIGHT,
     SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, WEIGHT_DENOMINATOR, at,
 };
+use super::pq_registration::{
+    process_builder_pq_registration_request, process_validator_pq_registration_request,
+    remove_builder_pq_registration, remove_validator_pq_registration,
+};
 use super::{Bls, ChainConfig, Invalid, ensure};
 
 /// `process_block`.
@@ -32,13 +36,22 @@ pub fn process_block(
     state: &mut BeaconState,
     block: &BeaconBlock,
 ) -> Result<(), Invalid> {
+    // A block is of the fork its slot is in. The containers tell the two apart by
+    // themselves, so this is also what keeps a Gloas-shaped body out of a Heze state.
+    ensure!(
+        block.body.is_heze() == state.is_heze(),
+        "the block is not of its slot's fork"
+    );
     let parent_slot = state.latest_block_header.slot;
     process_parent_execution_payload(config, bls, state, block)?;
     process_block_header(state, block)?;
     process_withdrawals(state)?;
     process_execution_payload_bid(config, bls, state, &block.body.signed_execution_payload_bid)?;
     process_randao(bls, state, &block.body)?;
-    process_eth1_data(state, &block.body)?;
+    // [Modified in Heze:EIP8015] `process_eth1_data` is removed.
+    if !state.is_heze() {
+        process_eth1_data(state, &block.body)?;
+    }
     process_operations(config, bls, state, &block.body, parent_slot)?;
     process_sync_aggregate(bls, state, &block.body.sync_aggregate)
 }
@@ -58,18 +71,27 @@ pub fn process_parent_execution_payload(
     if bid.parent_block_hash != state.latest_execution_payload_bid.block_hash {
         // The parent was EMPTY: no execution requests are expected.
         ensure!(
-            requests.deposits.is_empty()
-                && requests.withdrawals.is_empty()
-                && requests.consolidations.is_empty()
-                && requests.builder_deposits.is_empty()
-                && requests.builder_exits.is_empty(),
+            *requests == ExecutionRequests::empty(requests.is_heze()),
             "execution requests accompany an empty parent payload"
         );
         return Ok(());
     }
+    // [New in Heze:EIP8483] A full parent from before the fork: its bid committed to
+    // the Gloas container, which holds no registration request.
+    let parent_bid = &state.latest_execution_payload_bid;
+    let requests_root =
+        if requests.is_heze() && helpers::epoch_at(parent_bid.slot) < config.heze_fork_epoch {
+            ensure!(
+                *requests == requests.as_gloas().into_heze(),
+                "registration requests accompany a parent payload from before Heze"
+            );
+            helpers::root(&requests.as_gloas())
+        } else {
+            helpers::root(requests)
+        };
     // The parent was FULL: the requests must be the ones its bid committed to.
     ensure!(
-        helpers::root(requests) == state.latest_execution_payload_bid.execution_requests_root,
+        requests_root == parent_bid.execution_requests_root,
         "the parent execution requests are not the ones the parent's bid committed to"
     );
     apply_parent_execution_payload(config, bls, state, requests)
@@ -115,6 +137,13 @@ fn apply_parent_execution_payload(
     }
     for request in &requests.builder_exits {
         process_builder_exit_request(config, state, request)?;
+    }
+    // [New in Heze:EIP8483]
+    for request in requests.validator_pq_registrations.iter().flatten() {
+        process_validator_pq_registration_request(state, request);
+    }
+    for request in requests.builder_pq_registrations.iter().flatten() {
+        process_builder_pq_registration_request(state, request);
     }
 
     let _ = state
@@ -269,6 +298,8 @@ pub fn process_consolidation_request(
         source_index: ValidatorIndex(source_index),
         target_index: ValidatorIndex(target_index),
     });
+    // [New in Heze:EIP8483]
+    remove_validator_pq_registration(state, source_index);
     Ok(())
 }
 
@@ -360,6 +391,8 @@ pub fn process_builder_exit_request(
     state
         .builders
         .edit(|builders| builders[index].withdrawable_epoch = withdrawable_epoch);
+    // [New in Heze:EIP8483]
+    remove_builder_pq_registration(state, &request.pubkey);
     Ok(())
 }
 
@@ -1369,6 +1402,12 @@ pub fn verify_execution_payload_envelope(
         "the envelope names the wrong parent block"
     );
 
+    // The envelope is of its slot's fork: its requests are the container that fork has.
+    // A client with one type per fork cannot decode the other's; this is that refusal.
+    ensure!(
+        envelope.execution_requests.is_heze() == state.is_heze(),
+        "the envelope is not of its slot's fork"
+    );
     let bid = &state.latest_execution_payload_bid;
     ensure!(
         envelope.builder_index == bid.builder_index

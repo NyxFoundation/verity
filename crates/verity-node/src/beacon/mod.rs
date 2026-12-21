@@ -87,7 +87,7 @@ use signer::Signer;
 
 use crate::error::{ConfigError, NodeError};
 use crate::sync::checkpoint::CheckpointError;
-use config::epoch_of;
+use config::{ForkDigests, epoch_of};
 
 /// How often every connected peer is pinged.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -112,13 +112,9 @@ const BY_ROOT_WAIT: Duration = Duration::from_millis(500);
 
 /// Asks `held` for `query` until it answers with `wanted` items or the wait is over, and
 /// returns the last answer whatever it holds.
-async fn settled<Q: Clone, C, F>(
-    query: Q,
-    wanted: usize,
-    held: impl Fn(Q) -> F,
-) -> (C, Vec<Vec<u8>>)
+async fn settled<Q: Clone, C, T, F>(query: Q, wanted: usize, held: impl Fn(Q) -> F) -> (C, Vec<T>)
 where
-    F: Future<Output = (C, Vec<Vec<u8>>)>,
+    F: Future<Output = (C, Vec<T>)>,
 {
     for _ in 0..BY_ROOT_WAITS {
         let answer = held(query.clone()).await;
@@ -336,19 +332,10 @@ impl BeaconNode {
             });
         let current_slot = config.spec.slot_at(anchor.genesis_time, now_ms);
         let current_epoch = epoch_of(current_slot);
-        if current_epoch >= config.spec.next_fork_epoch {
-            return Err(NodeError::Config(ConfigError::UnsupportedSetting {
-                setting: "fork schedule",
-                reason: format!(
-                    "the network is at epoch {current_epoch}, past the fork after Gloas (epoch \
-                     {}), which this build has no containers for",
-                    config.spec.next_fork_epoch
-                ),
-            }));
-        }
-        // Computed once. A blob-parameter-only fork changes the digest at its epoch; a
-        // node that is still running then must be restarted, which is stated rather than
-        // handled because nothing here survives a fork boundary yet anyway.
+        // Computed once. A fork — Heze, or a blob-parameter-only one — changes the digest
+        // at its epoch. The chain is followed across it, but the topics are not moved: a
+        // node still running then must be restarted to be heard, which is stated rather
+        // than handled.
         let fork_digest = config
             .spec
             .fork_digest(anchor.genesis_validators_root, current_epoch);
@@ -358,7 +345,7 @@ impl BeaconNode {
             anchor_root = %hex::encode(anchor.block_root),
             finalized_epoch = anchor.finalized_epoch(),
             fork_digest = %hex::encode(fork_digest),
-            "anchored at a finalized Gloas checkpoint"
+            "anchored at a finalized checkpoint"
         );
 
         let engine = match &config.engine {
@@ -405,6 +392,7 @@ impl BeaconNode {
             tcp_port: config.tcp_port,
             udp_port: config.discovery_port.unwrap_or(config.tcp_port),
             quic_port: config.quic_port,
+            epoch: current_epoch,
             fork_digest,
             next_fork_digest: config
                 .spec
@@ -498,6 +486,7 @@ impl BeaconNode {
             handle: handle.clone(),
             events,
             fork_digest,
+            fork_digests: config.spec.fork_digests(anchor.genesis_validators_root),
             chain: chain.clone(),
             counters: Arc::clone(&counters),
             connected: HashSet::new(),
@@ -618,6 +607,7 @@ struct PeerTask {
     handle: BeaconHandle,
     events: BeaconEvents,
     fork_digest: ForkDigest,
+    fork_digests: ForkDigests,
     chain: ChainHandle,
     counters: Arc<BeaconCounters>,
     connected: HashSet<PeerId>,
@@ -749,6 +739,7 @@ impl PeerTask {
         Conversation {
             handle: self.handle.clone(),
             fork_digest: self.fork_digest,
+            fork_digests: self.fork_digests.clone(),
             chain: self.chain.clone(),
             counters: Arc::clone(&self.counters),
             syncing: Arc::clone(&self.syncing),
@@ -803,7 +794,10 @@ impl PeerTask {
 /// One peer's handshake and what follows it. Owns nothing but handles.
 struct Conversation {
     handle: BeaconHandle,
+    /// The digest of the fork the node is on: its topics, and its `Status`.
     fork_digest: ForkDigest,
+    /// Every digest of the network: what a response chunk is typed by.
+    fork_digests: ForkDigests,
     chain: ChainHandle,
     counters: Arc<BeaconCounters>,
     syncing: Arc<Mutex<()>>,
@@ -830,7 +824,9 @@ impl Conversation {
             let held = self.chain.blocks(query).await.unwrap_or_default();
             (
                 &self.counters.blocks_served,
-                held.iter().map(|block| block.to_ssz()).collect::<Vec<_>>(),
+                held.iter()
+                    .map(|block| (block.message.slot, block.to_ssz()))
+                    .collect::<Vec<_>>(),
             )
         };
         let envelopes = |query| async {
@@ -838,7 +834,12 @@ impl Conversation {
             (
                 &self.counters.envelopes_served,
                 held.iter()
-                    .map(|envelope| envelope.to_ssz())
+                    .map(|envelope| {
+                        (
+                            Slot(envelope.message.payload.slot_number),
+                            envelope.to_ssz(),
+                        )
+                    })
                     .collect::<Vec<_>>(),
             )
         };
@@ -847,7 +848,7 @@ impl Conversation {
             (
                 &self.counters.columns_served,
                 held.iter()
-                    .map(|sidecar| sidecar.to_ssz())
+                    .map(|sidecar| (sidecar.slot, sidecar.to_ssz()))
                     .collect::<Vec<_>>(),
             )
         };
@@ -891,8 +892,9 @@ impl Conversation {
         tracing::debug!(%peer, ?protocol, chunks = payloads.len(), "request served");
         let chunks = payloads
             .into_iter()
-            .map(|payload| Chunk {
-                fork_digest: self.fork_digest,
+            // `compute_fork_version(epoch)` of the chunk's own slot.
+            .map(|(slot, payload)| Chunk {
+                fork_digest: self.fork_digests.at(slot),
                 payload,
             })
             .collect();
@@ -1068,7 +1070,7 @@ impl Conversation {
                     &self.handle,
                     &self.chain,
                     source,
-                    self.fork_digest,
+                    &self.fork_digests,
                     block_root,
                     missing,
                 )
@@ -1191,7 +1193,7 @@ impl Conversation {
     /// One range sync up to `to_slot`. Says whether it completed.
     async fn sync_range(&self, peer: PeerId, to_slot: Slot) -> bool {
         let from_slot = self.chain.view().head.slot;
-        match range::sync(&self.handle, &self.chain, peer, self.fork_digest, to_slot).await {
+        match range::sync(&self.handle, &self.chain, peer, &self.fork_digests, to_slot).await {
             Ok(report) => {
                 self.counters
                     .blocks_synced

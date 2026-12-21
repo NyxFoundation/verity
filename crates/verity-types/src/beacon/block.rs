@@ -7,6 +7,7 @@ use libssz_types::ProgressiveList;
 use super::BlsSignature;
 use super::builder::PayloadAttestation;
 use super::execution::{ExecutionRequests, SignedExecutionPayloadBid};
+use super::layout::{forked, layout, offset_at};
 use super::limit::Limited;
 use super::misc::{Eth1Data, SyncAggregate};
 use super::operations::{
@@ -17,8 +18,11 @@ use super::preset;
 use crate::primitives::{Bytes32, Slot, ValidatorIndex};
 
 /// A block's operations.
-#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
-#[ssz(progressive_container)]
+///
+/// Heze removes `eth1_data` and `deposits` (EIP-8015): in a Heze body — one whose
+/// `parent_execution_requests` are Heze requests — they hold their defaults and are
+/// neither serialized nor hashed (see [`super::layout`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeaconBlockBody {
     pub randao_reveal: BlsSignature,
     pub eth1_data: Eth1Data,
@@ -34,6 +38,73 @@ pub struct BeaconBlockBody {
     pub payload_attestations: PayloadAttestations,
     pub parent_execution_requests: ExecutionRequests,
 }
+
+impl BeaconBlockBody {
+    /// Whether this is a Heze body.
+    #[must_use]
+    pub const fn is_heze(&self) -> bool {
+        self.parent_execution_requests.is_heze()
+    }
+}
+
+layout! {
+    #[ssz(progressive_container)]
+    GloasBody of BeaconBlockBody {
+        randao_reveal: BlsSignature,
+        eth1_data: Eth1Data,
+        graffiti: Bytes32,
+        proposer_slashings: ProposerSlashings,
+        attester_slashings: AttesterSlashings,
+        attestations: Attestations,
+        deposits: Deposits,
+        voluntary_exits: VoluntaryExits,
+        sync_aggregate: SyncAggregate,
+        bls_to_execution_changes: BlsToExecutionChanges,
+        signed_execution_payload_bid: SignedExecutionPayloadBid,
+        payload_attestations: PayloadAttestations,
+        parent_execution_requests: ExecutionRequests,
+    }
+    absent {}
+}
+
+layout! {
+    #[ssz(progressive_container, active_fields = [1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1])]
+    HezeBody of BeaconBlockBody {
+        randao_reveal: BlsSignature,
+        graffiti: Bytes32,
+        proposer_slashings: ProposerSlashings,
+        attester_slashings: AttesterSlashings,
+        attestations: Attestations,
+        voluntary_exits: VoluntaryExits,
+        sync_aggregate: SyncAggregate,
+        bls_to_execution_changes: BlsToExecutionChanges,
+        signed_execution_payload_bid: SignedExecutionPayloadBid,
+        payload_attestations: PayloadAttestations,
+        parent_execution_requests: ExecutionRequests,
+    }
+    absent {
+        eth1_data: Eth1Data::default(),
+        deposits: Deposits::new(),
+    }
+}
+
+/// Where a Gloas body's first offset sits, and the fixed length it then states.
+const GLOAS_BODY_OFFSET_POSITION: usize = 200;
+const GLOAS_BODY_FIXED_LENGTH: usize = 396;
+
+// The two layouts' first offsets sit in different places, so neither can be read before
+// the fork is known. A body that states the Gloas fixed length where Gloas keeps it and
+// decodes as Gloas is Gloas; anything else is read as Heze. A Gloas body is therefore
+// never misread, and a Heze body only if its sync aggregate's bytes happen to form the
+// offsets of a well-formed Gloas body.
+forked!(BeaconBlockBody: GloasBody, HezeBody, |bytes| {
+    if offset_at(bytes, GLOAS_BODY_OFFSET_POSITION) == Some(GLOAS_BODY_FIXED_LENGTH)
+        && let Ok(body) = GloasBody::from_ssz_bytes(bytes)
+    {
+        return Ok(body.into_container());
+    }
+    HezeBody::from_ssz_bytes(bytes).map(HezeBody::into_container)
+});
 
 /// A beacon block. Its `hash_tree_root` is the block root every other message refers to,
 /// and equals the root of the [`super::BeaconBlockHeader`] that summarizes it.

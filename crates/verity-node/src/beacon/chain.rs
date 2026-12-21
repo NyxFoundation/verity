@@ -1517,6 +1517,8 @@ mod tests {
 
     fn requests() -> ExecutionRequests {
         ExecutionRequests {
+            validator_pq_registrations: None,
+            builder_pq_registrations: None,
             deposits: ProgressiveList::new(),
             withdrawals: Default::default(),
             consolidations: Default::default(),

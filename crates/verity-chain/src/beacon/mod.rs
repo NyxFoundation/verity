@@ -1,4 +1,4 @@
-//! The Gloas beacon chain: state transition and fork choice over `verity_types::beacon`.
+//! The beacon chain from Gloas on: state transition and fork choice over `verity_types::beacon`.
 //!
 //! # What this is
 //!
@@ -7,6 +7,16 @@
 //! phase0 through Fulu — as pure functions over the container shapes. Like the lean
 //! transition beside it, nothing here reads a clock, a socket, or a database. Where this
 //! text and the specification disagree, the specification wins.
+//!
+//! # Heze
+//!
+//! Heze (`specs/heze/` of the same tag) is this same transition with three differences,
+//! each beside the Gloas code it changes and switched on the state being a Heze one
+//! (`BeaconState::is_heze`): no eth1 data or deposits in a block (EIP-8015), no new
+//! validator with BLS withdrawal credentials (EIP-8365), and the registration of
+//! post-quantum material ([`pq_registration`], EIP-8483). [`process_slots`] performs the
+//! upgrade itself ([`upgrade_to_heze`]) at the first slot of `HEZE_FORK_EPOCH`. Fork
+//! choice and gossip validation are unchanged.
 //!
 //! # Signatures are a capability, not a dependency
 //!
@@ -52,11 +62,15 @@ pub mod epoch;
 pub mod fork_choice;
 pub mod gossip;
 pub mod helpers;
+pub mod pq_registration;
 pub mod validator;
 
 use libssz_merkle::{HashTreeRoot, Sha2Hasher};
+use libssz_types::{ProgressiveList, SszList};
 use verity_types::Slot;
-use verity_types::beacon::{BeaconState, BlsPubkey, BlsSignature, SignedBeaconBlock};
+use verity_types::beacon::{
+    BeaconState, BlsPubkey, BlsSignature, Eth1Data, Fork, SignedBeaconBlock,
+};
 
 pub use config::ChainConfig;
 pub use fork_choice::{
@@ -127,8 +141,35 @@ pub fn process_slots(
             epoch::process_epoch(config, bls, state)?;
         }
         state.slot = Slot(state.slot.0 + 1);
+        if state.slot.0.is_multiple_of(helpers::SLOTS_PER_EPOCH)
+            && helpers::current_epoch(state) == config.heze_fork_epoch
+            && !state.is_heze()
+        {
+            upgrade_to_heze(config, state);
+        }
     }
     Ok(())
+}
+
+/// `upgrade_to_heze`: the irregular state change at the first slot of `HEZE_FORK_EPOCH`.
+///
+/// The eth1 fields leave the state (EIP-8015) — here they return to their defaults, which
+/// is what a Heze value holds in them (`verity_types::beacon`'s layouts) — and the two
+/// lists of registrations arrive, empty (EIP-8483). Those lists are what makes the state
+/// a Heze one from here on. The latest bid is kept as it is: what it committed to is the
+/// Gloas `ExecutionRequests`, which `process_parent_execution_payload` allows for.
+pub fn upgrade_to_heze(config: &ChainConfig, state: &mut BeaconState) {
+    state.fork = Fork {
+        previous_version: state.fork.current_version,
+        current_version: config.heze_fork_version,
+        epoch: helpers::current_epoch(state),
+    };
+    state.eth1_data = Eth1Data::default();
+    state.eth1_data_votes = SszList::new();
+    state.eth1_deposit_index = 0;
+    state.deposit_requests_start_index = 0;
+    state.validator_pq_registrations = Some(ProgressiveList::new());
+    state.builder_pq_registrations = Some(ProgressiveList::new());
 }
 
 /// `state_transition` with `validate_result = True`: slots, the proposer's signature, the

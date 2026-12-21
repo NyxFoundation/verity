@@ -515,11 +515,15 @@ fn topic(handler: &str) {
         return;
     };
     let failed = beacon_spec::failures(&root, "networking", handler, replay);
+    let held = beacon_spec::cases(&root, "networking", handler);
     let prefix = format!("{handler}__");
     let known: Vec<&str> = KNOWN_DIFFERENCES
         .iter()
         .flat_map(|(_, cases)| cases.iter().copied())
         .filter(|case| case.starts_with(&prefix))
+        // A case one fork's vectors do not hold cannot differ there: Heze has no
+        // deposits in a block, and so no case about them.
+        .filter(|case| held.iter().any(|path| beacon_spec::name(path) == **case))
         .collect();
     let unexpected: Vec<String> = failed
         .iter()

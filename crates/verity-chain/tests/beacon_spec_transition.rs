@@ -21,7 +21,10 @@ use std::path::Path;
 
 use beacon_spec::{Blst, config, expect_post, required, run, ssz, uint, yaml};
 use libssz::SszDecode;
-use verity_chain::beacon::{Invalid, block, epoch, process_slots, state_transition};
+use verity_chain::beacon::{
+    ChainConfig, Invalid, block, epoch, pq_registration, process_slots, state_transition,
+    upgrade_to_heze,
+};
 use verity_types::Slot;
 use verity_types::beacon::{BeaconBlock, BeaconState, SignedBeaconBlock};
 
@@ -152,6 +155,42 @@ fn should_match_the_spec_when_a_deposit_request_is_processed() {
         block::process_deposit_request(state, request);
         Ok(())
     });
+}
+
+/// The two operations Heze adds (EIP-8483); the Gloas vectors have neither.
+const HEZE_OPERATIONS: &[&str] = &[
+    "builder_pq_registration_request",
+    "validator_pq_registration_request",
+];
+
+#[test]
+fn should_match_the_spec_when_a_validator_pq_registration_request_is_processed() {
+    if !beacon_spec::is_heze() {
+        return;
+    }
+    operation(
+        "validator_pq_registration_request",
+        "validator_pq_registration_request",
+        |_, state, request| {
+            pq_registration::process_validator_pq_registration_request(state, request);
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn should_match_the_spec_when_a_builder_pq_registration_request_is_processed() {
+    if !beacon_spec::is_heze() {
+        return;
+    }
+    operation(
+        "builder_pq_registration_request",
+        "builder_pq_registration_request",
+        |_, state, request| {
+            pq_registration::process_builder_pq_registration_request(state, request);
+            Ok(())
+        },
+    );
 }
 
 #[test]
@@ -292,9 +331,17 @@ const EPOCH_STEPS: &[(&str, EpochStep)] = &[
     }),
 ];
 
+/// The steps the fork under test has: Heze drops `process_eth1_data_reset` (EIP-8015), and
+/// its vectors with it.
+fn epoch_steps() -> impl Iterator<Item = &'static (&'static str, EpochStep)> {
+    EPOCH_STEPS
+        .iter()
+        .filter(|(handler, _)| !(beacon_spec::is_heze() && *handler == "eth1_data_reset"))
+}
+
 #[test]
 fn should_match_the_spec_when_one_epoch_step_is_processed() {
-    for (handler, step) in EPOCH_STEPS {
+    for (handler, step) in epoch_steps() {
         run("epoch_processing", handler, |case| {
             transition(case, |state| step(case, state))
         });
@@ -304,7 +351,7 @@ fn should_match_the_spec_when_one_epoch_step_is_processed() {
 /// Where a case carries the states around the whole epoch transition, that too.
 #[test]
 fn should_match_the_spec_when_the_whole_epoch_is_processed() {
-    for (handler, _) in EPOCH_STEPS {
+    for (handler, _) in epoch_steps() {
         run("epoch_processing", handler, |case| {
             let (Some(mut state), Some(post)) = (
                 ssz::<BeaconState>(case, "pre_epoch"),
@@ -408,12 +455,54 @@ fn should_match_the_spec_when_random_blocks_are_applied() {
     blocks("random", "random");
 }
 
+/// `fork` (Heze only): `upgrade_to_heze` applied to a Gloas state at the fork's first slot.
+#[test]
+fn should_match_the_spec_when_a_gloas_state_is_upgraded_to_heze() {
+    if !beacon_spec::is_heze() {
+        return;
+    }
+    run("fork", "fork", |case| {
+        transition(case, |state| {
+            upgrade_to_heze(&config(case), state);
+            Ok(())
+        })
+    });
+}
+
+/// `transition` (Heze only): signed blocks applied across the fork, which
+/// `process_slots` performs on the way at the epoch the case's `meta.yaml` names.
+#[test]
+fn should_match_the_spec_when_blocks_cross_from_gloas_into_heze() {
+    if !beacon_spec::is_heze() {
+        return;
+    }
+    run("transition", "core", |case| {
+        let meta = yaml(case, "meta");
+        let count = meta
+            .get("blocks_count")
+            .and_then(uint)
+            .expect("blocks_count");
+        let config = ChainConfig {
+            heze_fork_epoch: meta.get("fork_epoch").and_then(uint).expect("fork_epoch"),
+            ..config(case)
+        };
+        transition(case, |state| {
+            for index in 0..count {
+                let block: SignedBeaconBlock = required(case, &format!("blocks_{index}"));
+                state_transition(&config, &Blst::of(case), state, &block)?;
+            }
+            Ok(())
+        })
+    });
+}
+
 /// Runners the vectors hold and no harness replays, each for a reason that is a decision
 /// rather than a gap:
 ///
-/// - `fork` and `transition` start from a Fulu state and cross into Gloas. Verity joins
-///   from a Gloas checkpoint and has no pre-Gloas container (`gloas-interop.md`,
-///   decision 1), so it can neither decode their inputs nor run `upgrade_to_gloas`;
+/// - Gloas's `fork` and `transition` start from a Fulu state and cross into Gloas. Verity
+///   joins from a Gloas checkpoint and has no pre-Gloas container (`gloas-interop.md`,
+///   decision 1), so it can neither decode their inputs nor run `upgrade_to_gloas`.
+///   Heze's start from a Gloas state, and are replayed above;
 /// - `light_client` is Merkle proofs for the light-client protocol, which Verity does
 ///   not serve.
 const NOT_REPLAYED: &[&str] = &["fork", "light_client", "transition"];
@@ -438,6 +527,10 @@ fn should_account_for_every_runner_the_vectors_hold() {
     };
     let mut accounted: Vec<&str> = REPLAYED.iter().chain(NOT_REPLAYED).copied().collect();
     accounted.sort_unstable();
+    if beacon_spec::is_heze() {
+        assert_eq!(beacon_spec::handlers(&root, "fork"), ["fork"]);
+        assert_eq!(beacon_spec::handlers(&root, "transition"), ["core"]);
+    }
     let held: Vec<String> = std::fs::read_dir(&root)
         .expect("the vectors")
         .map(|entry| beacon_spec::name(&entry.expect("entry").path()))
@@ -452,9 +545,14 @@ fn should_name_every_handler_the_vectors_hold() {
     let Some(root) = beacon_spec::vectors() else {
         return;
     };
-    let epoch_steps: Vec<&str> = EPOCH_STEPS.iter().map(|(handler, _)| *handler).collect();
+    let epoch_steps: Vec<&str> = epoch_steps().map(|(handler, _)| *handler).collect();
+    let mut operations = OPERATIONS.to_vec();
+    if beacon_spec::is_heze() {
+        operations.extend(HEZE_OPERATIONS);
+        operations.sort_unstable();
+    }
     for (runner, named) in [
-        ("operations", OPERATIONS),
+        ("operations", operations.as_slice()),
         ("epoch_processing", epoch_steps.as_slice()),
         ("rewards", REWARDS),
         ("sanity", &["blocks", "slots"]),

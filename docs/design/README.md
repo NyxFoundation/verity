@@ -25,6 +25,7 @@ elaborates one axis of it.
 | [Storage Schema](storage.md) | What `verity-db` persists, how it is keyed, which transitions commit together, and what stays in memory |
 | [Key Management](key-management.md) | The crash-safe XMSS no-reuse guarantee, key material loading, and preparation scheduling |
 | [Gloas Interop](gloas-interop.md) | How Verity joins a Gloas beacon network in stages — wire-level interop, then following the chain to finality as a non-validating node — what each stage deliberately does not do, and how it is checked against Lighthouse |
+| [Heze](heze.md) | What the Heze fork adds to the Gloas node at consensus-specs v1.7.0 (EIP-8015, EIP-8365, EIP-8483), why one type serves both forks, and how the vectors are run for each |
 | [Verification Tooling](model-check.md) | Which verification technique applies to which zone, classified by assurance strength |
 
 Each document states its own status and the upstream revision it was read at. Where two

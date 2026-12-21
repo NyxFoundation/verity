@@ -513,7 +513,7 @@ Running against Lighthouse (needs docker and [Kurtosis](https://docs.kurtosis.co
 3. Wait for the first finalized epoch, then:
    `verity beacon --network-config config.yaml --checkpoint-sync-url http://127.0.0.1:<api>
    --peer /ip4/127.0.0.1/tcp/<p2p>/p2p/<peer id>`.
-4. Expect, in order: `anchored at a finalized Gloas checkpoint`, `peer identified
+4. Expect, in order: `anchored at a finalized checkpoint`, `peer identified
    agent=Lighthouse/…`, `peer status`, `peer metadata`, a burst of `imported slot=…` as the
    range sync catches up, `synced`, then one `imported` per slot from gossip. Once per
    epoch a `finalized epoch=… root=…` line follows. The peer must still be connected after

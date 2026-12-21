@@ -21,12 +21,24 @@ use serde_norway::Value;
 use verity_chain::beacon::{Bls, ChainConfig};
 use verity_types::beacon::{BeaconState, BlobParameters, BlsPubkey, BlsSignature};
 
-/// `tests/mainnet/gloas` under the directory `VERITY_CONSENSUS_SPEC_TESTS` names.
+/// The fork whose vectors are run: `VERITY_CONSENSUS_SPEC_FORK`, `gloas` when unset. The
+/// containers and the transition tell a Heze value from a Gloas one by themselves, so the
+/// same harnesses run both; what only one fork has is named where it is run.
+pub fn fork() -> String {
+    std::env::var("VERITY_CONSENSUS_SPEC_FORK").unwrap_or_else(|_| "gloas".to_string())
+}
+
+/// Whether the Heze vectors are the ones run.
+pub fn is_heze() -> bool {
+    fork() == "heze"
+}
+
+/// `tests/mainnet/<fork>` under the directory `VERITY_CONSENSUS_SPEC_TESTS` names.
 pub fn vectors() -> Option<PathBuf> {
     let root = PathBuf::from(std::env::var_os("VERITY_CONSENSUS_SPEC_TESTS")?);
-    let gloas = root.join("tests/mainnet/gloas");
-    assert!(gloas.is_dir(), "{} is not a directory", gloas.display());
-    Some(gloas)
+    let fork = root.join("tests/mainnet").join(fork());
+    assert!(fork.is_dir(), "{} is not a directory", fork.display());
+    Some(fork)
 }
 
 fn subdirectories(dir: &Path) -> Vec<PathBuf> {
@@ -162,6 +174,7 @@ pub fn config(case: &Path) -> ChainConfig {
     }
     let mut config = ChainConfig {
         gloas_fork_epoch: 0,
+        heze_fork_epoch: if is_heze() { 0 } else { u64::MAX },
         ..ChainConfig::default()
     };
     let version = |key: &str| -> Option<[u8; 4]> { unhex(raw.get(key)?).try_into().ok() };
@@ -171,8 +184,12 @@ pub fn config(case: &Path) -> ChainConfig {
     if let Some(found) = version("CAPELLA_FORK_VERSION") {
         config.capella_fork_version = found;
     }
+    if let Some(found) = version("HEZE_FORK_VERSION") {
+        config.heze_fork_version = found;
+    }
     for (key, field) in [
         ("GLOAS_FORK_EPOCH", &mut config.gloas_fork_epoch),
+        ("HEZE_FORK_EPOCH", &mut config.heze_fork_epoch),
         ("SLOT_DURATION_MS", &mut config.slot_duration_ms),
         ("SHARD_COMMITTEE_PERIOD", &mut config.shard_committee_period),
         (

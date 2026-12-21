@@ -31,7 +31,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use libssz_merkle::HashTreeRoot;
-use libssz_types::{ProgressiveBitlist, ProgressiveList, SszBitvector};
+use libssz_types::{ProgressiveBitlist, SszBitvector};
 use verity_types::beacon::{
     Attestation, AttestationData, BeaconBlock, BeaconBlockBody, BeaconState, Checkpoint, Epoch,
     ExecutionAddress, ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope,
@@ -696,6 +696,9 @@ pub struct ProposalContext {
     pub parent_gas_limit: u64,
     /// The signing context.
     pub signing: Signing,
+    /// Whether the slot is a Heze one: which `ExecutionRequests` the payload's are read
+    /// into.
+    pub heze: bool,
 }
 
 impl ProposalContext {
@@ -778,6 +781,7 @@ pub fn proposal_context(
         withdrawals: payload_withdrawals(config, bls, &state, parent_requests)?,
         parent_gas_limit: parent_bid.gas_limit,
         signing: Signing::of(&state),
+        heze: state.is_heze(),
     }))
 }
 
@@ -845,16 +849,6 @@ pub fn self_build_bid(
     }
 }
 
-fn no_requests() -> ExecutionRequests {
-    ExecutionRequests {
-        deposits: ProgressiveList::new(),
-        withdrawals: Default::default(),
-        consolidations: Default::default(),
-        builder_deposits: Default::default(),
-        builder_exits: Default::default(),
-    }
-}
-
 /// What the proposer brings to its block: everything in it that is not read from the
 /// store or the pool.
 #[derive(Debug, Clone)]
@@ -900,12 +894,19 @@ pub fn produce_block(
     process_slots(config, bls, &mut state, context.slot)?;
 
     let parent_execution_requests = if context.build_on_full {
-        store
+        let requests = store
             .payload_requests(&context.parent_root)
             .cloned()
-            .ok_or(Invalid("the parent's payload left the store"))?
+            .ok_or(Invalid("the parent's payload left the store"))?;
+        // A full parent from before Heze holds the Gloas container; the first Heze
+        // block carries the same requests in the new one, with no registration request.
+        if state.is_heze() {
+            requests.into_heze()
+        } else {
+            requests
+        }
     } else {
-        no_requests()
+        ExecutionRequests::empty(state.is_heze())
     };
 
     let mut scratch = state.clone();

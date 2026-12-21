@@ -49,7 +49,10 @@ pub fn process_epoch(
     process_rewards_and_penalties(config, state)?;
     process_registry_updates(config, state)?;
     process_slashings(state)?;
-    process_eth1_data_reset(state);
+    // [Modified in Heze:EIP8015] `process_eth1_data_reset` is removed.
+    if !state.is_heze() {
+        process_eth1_data_reset(state);
+    }
     process_pending_deposits(config, bls, state)?;
     process_pending_consolidations(state)?;
     process_builder_pending_payments(state);
@@ -395,6 +398,11 @@ fn apply_pending_deposit(
 ) -> Result<(), Invalid> {
     if let Some(index) = helpers::validator_index(state, &deposit.pubkey) {
         return helpers::increase_balance(state, index, deposit.amount);
+    }
+    // [New in Heze:EIP8365] No new validator with BLS withdrawal credentials: the deposit
+    // is skipped, without a refund.
+    if state.is_heze() && deposit.withdrawal_credentials[0] == helpers::BLS_WITHDRAWAL_PREFIX {
+        return Ok(());
     }
     if !is_valid_deposit_signature(
         config,

@@ -255,6 +255,44 @@ extending this. Facts that break interop silently when wrong:
   blocks are canonical and its attestations included (steps in the design record). A
   state-root mismatch stops the sync loudly.
 
+## Heze (2026-12-22, branch `heze`)
+
+The fork after Gloas, on top of the Gloas node and in the same modules. The design record
+is `docs/design/heze.md`. Facts that are easy to get wrong:
+
+- **Heze at consensus-specs v1.7.0 is EIP-8015, EIP-8365 and EIP-8483, and not FOCIL.**
+  Inclusion lists (EIP-7805) were in Heze in the `v1.7.0-beta` line and are now in
+  `specs/_features/eip7805`. The client images tagged `heze-devnet-*` found on 2026-12-22
+  are FOCIL builds; do not take them for this revision without checking.
+- **One type per container serves both forks** (`verity_types::beacon::layout`). A value
+  is a Heze one exactly when it holds the lists Heze adds (`Option`, `Some` in Heze):
+  `BeaconState::is_heze`, `ExecutionRequests::is_heze`, and a body is of the fork its
+  `parent_execution_requests` are. The fields Heze removes stay in the struct at their
+  defaults and are neither serialized nor hashed. Do not add a per-fork type or an enum
+  over forks; put a new fork difference in the layouts.
+- **Decoding picks the fork from the first SSZ offset** (the fixed part's length):
+  `HEZE_REQUESTS_FIXED_LENGTH`, `GLOAS_BODY_FIXED_LENGTH`, `HEZE_STATE_FIXED_LENGTH`.
+  A field added to either fork's fixed part moves these constants; the `ssz_static`
+  vectors of both forks catch a wrong one.
+- **Fork differences sit beside the Gloas line they change**, switched on
+  `state.is_heze()` and marked as the specification marks them. There is no `heze` module
+  tree; `verity_chain::beacon::pq_registration` is the one new file.
+- **`process_block` and the envelope check require the block's and the envelope's fork to
+  be the state's.** A client with a type per fork gets that from decoding; here it is an
+  explicit `ensure!`. Do not remove it as redundant.
+- **`process_slots` performs `upgrade_to_heze`** at the first slot of `HEZE_FORK_EPOCH`
+  (`ChainConfig::heze_fork_epoch`, `u64::MAX` when the network config names no
+  `HEZE_FORK_VERSION`). The first Heze block after a full Gloas parent is checked against
+  the root of the *Gloas* `ExecutionRequests`.
+- **A response chunk is typed by its own slot's fork digest** (`ForkDigests`), not the
+  node's current one. **Gossip topics do not move at the fork**: a node running across it
+  must be restarted to hear gossip again.
+- **Run the vectors for both forks**: `VERITY_CONSENSUS_SPEC_FORK=heze` selects the Heze
+  ones, unset is Gloas. Same release, same pin, same harnesses, not in CI.
+- **Untested beside another client.** The Engine API calls are the Gloas ones with request
+  types 0x05 and 0x06 added; whether an execution client wants a new method version at
+  the fork must be read from its source when a devnet is set up.
+
 ## Devnet interop (2026-09-11)
 
 Verity is started by [lean-quickstart](https://github.com/blockblaz/lean-quickstart) exactly as

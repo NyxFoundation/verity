@@ -35,6 +35,7 @@ use verity_types::beacon::{
 use verity_types::{Bytes32, Slot};
 
 use super::chain::{ChainHandle, Gossip};
+use super::config::ForkDigests;
 
 /// Slots asked for in one request. Half the protocol maximum: a batch is two requests
 /// (blocks, then envelopes), and a smaller one keeps a slow peer inside the response timeout.
@@ -121,7 +122,7 @@ pub async fn sync(
     handle: &BeaconHandle,
     chain: &ChainHandle,
     peer: PeerId,
-    fork_digest: ForkDigest,
+    fork_digests: &ForkDigests,
     to_slot: Slot,
 ) -> Result<SyncReport, SyncError> {
     let mut report = SyncReport::default();
@@ -133,13 +134,13 @@ pub async fn sync(
         let blocks: Vec<SignedBeaconBlock> = fetch(
             handle,
             peer,
-            fork_digest,
+            fork_digests,
             Request::BlocksByRange(BlocksByRangeRequest {
                 start_slot: Slot(start),
                 count,
                 step: 1,
             }),
-            "Gloas block",
+            "block",
         )
         .await?;
         // An empty range has no envelopes to ask for.
@@ -149,7 +150,7 @@ pub async fn sync(
             fetch(
                 handle,
                 peer,
-                fork_digest,
+                fork_digests,
                 Request::EnvelopesByRange(EnvelopesByRangeRequest {
                     start_slot: Slot(start),
                     count,
@@ -173,7 +174,7 @@ pub async fn sync(
                 count,
                 columns: chain.custody().to_vec().try_into().unwrap_or_default(),
             });
-            for sidecar in columns(handle, peer, fork_digest, request).await {
+            for sidecar in columns(handle, peer, fork_digests, request).await {
                 sidecars
                     .entry(sidecar.beacon_block_root)
                     .or_default()
@@ -229,18 +230,10 @@ pub async fn sync(
 async fn columns(
     handle: &BeaconHandle,
     peer: PeerId,
-    fork_digest: ForkDigest,
+    fork_digests: &ForkDigests,
     request: Request,
 ) -> Vec<DataColumnSidecar> {
-    match fetch(
-        handle,
-        peer,
-        fork_digest,
-        request,
-        "Gloas data column sidecar",
-    )
-    .await
-    {
+    match fetch(handle, peer, fork_digests, request, "data column sidecar").await {
         Ok(sidecars) => sidecars,
         Err(error) => {
             tracing::debug!(%peer, %error, "no columns from the peer");
@@ -256,7 +249,7 @@ pub async fn fetch_columns(
     handle: &BeaconHandle,
     chain: &ChainHandle,
     peer: PeerId,
-    fork_digest: ForkDigest,
+    fork_digests: &ForkDigests,
     block_root: Bytes32,
     missing: Vec<u64>,
 ) -> u64 {
@@ -266,7 +259,7 @@ pub async fn fetch_columns(
     };
     let request = Request::ColumnsByRoot(vec![identifier].try_into().unwrap_or_default());
     let mut kept = 0;
-    for sidecar in columns(handle, peer, fork_digest, request).await {
+    for sidecar in columns(handle, peer, fork_digests, request).await {
         if chain.submit(Gossip::Column(sidecar, None)).await.is_ok() {
             kept += 1;
         }
@@ -278,7 +271,7 @@ pub async fn fetch_columns(
 async fn fetch<T: SszDecode>(
     handle: &BeaconHandle,
     peer: PeerId,
-    fork_digest: ForkDigest,
+    fork_digests: &ForkDigests,
     request: Request,
     what: &'static str,
 ) -> Result<Vec<T>, SyncError> {
@@ -294,16 +287,18 @@ async fn fetch<T: SszDecode>(
     };
     chunks
         .iter()
-        .map(|chunk| decode_chunk(chunk, fork_digest, what))
+        .map(|chunk| decode_chunk(chunk, fork_digests, what))
         .collect()
 }
 
+/// A chunk's container. Its context must name a fork of this network; which one it is
+/// the container says itself (`verity_types::beacon`'s layouts).
 fn decode_chunk<T: SszDecode>(
     chunk: &Chunk,
-    fork_digest: ForkDigest,
+    fork_digests: &ForkDigests,
     what: &'static str,
 ) -> Result<T, SyncError> {
-    if chunk.fork_digest != fork_digest {
+    if !fork_digests.knows(chunk.fork_digest) {
         return Err(SyncError::ForeignFork {
             fork_digest: chunk.fork_digest,
         });
@@ -320,6 +315,10 @@ mod tests {
 
     const DIGEST: ForkDigest = [0x25, 0x4f, 0xa0, 0xbf];
 
+    fn digests() -> ForkDigests {
+        ForkDigests::of([(0, DIGEST), (8, [9; 4])])
+    }
+
     #[test]
     fn should_refuse_a_chunk_typed_by_another_fork() {
         let chunk = Chunk {
@@ -327,7 +326,7 @@ mod tests {
             payload: Vec::new(),
         };
         assert_eq!(
-            decode_chunk::<SignedBeaconBlock>(&chunk, DIGEST, "Gloas block"),
+            decode_chunk::<SignedBeaconBlock>(&chunk, &digests(), "block"),
             Err(SyncError::ForeignFork {
                 fork_digest: [0, 0, 0, 1]
             })
@@ -341,9 +340,9 @@ mod tests {
             payload: vec![1, 2, 3],
         };
         assert_eq!(
-            decode_chunk::<SignedBeaconBlock>(&chunk, DIGEST, "Gloas block"),
+            decode_chunk::<SignedBeaconBlock>(&chunk, &digests(), "block"),
             Err(SyncError::Undecodable {
-                what: "Gloas block",
+                what: "block",
                 bytes: 3
             })
         );

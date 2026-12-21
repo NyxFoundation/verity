@@ -21,6 +21,8 @@ fn vector<T: Clone, V: TryFrom<Vec<T>>>(value: T, length: usize) -> V {
 
 fn requests() -> ExecutionRequests {
     ExecutionRequests {
+        validator_pq_registrations: None,
+        builder_pq_registrations: None,
         deposits: ProgressiveList::new(),
         withdrawals: Default::default(),
         consolidations: Default::default(),
@@ -53,6 +55,8 @@ fn state(slot: u64) -> BeaconState {
         aggregate_pubkey: [0u8; 48],
     };
     BeaconState {
+        validator_pq_registrations: None,
+        builder_pq_registrations: None,
         genesis_time: 0,
         genesis_validators_root: [0u8; 32],
         slot: Slot(slot),
