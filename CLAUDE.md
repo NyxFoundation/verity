@@ -216,7 +216,8 @@ extending this. Facts that break interop silently when wrong:
   `crates/verity-chain/consensus-spec-tests.sha256`. Run with
   `VERITY_CONSENSUS_SPEC_TESTS=<extracted dir> cargo test --release -p verity-chain
   -p verity-crypto -p verity-p2p` (the `gloas_spec_*` tests; they skip without the
-  variable, and CI's `consensus-spec` job sets it). `fork`, `transition` and
+  variable). **They are not in CI — owner decision 2026-12-21**: run them locally on the
+  branch that carries the change, as Kani is. `fork`, `transition` and
   `light_client` are not run — no pre-Gloas container, no light client — and the
   harnesses fail on any handler nobody names. Gossip validation is compared as
   forward-or-not, and 50 of its 270 cases are pinned in `KNOWN_DIFFERENCES`

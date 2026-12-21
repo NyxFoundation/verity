@@ -358,8 +358,9 @@ The specification's own vectors are replayed too: release `v1.7.0-beta.5` of
 `ethereum/consensus-specs`, assets `mainnet.tar.gz` and `general.tar.gz`, sha256-pinned in
 `crates/verity-chain/consensus-spec-tests.sha256` and bumped by hand with the
 specification revision. `VERITY_CONSENSUS_SPEC_TESTS` names the directory both were
-extracted into (the one holding `tests/`); without it every harness skips. CI's
-`consensus-spec` job runs them in release mode.
+extracted into (the one holding `tests/`); without it every harness skips. They are run
+locally, in release mode, and not in CI (owner decision 2026-12-21): the archive is a
+gigabyte and the run takes several minutes.
 
 ```bash
 VERITY_CONSENSUS_SPEC_TESTS=<dir> cargo test --release \
