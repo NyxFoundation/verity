@@ -53,7 +53,7 @@ use super::validator::{
     attestation_subnet, is_aggregator, is_sync_committee_aggregator, proposer_at, single_vote,
     sync_committee_at, verify_contribution,
 };
-use super::{Bls, ChainConfig, Invalid, Store, ensure, process_slots};
+use super::{Bls, ChainConfig, Invalid, Store, aggregation, ensure, process_slots, xmss};
 
 /// The message, or one that supersedes it, was already seen: nothing is wrong with it.
 pub const SEEN: Invalid = Invalid("already seen");
@@ -181,6 +181,49 @@ pub fn on_aggregate_and_proof(
         return Err(SEEN);
     }
 
+    // [Modified in PQ:EIP8530] The aggregator is one of the committee's aggregation
+    // committee and signs with leanXMSS, and a STARK proves the voters' signatures.
+    if store.target_state(config, bls, data)?.is_pq() {
+        let state = store.target_state(config, bls, data)?;
+        let committees = Committees::new(config, state, data.target.epoch);
+        ensure!(
+            aggregation::aggregation_committee(state, data.slot, committee_index)?
+                .iter()
+                .any(|member| member.0 == aggregator),
+            "the validator is not one of the committee's aggregators"
+        );
+        let pubkey = helpers::validator(state, aggregator)?.pubkey;
+        ensure!(
+            xmss::verify(
+                bls,
+                state,
+                &pubkey,
+                &Signing::of(state).root(
+                    helpers::DOMAIN_AGGREGATE_AND_PROOF,
+                    data.target.epoch,
+                    message
+                ),
+                &signed.signature,
+                signed.xmss_signature.as_ref()
+            ),
+            "the aggregator's signature is invalid"
+        );
+        ensure!(
+            message.proof.as_ref().is_some_and(|proof| {
+                bls.stark_verify_aggregates(
+                    &xmss::attestation_statements(state, &committees, aggregate),
+                    proof,
+                )
+            }),
+            "the aggregate's proof is invalid"
+        );
+        store.on_attestation(config, bls, aggregate)?;
+        pool.insert_aggregate(aggregate, committee_index);
+        payload_vote_is_judged(store, data.index, &data.beacon_block_root)?;
+        seen.aggregators.insert((data.target.epoch, aggregator));
+        return Ok(());
+    }
+
     // The votes: placed in the store, for the current or previous epoch, of a committee
     // that exists with bits of its length, at least one voter, and a valid signature.
     store.on_attestation(config, bls, aggregate)?;
@@ -188,7 +231,7 @@ pub fn on_aggregate_and_proof(
 
     // The aggregator: selected, of the committee, and the signer of both proofs.
     let state = store.target_state(config, bls, data)?;
-    let committees = Committees::new(state, data.target.epoch);
+    let committees = Committees::new(config, state, data.target.epoch);
     let committee = committees.committee(data.slot, committee_index);
     ensure!(
         is_aggregator(committee.len(), &message.selection_proof),
@@ -251,13 +294,19 @@ pub fn on_single_attestation(
         return Err(SEEN);
     }
     let state = store.target_state(config, bls, data)?;
-    let committees = Committees::new(state, data.target.epoch);
+    let committees = Committees::new(config, state, data.target.epoch);
     ensure!(
         single.committee_index < committees.per_slot,
         "the attestation names a committee that does not exist"
     );
     ensure!(
-        subnet == attestation_subnet(committees.per_slot, data.slot, single.committee_index),
+        subnet
+            == attestation_subnet(
+                state,
+                committees.per_slot,
+                data.slot,
+                single.committee_index
+            ),
         "the attestation is on the wrong subnet"
     );
     let committee = committees.committee(data.slot, single.committee_index);
@@ -272,9 +321,30 @@ pub fn on_single_attestation(
         committee_len: committee.len(),
         subnet,
     };
+    // [Modified in PQ:EIP8530] The vote's own leanXMSS signature is checked here: the
+    // attestation it becomes carries none, and `on_attestation` checks none.
+    if state.is_pq() {
+        let pubkey = helpers::validator(state, attester)?.pubkey;
+        let signing_root =
+            Signing::of(state).root(helpers::DOMAIN_BEACON_ATTESTER, data.target.epoch, data);
+        ensure!(
+            xmss::verify(
+                bls,
+                state,
+                &pubkey,
+                &signing_root,
+                &single.signature,
+                single.xmss_signature.as_ref()
+            ),
+            "the attestation's signature is invalid"
+        );
+    }
     let attestation = single_vote(&duty, *data, single.signature);
     store.on_attestation(config, bls, &attestation)?;
-    pool.insert_attestation(bls, attestation);
+    match &single.xmss_signature {
+        Some(signature) => pool.insert_vote(attestation, position, signature.clone()),
+        None => pool.insert_attestation(bls, attestation),
+    }
     payload_vote_is_judged(store, data.index, &data.beacon_block_root)?;
     seen.attesters.insert(key);
     Ok(())
@@ -577,10 +647,13 @@ pub fn on_proposer_preferences(
     );
     let pubkey = helpers::validator(state, preferences.validator_index.0)?.pubkey;
     ensure!(
-        bls.verify(
+        xmss::verify(
+            bls,
+            state,
             &pubkey,
             &Signing::of(state).root(helpers::DOMAIN_PROPOSER_PREFERENCES, epoch, preferences),
-            &signed.signature
+            &signed.signature,
+            signed.xmss_signature.as_ref()
         ),
         "the preferences' signature is invalid"
     );
@@ -751,10 +824,13 @@ pub fn on_bid(
         helpers::current_epoch(&state),
     );
     ensure!(
-        bls.verify(
+        xmss::verify(
+            bls,
+            &state,
             &builder.pubkey,
             &helpers::signing_root(bid, domain),
-            &signed.signature
+            &signed.signature,
+            signed.xmss_signature.as_ref()
         ),
         "the bid's signature is invalid"
     );

@@ -166,6 +166,7 @@ fn replay(case: &Path) -> Result<(), String> {
                 message.validator_index.0,
                 &message.data,
                 &message.signature,
+                message.xmss_signature.as_ref(),
             );
             expect(step, "payload attestation", outcome)
         } else if let Some(name) = file("attester_slashing") {

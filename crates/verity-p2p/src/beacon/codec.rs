@@ -42,7 +42,7 @@ const fn max_request_len(protocol: Protocol) -> usize {
     match protocol {
         Protocol::Status => STATUS_LEN,
         Protocol::Goodbye | Protocol::Ping => UINT64_LEN,
-        Protocol::MetaData => 0,
+        Protocol::MetaData | Protocol::MetaDataV4 => 0,
         Protocol::BlocksByRange => 24,
         Protocol::EnvelopesByRange => 16,
         Protocol::BlocksByRoot | Protocol::EnvelopesByRoot => 32 * MAX_REQUEST_ROOTS,
@@ -78,7 +78,7 @@ impl request_response::Codec for Codec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        if matches!(protocol, Protocol::MetaData) {
+        if matches!(protocol, Protocol::MetaData | Protocol::MetaDataV4) {
             return Ok(Request::MetaData);
         }
         let payload = read_chunk_payload(io, max_request_len(*protocol)).await?;
@@ -86,7 +86,7 @@ impl request_response::Codec for Codec {
             Protocol::Status => Ok(Request::Status(decode_ssz(&payload)?)),
             Protocol::Goodbye => Ok(Request::Goodbye(decode_ssz(&payload)?)),
             Protocol::Ping => Ok(Request::Ping(decode_ssz(&payload)?)),
-            Protocol::MetaData => Ok(Request::MetaData),
+            Protocol::MetaData | Protocol::MetaDataV4 => Ok(Request::MetaData),
             Protocol::BlocksByRange => Ok(Request::BlocksByRange(decode_ssz(&payload)?)),
             Protocol::BlocksByRoot => Ok(Request::BlocksByRoot(decode_ssz(&payload)?)),
             Protocol::EnvelopesByRange => Ok(Request::EnvelopesByRange(decode_ssz(&payload)?)),
@@ -113,6 +113,15 @@ impl request_response::Codec for Codec {
                 Ok(payload) => Ok(Response::MetaData(decode_ssz(&payload)?)),
                 Err(error) => Ok(error),
             },
+            // Version 4 is version 3 without its `syncnets` byte.
+            Protocol::MetaDataV4 => match read_single(io, METADATA_LEN - 1).await? {
+                Ok(mut payload) if payload.len() == METADATA_LEN - 1 => {
+                    payload.insert(16, 0);
+                    Ok(Response::MetaData(decode_ssz(&payload)?))
+                }
+                Ok(_) => Err(io::Error::other("metadata of the wrong length")),
+                Err(error) => Ok(error),
+            },
             Protocol::Goodbye => Ok(Response::None),
             Protocol::BlocksByRange
             | Protocol::BlocksByRoot
@@ -132,7 +141,10 @@ impl request_response::Codec for Codec {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        if request.protocol() != *protocol {
+        // A `MetaData` request is the same empty request in either version.
+        let either_metadata = matches!(request, Request::MetaData)
+            && matches!(protocol, Protocol::MetaData | Protocol::MetaDataV4);
+        if request.protocol() != *protocol && !either_metadata {
             return Err(io::Error::other("request variant does not match protocol"));
         }
         let ssz = match &request {
@@ -239,6 +251,11 @@ fn encode_response(protocol: Protocol, response: &Response) -> io::Result<Vec<u8
         (Protocol::Status, Response::Status(status)) => single(status.to_ssz()),
         (Protocol::Ping, Response::Pong(seq_number)) => single(seq_number.to_ssz()),
         (Protocol::MetaData, Response::MetaData(metadata)) => single(metadata.to_ssz()),
+        (Protocol::MetaDataV4, Response::MetaData(metadata)) => {
+            let mut ssz = metadata.to_ssz();
+            ssz.remove(16);
+            single(ssz)
+        }
         (Protocol::Goodbye, Response::None) => Ok(Vec::new()),
         (
             Protocol::BlocksByRange
@@ -273,6 +290,7 @@ fn encode_response(protocol: Protocol, response: &Response) -> io::Result<Vec<u8
             | Protocol::Goodbye
             | Protocol::Ping
             | Protocol::MetaData
+            | Protocol::MetaDataV4
             | Protocol::BlocksByRange
             | Protocol::BlocksByRoot
             | Protocol::EnvelopesByRange

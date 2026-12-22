@@ -82,6 +82,7 @@ fn should_match_the_spec_when_an_attestation_is_processed() {
             .and_then(uint)
             .expect("parent_slot");
         block::process_attestation(
+            &config(case),
             &Blst::of(case),
             state,
             attestation,
@@ -313,7 +314,9 @@ const EPOCH_STEPS: &[(&str, EpochStep)] = &[
     ("proposer_lookahead", |_, state| {
         epoch::process_proposer_lookahead(state)
     }),
-    ("ptc_window", |_, state| epoch::process_ptc_window(state)),
+    ("ptc_window", |case, state| {
+        epoch::process_ptc_window(&config(case), state)
+    }),
     ("randao_mixes_reset", |_, state| {
         epoch::process_randao_mixes_reset(state);
         Ok(())

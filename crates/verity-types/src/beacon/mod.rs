@@ -39,6 +39,8 @@ pub mod misc;
 pub mod operations;
 pub mod preset;
 pub mod state;
+pub mod vrf;
+pub mod xmss;
 
 pub use block::{
     Attestations, AttesterSlashings, BeaconBlock, BeaconBlockBody, BlsToExecutionChanges, Deposits,
@@ -61,8 +63,14 @@ pub use execution::{
     ValidatorPqRegistrationRequest, ValidatorPqRegistrationRequests, Withdrawal, WithdrawalRequest,
     WithdrawalRequests, Withdrawals,
 };
+pub use execution::{
+    BuilderPreregistration, BuilderPreregistrationRequest, ValidatorPreregistration,
+    ValidatorPreregistrationRequest, VoluntaryExitRequest,
+};
 pub use fork::{BlobParameters, ForkData, compute_fork_data_root, compute_fork_digest};
+pub use layout::Pq;
 pub use limit::Limited;
+pub use misc::{AggregationCommittee, AggregationCommitteeWindow, AggregationCommittees};
 pub use misc::{
     BeaconBlockHeader, Checkpoint, ContributionAndProof, Epoch, Eth1Data, Fork, HistoricalSummary,
     PendingConsolidation, PendingDeposit, PendingPartialWithdrawal, SignedBeaconBlockHeader,
@@ -76,6 +84,8 @@ pub use operations::{
     SingleAttestation, VoluntaryExit,
 };
 pub use state::{BeaconState, BuilderPqRegistration, ValidatorPqRegistration};
+pub use vrf::{VrfProof, VrfRoot};
+pub use xmss::{AttestationProof, XmssPubkey, XmssSignature};
 
 /// A BLS12-381 public key, compressed.
 pub type BlsPubkey = [u8; 48];

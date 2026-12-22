@@ -82,6 +82,14 @@ backend = { git = "https://github.com/leanEthereum/leanVM", rev = "e2592df4e30fd
 leansig_wrapper = { git = "https://github.com/leanEthereum/leanVM", rev = "e2592df4e30fdddbbf8ae26a333116c68cec7026", version = "0.1.0" }
 rec_aggregation = { git = "https://github.com/leanEthereum/leanVM", rev = "e2592df4e30fdddbbf8ae26a333116c68cec7026", version = "0.1.0" }
 
+# The beacon chain's leanXMSS (`docs/design/xmss.md`): leanXMSS signatures, the VRF
+# tree and their aggregation, through leanVM's own Rust binding. A second revision of the
+# same repository beside the lean client's, and deliberately so: the beacon specification
+# fixes its sizes to this binding release (a 2264-byte signature), the lean devnets to the
+# revision above, and the two share no type. This revision has no git dependency of its own,
+# so it brings neither leanSig nor Plonky3 with it.
+lean-vm = { package = "lean-pq", git = "https://github.com/leanEthereum/leanVM", rev = "8b49ee6b722003675d0eaeeb6ff005c05075c0e9", version = "0.24.0" }
+
 # --- BLS (beacon chain) ---------------------------------------------------------------------
 # The beacon chain's signature scheme, for the Gloas node (`docs/design/gloas-interop.md`).
 # supranational's `blst` is what every production beacon client verifies with; it is C and

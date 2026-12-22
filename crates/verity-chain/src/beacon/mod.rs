@@ -54,6 +54,7 @@
 //!   That is exact and fits a devnet; a mainnet-sized registry needs tree caching and
 //!   structural sharing, which arrive with the storage port.
 
+pub mod aggregation;
 pub mod block;
 pub mod block_hash;
 pub mod config;
@@ -63,13 +64,20 @@ pub mod fork_choice;
 pub mod gossip;
 pub mod helpers;
 pub mod pq_registration;
+pub mod preregistration;
 pub mod validator;
+pub mod vrf;
+pub mod xmss;
 
 use libssz_merkle::{HashTreeRoot, Sha2Hasher};
-use libssz_types::{ProgressiveList, SszList};
-use verity_types::Slot;
+use libssz_types::{ProgressiveList, SszList, SszVector};
+use verity_types::beacon::preset::PTC_SIZE_PQ;
+use verity_types::{Slot, ValidatorIndex};
+
+use helpers::Edit as _;
 use verity_types::beacon::{
-    BeaconState, BlsPubkey, BlsSignature, Eth1Data, Fork, SignedBeaconBlock,
+    AggregationCommittees, BeaconState, BlsPubkey, BlsSignature, BuilderPendingPayment, Eth1Data,
+    Fork, SignedBeaconBlock, SyncCommittee, XmssPubkey, XmssSignature,
 };
 
 pub use config::ChainConfig;
@@ -100,9 +108,41 @@ macro_rules! ensure {
 }
 pub(crate) use ensure;
 
-/// The BLS operations the transition asks for. Malformed input is `false` / `None`, never
-/// an error: that is what the specification's `bls` functions return for it.
+/// The signature operations the transition asks for: BLS, and from the PQ fork on
+/// leanXMSS and the STARK over its signatures. Malformed input is `false` / `None`, never
+/// an error: that is what the specification's `bls`, `xmss` and `stark` functions return
+/// for it. The PQ operations default to refusing, which is right for a caller that will
+/// never meet a PQ state.
 pub trait Bls {
+    /// `xmss_verify`.
+    fn xmss_verify(
+        &self,
+        _pubkey: &XmssPubkey,
+        _message: &[u8; 40],
+        _signature: &XmssSignature,
+    ) -> bool {
+        false
+    }
+    /// `stark_verify_aggregates`.
+    fn stark_verify_aggregates(
+        &self,
+        _statements: &[xmss::XmssAggregateStatement],
+        _proof: &[u8],
+    ) -> bool {
+        false
+    }
+    /// `stark_prove_aggregates`: a proof of `signatures`, which holds the signatures for
+    /// each of `statements` in order, and within a statement in the order of its public
+    /// keys. The transition never calls it; a proposer does, for the attestations its
+    /// block carries. `None` when no prover is at hand.
+    fn stark_prove_aggregates(
+        &self,
+        _statements: &[xmss::XmssAggregateStatement],
+        _signatures: &[Vec<XmssSignature>],
+    ) -> Option<Vec<u8>> {
+        None
+    }
+
     /// `bls.Verify`.
     fn verify(&self, pubkey: &BlsPubkey, message: &[u8; 32], signature: &BlsSignature) -> bool;
     /// `bls.FastAggregateVerify`.
@@ -146,6 +186,12 @@ pub fn process_slots(
             && !state.is_heze()
         {
             upgrade_to_heze(config, state);
+        }
+        if state.slot.0.is_multiple_of(helpers::SLOTS_PER_EPOCH)
+            && helpers::current_epoch(state) == config.pq_fork_epoch
+            && !state.is_pq()
+        {
+            upgrade_to_pq(config, state)?;
         }
     }
     Ok(())
@@ -196,7 +242,14 @@ pub fn state_transition(
     );
     let root = helpers::signing_root(block, domain);
     ensure!(
-        bls.verify(&proposer.pubkey, &root, &signed_block.signature),
+        xmss::verify(
+            bls,
+            state,
+            &proposer.pubkey,
+            &root,
+            &signed_block.signature,
+            signed_block.xmss_signature.as_ref()
+        ),
         "the proposer's block signature is invalid"
     );
 
@@ -204,6 +257,173 @@ pub fn state_transition(
     ensure!(
         block.state_root == state.hash_tree_root(&Sha2Hasher),
         "the block's state root is not the post-state's"
+    );
+    Ok(())
+}
+
+/// `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`.
+pub const UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY: u64 = 1 << 14;
+
+/// `upgrade_to_pq`: the irregular state change at the first slot of `PQ_FORK_EPOCH`.
+///
+/// Every validator and builder gets an XMSS key: the one it registered in Heze, or one
+/// derived from its BLS key — which nobody can sign with, so it is exited. A registration
+/// of such a derived key is ignored, or two validators could share a key. The sync
+/// committees and the registrations leave the state, the PTCs keep their first
+/// `PTC_SIZE_PQ` members, and the aggregation committees arrive; their presence is what
+/// makes the state a PQ one from here on.
+pub fn upgrade_to_pq(config: &ChainConfig, state: &mut BeaconState) -> Result<(), Invalid> {
+    let epoch = helpers::current_epoch(state);
+
+    // `get_validator_pq_registrations`, `get_builder_pq_registrations`.
+    let legacy_validators: Vec<BlsPubkey> = state
+        .validators
+        .iter()
+        .map(|validator| xmss::legacy_pubkey(&validator.pubkey))
+        .collect();
+    let legacy_builders: Vec<BlsPubkey> = state
+        .builders
+        .iter()
+        .map(|builder| xmss::legacy_pubkey(&builder.pubkey))
+        .collect();
+    let key_of = |pq_data: &[u8]| {
+        let mut key = [0; 48];
+        key[8..].copy_from_slice(&pq_data[..40]);
+        key
+    };
+    let validator_registrations: Vec<_> = state
+        .validator_pq_registrations
+        .take()
+        .map(ProgressiveList::into_inner)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|registration| !legacy_validators.contains(&key_of(&registration.pq_data)))
+        .collect();
+    let builder_registrations: Vec<_> = state
+        .builder_pq_registrations
+        .take()
+        .map(ProgressiveList::into_inner)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|registration| !legacy_builders.contains(&key_of(&registration.pq_data)))
+        .collect();
+    let registered_builder = |pubkey: &BlsPubkey| {
+        builder_registrations
+            .iter()
+            .find(|registration| registration.builder_pubkey == *pubkey)
+    };
+
+    // `compute_builder_pending_withdrawals`, `compute_builder_pending_payments`: what an
+    // unregistered builder is owed is settled now, if it reached the quorum.
+    let quorum = epoch::builder_payment_quorum_threshold(state);
+    let mut payments = state.builder_pending_payments.to_vec();
+    for payment in &mut payments {
+        if payment.withdrawal.amount == 0 {
+            continue;
+        }
+        let builder = state
+            .builders
+            .get(helpers::at(payment.withdrawal.builder_index))
+            .ok_or(Invalid("a pending payment names a builder out of range"))?;
+        if registered_builder(&builder.pubkey).is_none() {
+            if payment.weight >= quorum {
+                state.builder_pending_withdrawals.push(payment.withdrawal);
+            }
+            *payment = BuilderPendingPayment::default();
+        }
+    }
+    state.builder_pending_payments = SszVector::try_from(payments)
+        .map_err(|_| Invalid("the builder pending payments have the wrong size"))?;
+
+    // `compute_validators`, and `compute_pending_deposits` for the keys it replaces.
+    let old_pubkeys: Vec<BlsPubkey> = state
+        .validators
+        .iter()
+        .map(|validator| validator.pubkey)
+        .collect();
+    state.validators.edit(|validators| {
+        for (index, validator) in validators.iter_mut().enumerate() {
+            let registration = validator_registrations
+                .iter()
+                .find(|registration| registration.validator_index.0 == index as u64);
+            if let Some(registration) = registration {
+                validator.pubkey = key_of(&registration.pq_data);
+                validator
+                    .vrf_root
+                    .copy_from_slice(&registration.pq_data[40..]);
+            } else {
+                validator.vrf_root = vrf::legacy_vrf_root(&validator.pubkey);
+                validator.pubkey = xmss::legacy_pubkey(&validator.pubkey);
+                validator.exit_epoch = validator.exit_epoch.min(epoch);
+                if !validator.slashed {
+                    validator.withdrawable_epoch = validator
+                        .withdrawable_epoch
+                        .min(epoch + UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY);
+                }
+            }
+        }
+    });
+    let new_pubkeys: Vec<BlsPubkey> = state
+        .validators
+        .iter()
+        .map(|validator| validator.pubkey)
+        .collect();
+    state.pending_deposits.edit(|deposits| {
+        for deposit in deposits {
+            if let Some(index) = old_pubkeys.iter().position(|key| *key == deposit.pubkey) {
+                deposit.pubkey = new_pubkeys[index];
+            }
+        }
+    });
+
+    // `compute_builders`.
+    state.builders.edit(|builders| {
+        for builder in builders {
+            if let Some(registration) = registered_builder(&builder.pubkey) {
+                builder.pubkey = key_of(&registration.pq_data);
+            } else {
+                builder.pubkey = xmss::legacy_pubkey(&builder.pubkey);
+                builder.withdrawable_epoch = builder.withdrawable_epoch.min(epoch);
+            }
+        }
+    });
+
+    state.fork = Fork {
+        previous_version: state.fork.current_version,
+        current_version: config.pq_fork_version,
+        epoch,
+    };
+    state.current_sync_committee = SyncCommittee::empty();
+    state.next_sync_committee = SyncCommittee::empty();
+    // Each PTC keeps its first `PTC_SIZE_PQ` members, which are the ones `compute_ptc`
+    // selects for the smaller committee; the rest of the container's vector is unused.
+    state.ptc_window.edit(|window| {
+        for ptc in window {
+            ptc.edit(|members| members[PTC_SIZE_PQ..].fill(ValidatorIndex(0)));
+        }
+    });
+    state.validator_preregistrations = Some(ProgressiveList::new());
+    state.builder_preregistrations = Some(ProgressiveList::new());
+
+    // `initialize_aggregation_committee_window`: an empty previous epoch, then the
+    // current epoch and the lookahead. The committees are PQ's, so the state must
+    // already say it is a PQ one when they are counted.
+    let empty: Vec<AggregationCommittees> =
+        vec![
+            ProgressiveList::new();
+            helpers::at(helpers::SLOTS_PER_EPOCH * (helpers::MIN_SEED_LOOKAHEAD + 2))
+        ];
+    state.aggregation_committee_window = SszVector::try_from(empty).ok();
+    let mut window: Vec<AggregationCommittees> =
+        vec![ProgressiveList::new(); helpers::at(helpers::SLOTS_PER_EPOCH)];
+    for epoch in epoch..=epoch + helpers::MIN_SEED_LOOKAHEAD {
+        window.extend(aggregation::epoch_aggregation_committees(
+            config, state, epoch,
+        )?);
+    }
+    state.aggregation_committee_window = Some(
+        SszVector::try_from(window)
+            .map_err(|_| Invalid("the aggregation committee window has the wrong size"))?,
     );
     Ok(())
 }

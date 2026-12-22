@@ -15,7 +15,7 @@ use super::helpers::{
     SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, TIMELY_HEAD_FLAG_INDEX, TIMELY_TARGET_FLAG_INDEX,
     WEIGHT_DENOMINATOR, at,
 };
-use super::{Bls, ChainConfig, Invalid, ensure};
+use super::{Bls, ChainConfig, Invalid, aggregation, ensure, preregistration, vrf, xmss};
 
 /// `process_slot`.
 pub fn process_slot(state: &mut BeaconState) {
@@ -61,9 +61,17 @@ pub fn process_epoch(
     process_randao_mixes_reset(state);
     process_historical_summaries_update(state)?;
     process_participation_flag_updates(state);
-    process_sync_committee_updates(bls, state)?;
+    // [Modified in PQ:EIP8390] `process_sync_committee_updates` is removed.
+    if !state.is_pq() {
+        process_sync_committee_updates(bls, state)?;
+    }
     process_proposer_lookahead(state)?;
-    process_ptc_window(state)
+    process_ptc_window(config, state)?;
+    // [New in PQ:EIP8530]
+    aggregation::process_aggregation_committee_window(config, state)?;
+    // [New in PQ:EIP8205]
+    preregistration::process_preregistration_expiry(state);
+    Ok(())
 }
 
 /// Which validators `get_unslashed_participating_indices` holds, as a membership table.
@@ -396,7 +404,10 @@ fn apply_pending_deposit(
     state: &mut BeaconState,
     deposit: &PendingDeposit,
 ) -> Result<(), Invalid> {
-    if let Some(index) = helpers::validator_index(state, &deposit.pubkey) {
+    // [Modified in PQ:EIP8530] The key the deposit is for: a BLS key names the XMSS key
+    // derived from it.
+    let pubkey = xmss::deposit_key(state, &deposit.pubkey);
+    if let Some(index) = helpers::validator_index(state, &pubkey) {
         return helpers::increase_balance(state, index, deposit.amount);
     }
     // [New in Heze:EIP8365] No new validator with BLS withdrawal credentials: the deposit
@@ -404,20 +415,28 @@ fn apply_pending_deposit(
     if state.is_heze() && deposit.withdrawal_credentials[0] == helpers::BLS_WITHDRAWAL_PREFIX {
         return Ok(());
     }
-    if !is_valid_deposit_signature(
-        config,
-        bls,
-        helpers::DOMAIN_DEPOSIT,
-        &deposit.pubkey,
-        &deposit.withdrawal_credentials,
-        deposit.amount,
-        &deposit.signature,
-    ) {
+    // [Modified in PQ:EIP8530] A deposit carries no signature, so none is verified.
+    if !state.is_pq()
+        && !is_valid_deposit_signature(
+            config,
+            bls,
+            helpers::DOMAIN_DEPOSIT,
+            &deposit.pubkey,
+            &deposit.withdrawal_credentials,
+            deposit.amount,
+            &deposit.signature,
+        )
+    {
         return Ok(());
     }
     // `add_validator_to_registry` with `get_validator_from_deposit`.
     let mut validator = Validator {
-        pubkey: deposit.pubkey,
+        pubkey,
+        vrf_root: if state.is_pq() {
+            vrf::deposit_vrf_root(deposit)
+        } else {
+            [0; 40]
+        },
         withdrawal_credentials: deposit.withdrawal_credentials,
         effective_balance: 0,
         slashed: false,
@@ -428,6 +447,13 @@ fn apply_pending_deposit(
     };
     validator.effective_balance = (deposit.amount - deposit.amount % EFFECTIVE_BALANCE_INCREMENT)
         .min(helpers::max_effective_balance(&validator));
+    // [New in PQ:EIP8530] Nobody can sign for the key derived from a BLS key: its
+    // validator is exited at once, without consuming churn, and the deposit refunded.
+    if state.is_pq() && pubkey != deposit.pubkey {
+        let epoch = helpers::current_epoch(state);
+        validator.exit_epoch = epoch;
+        validator.withdrawable_epoch = epoch + config.min_validator_withdrawability_delay;
+    }
     state.validators.push(validator);
     state.balances.push(deposit.amount);
     state.previous_epoch_participation.push(0);
@@ -460,14 +486,15 @@ pub fn process_pending_deposits(
         {
             break;
         }
-        let (exited, withdrawn) = helpers::validator_index(state, &deposit.pubkey)
-            .and_then(|index| state.validators.get(at(index)))
-            .map_or((false, false), |validator| {
-                (
-                    validator.exit_epoch < FAR_FUTURE_EPOCH,
-                    validator.withdrawable_epoch < next_epoch,
-                )
-            });
+        let (exited, withdrawn) =
+            helpers::validator_index(state, &xmss::deposit_key(state, &deposit.pubkey))
+                .and_then(|index| state.validators.get(at(index)))
+                .map_or((false, false), |validator| {
+                    (
+                        validator.exit_epoch < FAR_FUTURE_EPOCH,
+                        validator.withdrawable_epoch < next_epoch,
+                    )
+                });
         if withdrawn {
             apply_pending_deposit(config, bls, state, deposit)?;
         } else if exited {
@@ -525,11 +552,16 @@ pub fn process_pending_consolidations(state: &mut BeaconState) -> Result<(), Inv
     Ok(())
 }
 
+/// `get_builder_payment_quorum_threshold`.
+pub(super) fn builder_payment_quorum_threshold(state: &BeaconState) -> u64 {
+    let per_slot_balance = helpers::total_active_balance(state) / SLOTS_PER_EPOCH;
+    per_slot_balance * helpers::BUILDER_PAYMENT_THRESHOLD_NUMERATOR
+        / helpers::BUILDER_PAYMENT_THRESHOLD_DENOMINATOR
+}
+
 /// `process_builder_pending_payments`.
 pub fn process_builder_pending_payments(state: &mut BeaconState) {
-    let per_slot_balance = helpers::total_active_balance(state) / SLOTS_PER_EPOCH;
-    let quorum = per_slot_balance * helpers::BUILDER_PAYMENT_THRESHOLD_NUMERATOR
-        / helpers::BUILDER_PAYMENT_THRESHOLD_DENOMINATOR;
+    let quorum = builder_payment_quorum_threshold(state);
     let epoch_length = at(SLOTS_PER_EPOCH);
     let mut payments = state.builder_pending_payments.to_vec();
     for payment in &payments[..epoch_length] {
@@ -653,9 +685,9 @@ pub fn process_proposer_lookahead(state: &mut BeaconState) -> Result<(), Invalid
 }
 
 /// `process_ptc_window`.
-pub fn process_ptc_window(state: &mut BeaconState) -> Result<(), Invalid> {
+pub fn process_ptc_window(config: &ChainConfig, state: &mut BeaconState) -> Result<(), Invalid> {
     let next_epoch = helpers::current_epoch(state) + helpers::MIN_SEED_LOOKAHEAD + 1;
-    let committees = Committees::new(state, next_epoch);
+    let committees = Committees::new(config, state, next_epoch);
     let first_slot = helpers::start_slot(next_epoch).0;
     let mut window = state.ptc_window.to_vec();
     window.drain(..at(SLOTS_PER_EPOCH));

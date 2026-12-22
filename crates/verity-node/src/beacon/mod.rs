@@ -196,8 +196,11 @@ pub struct EngineConfig {
 /// What validator duties need.
 #[derive(Debug)]
 pub struct ValidatorConfig {
-    /// File holding one BLS secret key per line, as hex.
+    /// File holding one BLS secret key per line, as hex — or, from the fork that replaces
+    /// BLS, a leanXMSS seed and a VRF seed.
     pub keys: PathBuf,
+    /// What keys made from seeds are built over, and where their unused leaves start.
+    pub key_ranges: signer::KeyRanges,
     /// File the slashing-protection record is kept in. Created when absent.
     pub slashing_protection: PathBuf,
     /// Where a proposed payload's fees go.
@@ -362,6 +365,7 @@ impl BeaconNode {
                     &validator.slashing_protection,
                     &anchor_state,
                     current_slot,
+                    &validator.key_ranges,
                 )
                 .map_err(NodeError::Config)?,
             ),
@@ -387,6 +391,9 @@ impl BeaconNode {
                 NodeError::Config(ConfigError::UnsupportedSetting { setting, reason })
             }
         };
+        // [Modified in PQ:EIP8390:EIP8530] Sixteen attestation subnets and no sync
+        // committee, on the wire as in the state.
+        let pq = config.spec.is_pq(current_epoch);
         let fields = enr::RecordFields {
             address: config.enr_address,
             tcp_port: config.tcp_port,
@@ -399,6 +406,7 @@ impl BeaconNode {
                 .next_fork_digest(anchor.genesis_validators_root, current_epoch),
             custody_group_count,
             all_subnets: true,
+            pq,
         };
         let (record, record_key) = enr::local_record(&config.keypair, &fields, &config.spec)
             .map_err(unsupported("ENR"))?;
@@ -417,13 +425,24 @@ impl BeaconNode {
         network.event_buffer = 2048;
         // Every attestation and sync-committee subnet — what an aggregator needs to hear,
         // and at devnet scale no burden — and the subnets of the columns kept.
-        network.topics.extend(
-            (0..verity_p2p::beacon::topic::ATTESTATION_SUBNET_COUNT).map(GossipKind::Attestation),
-        );
-        network.topics.extend(
-            (0..verity_p2p::beacon::topic::SYNC_COMMITTEE_SUBNET_COUNT)
-                .map(GossipKind::SyncCommittee),
-        );
+        let attestation_subnets = if pq {
+            verity_chain::beacon::validator::ATTESTATION_SUBNET_COUNT_PQ as u8
+        } else {
+            verity_p2p::beacon::topic::ATTESTATION_SUBNET_COUNT
+        };
+        network
+            .topics
+            .extend((0..attestation_subnets).map(GossipKind::Attestation));
+        if pq {
+            network
+                .topics
+                .retain(|kind| *kind != GossipKind::SyncContribution);
+        } else {
+            network.topics.extend(
+                (0..verity_p2p::beacon::topic::SYNC_COMMITTEE_SUBNET_COUNT)
+                    .map(GossipKind::SyncCommittee),
+            );
+        }
         network.topics.extend(
             custody
                 .iter()
@@ -434,10 +453,10 @@ impl BeaconNode {
             custody_group_count,
             ..MetaData::default()
         };
-        for subnet in 0..64 {
+        for subnet in 0..usize::from(attestation_subnets) {
             let _ = network.metadata.attnets.set(subnet, true);
         }
-        for subnet in 0..4 {
+        for subnet in 0..if pq { 0 } else { 4 } {
             let _ = network.metadata.syncnets.set(subnet, true);
         }
         let (handle, events, network_task) = verity_p2p::beacon::spawn(network)

@@ -51,6 +51,7 @@ use verity_chain::beacon::gossip::{self, SEEN, Seen};
 use verity_chain::beacon::validator::{
     self, BlockInputs, Pool, ProposalContext, PtcVote, Signing, SlotVotes,
 };
+use verity_chain::beacon::xmss::{self, XmssAggregateStatement};
 use verity_chain::beacon::{
     Bls, ChainConfig, ExecutionHead, Head, Invalid, NoEngine, PayloadStatus, PayloadVerdict, Store,
     helpers, process_slots,
@@ -64,6 +65,7 @@ use verity_types::beacon::{
     PayloadAttestationMessage, ProposerPreferences, SignedAggregateAndProof, SignedBeaconBlock,
     SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
     SignedProposerPreferences, SingleAttestation, SyncCommitteeContribution, SyncCommitteeMessage,
+    VrfProof, XmssPubkey, XmssSignature,
 };
 use verity_types::{Bytes32, Slot, ZERO_HASH};
 
@@ -124,6 +126,33 @@ impl Bls for BlstVerifier {
 
     fn aggregate_signatures(&self, signatures: &[BlsSignature]) -> Option<BlsSignature> {
         verity_crypto::bls::aggregate_signatures(signatures)
+    }
+
+    fn xmss_verify(
+        &self,
+        pubkey: &XmssPubkey,
+        message: &[u8; 40],
+        signature: &XmssSignature,
+    ) -> bool {
+        verity_crypto::xmss::verify(pubkey, message, signature.as_bytes())
+    }
+
+    fn stark_verify_aggregates(&self, statements: &[XmssAggregateStatement], proof: &[u8]) -> bool {
+        verity_crypto::xmss::verify_aggregate(&xmss::claims(statements), proof)
+    }
+
+    fn stark_prove_aggregates(
+        &self,
+        statements: &[XmssAggregateStatement],
+        signatures: &[Vec<XmssSignature>],
+    ) -> Option<Vec<u8>> {
+        let signatures = signatures.iter().flatten();
+        let signed: Vec<_> = xmss::claims(statements)
+            .into_iter()
+            .zip(signatures)
+            .map(|((pubkey, message), signature)| (pubkey, message, *signature.as_bytes()))
+            .collect();
+        verity_crypto::xmss::aggregate(&signed)
     }
 }
 
@@ -550,12 +579,14 @@ impl ChainHandle {
         &self,
         context: ProposalContext,
         randao_reveal: BlsSignature,
+        vrf_reveal: Option<VrfProof>,
         graffiti: Bytes32,
         bid: SignedExecutionPayloadBid,
     ) -> Result<BeaconBlock, Invalid> {
         let production = Box::new(Production {
             context,
             inputs: BlockInputs {
+                vrf_reveal,
                 randao_reveal,
                 graffiti,
                 bid,
@@ -924,6 +955,7 @@ impl ChainTask {
                         member,
                         &message.data,
                         &message.signature,
+                        message.xmss_signature.as_ref(),
                     )
                 };
                 if result.is_ok() {
@@ -1517,6 +1549,9 @@ mod tests {
 
     fn requests() -> ExecutionRequests {
         ExecutionRequests {
+            builder_preregistrations: None,
+            validator_preregistrations: None,
+            voluntary_exits: None,
             validator_pq_registrations: None,
             builder_pq_registrations: None,
             deposits: ProgressiveList::new(),
@@ -1530,12 +1565,15 @@ mod tests {
     /// A block at `slot` on `parent` whose payload is `hash` and builds on `built_on`.
     fn block(slot: u64, parent: u8, hash: u8, built_on: u8) -> Arc<SignedBeaconBlock> {
         Arc::new(SignedBeaconBlock {
+            xmss_signature: None,
             message: BeaconBlock {
                 slot: Slot(slot),
                 proposer_index: ValidatorIndex(0),
                 parent_root: [parent; 32],
                 state_root: [0; 32],
                 body: BeaconBlockBody {
+                    proof: None,
+                    vrf_reveal: None,
                     randao_reveal: [0; 96],
                     eth1_data: Eth1Data::default(),
                     graffiti: [0; 32],
@@ -1550,6 +1588,7 @@ mod tests {
                     },
                     bls_to_execution_changes: Default::default(),
                     signed_execution_payload_bid: SignedExecutionPayloadBid {
+                        xmss_signature: None,
                         message: ExecutionPayloadBid {
                             parent_block_hash: [built_on; 32],
                             parent_block_root: [parent; 32],
@@ -1577,6 +1616,7 @@ mod tests {
     /// The envelope of `root`'s payload, whose hash is `hash`.
     fn envelope(root: u8, hash: u8) -> Arc<SignedExecutionPayloadEnvelope> {
         Arc::new(SignedExecutionPayloadEnvelope {
+            xmss_signature: None,
             message: ExecutionPayloadEnvelope {
                 payload: ExecutionPayload {
                     parent_hash: [0; 32],

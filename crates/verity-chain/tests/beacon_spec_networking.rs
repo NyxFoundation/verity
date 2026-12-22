@@ -297,6 +297,7 @@ impl World {
                 member,
                 &message.data,
                 &message.signature,
+                message.xmss_signature.as_ref(),
             )?;
             self.seen.first_ptc_vote(slot, member);
             Ok(())

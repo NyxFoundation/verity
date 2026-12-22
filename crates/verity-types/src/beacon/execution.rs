@@ -4,9 +4,16 @@
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::{ProgressiveList, SszList};
 
-use super::layout::{forked, layout, offset_at};
+use super::layout::{forked, layout, offset_at, signed};
 use super::limit::Limited;
-use super::preset::{self, BYTES_PER_LOGS_BLOOM, MAX_EXTRA_DATA_BYTES};
+use super::misc::Epoch;
+use super::preset::{
+    self, BYTES_PER_LOGS_BLOOM, MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
+    MAX_EXTRA_DATA_BYTES, MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
+    MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
+};
+use super::vrf::VrfRoot;
+use super::xmss::{XmssPubkey, XmssSignature};
 use super::{
     BlsPubkey, BlsSignature, BuilderDepositRequest, BuilderExitRequest, BuilderIndex,
     ExecutionAddress, Gwei, KzgCommitment,
@@ -81,13 +88,56 @@ pub struct ExecutionRequests {
     pub builder_exits: BuilderExitRequests,
     pub validator_pq_registrations: Option<ValidatorPqRegistrationRequests>,
     pub builder_pq_registrations: Option<BuilderPqRegistrationRequests>,
+    /// [New in PQ:EIP8205] `Some` in PQ requests, as the two lists below are.
+    pub validator_preregistrations: Option<ValidatorPreregistrationRequests>,
+    /// [New in PQ:EIP8205]
+    pub builder_preregistrations: Option<BuilderPreregistrationRequests>,
+    /// [New in PQ:EIP8531]
+    pub voluntary_exits: Option<VoluntaryExitRequests>,
 }
 
 impl ExecutionRequests {
-    /// Whether these are Heze requests.
+    /// Whether these are requests of Heze or a later fork.
     #[must_use]
     pub const fn is_heze(&self) -> bool {
         self.validator_pq_registrations.is_some()
+    }
+
+    /// Whether these are PQ requests.
+    #[must_use]
+    pub const fn is_pq(&self) -> bool {
+        self.voluntary_exits.is_some()
+    }
+
+    /// `ExecutionRequests.empty()` of PQ.
+    #[must_use]
+    pub fn empty_pq() -> Self {
+        Self::empty(true).into_pq()
+    }
+
+    /// The same requests as the PQ container, with none of the requests PQ adds when
+    /// they had none: what a proposer makes of a parent's requests from before the fork.
+    #[must_use]
+    pub fn into_pq(self) -> Self {
+        let heze = self.into_heze();
+        Self {
+            validator_preregistrations: Some(heze.validator_preregistrations.unwrap_or_default()),
+            builder_preregistrations: Some(heze.builder_preregistrations.unwrap_or_default()),
+            voluntary_exits: Some(heze.voluntary_exits.unwrap_or_default()),
+            ..heze
+        }
+    }
+
+    /// The same requests as the Heze container, which is what a bid from before the PQ
+    /// fork committed to (`compute_pre_fork_execution_requests_root`).
+    #[must_use]
+    pub fn as_heze(&self) -> Self {
+        Self {
+            validator_preregistrations: None,
+            builder_preregistrations: None,
+            voluntary_exits: None,
+            ..self.clone()
+        }
     }
 
     /// `ExecutionRequests.empty()` of the fork `heze` says.
@@ -101,6 +151,9 @@ impl ExecutionRequests {
             builder_exits: Default::default(),
             validator_pq_registrations: heze.then(Default::default),
             builder_pq_registrations: heze.then(Default::default),
+            validator_preregistrations: None,
+            builder_preregistrations: None,
+            voluntary_exits: None,
         }
     }
 
@@ -111,6 +164,9 @@ impl ExecutionRequests {
         Self {
             validator_pq_registrations: None,
             builder_pq_registrations: None,
+            validator_preregistrations: None,
+            builder_preregistrations: None,
+            voluntary_exits: None,
             ..self.clone()
         }
     }
@@ -139,6 +195,9 @@ layout! {
     absent {
         validator_pq_registrations: None,
         builder_pq_registrations: None,
+        validator_preregistrations: None,
+        builder_preregistrations: None,
+        voluntary_exits: None,
     }
 }
 
@@ -153,20 +212,49 @@ layout! {
         validator_pq_registrations: ValidatorPqRegistrationRequests,
         builder_pq_registrations: BuilderPqRegistrationRequests,
     }
+    absent {
+        validator_preregistrations: None,
+        builder_preregistrations: None,
+        voluntary_exits: None,
+    }
+}
+
+// [Modified in PQ:EIP8205:EIP8531] The registration lists are kept, and no longer
+// processed: they carry a full parent's requests across the fork.
+layout! {
+    #[ssz(progressive_container)]
+    PqRequests of ExecutionRequests {
+        deposits: ProgressiveList<DepositRequest>,
+        withdrawals: WithdrawalRequests,
+        consolidations: ConsolidationRequests,
+        builder_deposits: BuilderDepositRequests,
+        builder_exits: BuilderExitRequests,
+        validator_pq_registrations: ValidatorPqRegistrationRequests,
+        builder_pq_registrations: BuilderPqRegistrationRequests,
+        validator_preregistrations: ValidatorPreregistrationRequests,
+        builder_preregistrations: BuilderPreregistrationRequests,
+        voluntary_exits: VoluntaryExitRequests,
+    }
     absent {}
 }
 
-/// Every field is a list, so the fixed part is one offset each: seven in Heze, and the
-/// first of them says so.
+/// Every field is a list, so the fixed part is one offset each: seven in Heze, ten in PQ,
+/// and the first of them says so.
 const HEZE_REQUESTS_FIXED_LENGTH: usize = 28;
+const PQ_REQUESTS_FIXED_LENGTH: usize = 40;
 
-forked!(ExecutionRequests: GloasRequests, HezeRequests, |bytes| {
-    if offset_at(bytes, 0) == Some(HEZE_REQUESTS_FIXED_LENGTH) {
-        HezeRequests::from_ssz_bytes(bytes).map(HezeRequests::into_container)
-    } else {
-        GloasRequests::from_ssz_bytes(bytes).map(GloasRequests::into_container)
+forked!(
+    ExecutionRequests { is_pq => PqRequests, is_heze => HezeRequests, _ => GloasRequests },
+    |bytes| match offset_at(bytes, 0) {
+        Some(PQ_REQUESTS_FIXED_LENGTH) => {
+            PqRequests::from_ssz_bytes(bytes).map(PqRequests::into_container)
+        }
+        Some(HEZE_REQUESTS_FIXED_LENGTH) => {
+            HezeRequests::from_ssz_bytes(bytes).map(HezeRequests::into_container)
+        }
+        _ => GloasRequests::from_ssz_bytes(bytes).map(GloasRequests::into_container),
     }
-});
+);
 
 /// An execution block. `base_fee_per_gas` is a `uint256`, kept as its 32 little-endian
 /// bytes: nothing on this side of the engine API does arithmetic on it, and the bytes
@@ -215,11 +303,21 @@ pub struct ExecutionPayloadBid {
 }
 
 /// A bid and the builder's signature over it — the `execution_payload_bid` gossip payload.
-#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+/// Signed with BLS, or from PQ on with leanXMSS.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedExecutionPayloadBid {
     pub message: ExecutionPayloadBid,
     pub signature: BlsSignature,
+    pub xmss_signature: Option<XmssSignature>,
 }
+
+signed!(
+    SignedExecutionPayloadBid {
+        message: ExecutionPayloadBid
+    },
+    GloasSignedBid,
+    PqSignedBid
+);
 
 /// The revealed payload for a beacon block that committed to its bid.
 #[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
@@ -233,12 +331,22 @@ pub struct ExecutionPayloadEnvelope {
 }
 
 /// An envelope and the builder's signature over it — the `execution_payload` gossip payload
-/// and the chunk type of the two `ExecutionPayloadEnvelopesBy*` protocols.
-#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+/// and the chunk type of the two `ExecutionPayloadEnvelopesBy*` protocols. Signed with
+/// BLS, or from PQ on with leanXMSS.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedExecutionPayloadEnvelope {
     pub message: ExecutionPayloadEnvelope,
     pub signature: BlsSignature,
+    pub xmss_signature: Option<XmssSignature>,
 }
+
+signed!(
+    SignedExecutionPayloadEnvelope {
+        message: ExecutionPayloadEnvelope
+    },
+    GloasSignedEnvelope,
+    PqSignedEnvelope
+);
 
 /// `WithdrawalRequests`: at most `MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD` of them.
 pub type WithdrawalRequests =
@@ -285,6 +393,62 @@ pub type BuilderPqRegistrationRequests = Limited<
     ProgressiveList<BuilderPqRegistrationRequest>,
     { preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD },
 >;
+
+// --- Preregistrations and execution-layer exits (EIP-8205, EIP-8531) ---------------------
+
+/// A request to bind an XMSS public key to withdrawal credentials and a VRF root before
+/// its first deposit (EIP-8205).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct ValidatorPreregistrationRequest {
+    pub pubkey: XmssPubkey,
+    pub withdrawal_credentials: Bytes32,
+    pub vrf_root: VrfRoot,
+}
+
+/// A stored validator preregistration, and the epoch it lapses at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct ValidatorPreregistration {
+    pub pubkey: XmssPubkey,
+    pub withdrawal_credentials: Bytes32,
+    pub vrf_root: VrfRoot,
+    pub expiry_epoch: Epoch,
+}
+
+/// A request to bind a builder's XMSS public key to withdrawal credentials (EIP-8205).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct BuilderPreregistrationRequest {
+    pub pubkey: XmssPubkey,
+    pub withdrawal_credentials: Bytes32,
+}
+
+/// A stored builder preregistration, and the epoch it lapses at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct BuilderPreregistration {
+    pub pubkey: XmssPubkey,
+    pub withdrawal_credentials: Bytes32,
+    pub expiry_epoch: Epoch,
+}
+
+/// A validator's exit, delivered by the execution layer once its system contract has
+/// checked the signature (EIP-8531).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct VoluntaryExitRequest {
+    pub pubkey: XmssPubkey,
+}
+
+/// `ValidatorPreregistrationRequests`.
+pub type ValidatorPreregistrationRequests = Limited<
+    ProgressiveList<ValidatorPreregistrationRequest>,
+    MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
+>;
+/// `BuilderPreregistrationRequests`.
+pub type BuilderPreregistrationRequests = Limited<
+    ProgressiveList<BuilderPreregistrationRequest>,
+    MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
+>;
+/// `VoluntaryExitRequests`.
+pub type VoluntaryExitRequests =
+    Limited<ProgressiveList<VoluntaryExitRequest>, MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD>;
 
 #[cfg(test)]
 mod tests {

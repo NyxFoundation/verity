@@ -162,16 +162,18 @@ impl Duties {
         };
         self.announced = Some(epoch_of(slot));
         for message in preferences {
-            let Some(key) = self.signer.key(message.validator_index.0) else {
+            let proposal_slot = message.proposal_slot;
+            let root = signing.root(
+                DOMAIN_PROPOSER_PREFERENCES,
+                epoch_of(proposal_slot),
+                &message,
+            );
+            let Some(signature) = self.signer.sign(message.validator_index.0, &root) else {
                 continue;
             };
-            let proposal_slot = message.proposal_slot;
             let signed = SignedProposerPreferences {
-                signature: key.sign(&signing.root(
-                    DOMAIN_PROPOSER_PREFERENCES,
-                    epoch_of(proposal_slot),
-                    &message,
-                )),
+                xmss_signature: signature.xmss,
+                signature: signature.bls,
                 message,
             };
             let payload = signed.to_ssz();
@@ -220,11 +222,11 @@ impl Duties {
             .build(&context, self.fee_recipient, target_gas_limit)
             .await
             .map_err(|error| error.to_string())?;
-        let randao_reveal = self
+        // [Modified in PQ:EIP8530] The reveal is the proposer's VRF proof for the slot.
+        let (randao_reveal, vrf_reveal) = self
             .signer
-            .key(proposer)
-            .ok_or("the proposer's key is not held")?
-            .sign(&signing.root(DOMAIN_RANDAO, epoch, &epoch));
+            .reveal(proposer, slot, &signing.root(DOMAIN_RANDAO, epoch, &epoch))
+            .ok_or("the proposer's key is not held")?;
         let own_bid = validator::self_build_bid(
             &context,
             &built.payload,
@@ -245,7 +247,13 @@ impl Duties {
             let (builder, value) = (bid.message.builder_index, bid.message.value);
             match self
                 .chain
-                .produce(context.clone(), randao_reveal, self.graffiti, bid)
+                .produce(
+                    context.clone(),
+                    randao_reveal,
+                    vrf_reveal.clone(),
+                    self.graffiti,
+                    bid,
+                )
                 .await
             {
                 Ok(block) => {
@@ -262,23 +270,36 @@ impl Duties {
             Some(block) => block,
             None => self
                 .chain
-                .produce(context, randao_reveal, self.graffiti, own_bid)
+                .produce(context, randao_reveal, vrf_reveal, self.graffiti, own_bid)
                 .await
                 .map_err(|reason| reason.to_string())?,
         };
 
-        let key = self
+        let signature = self
             .signer
-            .key_for_block(proposer, slot)
+            .sign_block(
+                proposer,
+                slot,
+                &signing.root(DOMAIN_BEACON_PROPOSER, epoch, &block),
+            )
             .ok_or("slashing protection forbids a block for this slot")?;
         let signed = SignedBeaconBlock {
-            signature: key.sign(&signing.root(DOMAIN_BEACON_PROPOSER, epoch, &block)),
+            xmss_signature: signature.xmss,
+            signature: signature.bls,
             message: block,
         };
         let envelope =
             validator::envelope(&signed.message, built.payload, built.execution_requests);
+        let signature = self
+            .signer
+            .sign(
+                proposer,
+                &signing.root(DOMAIN_BEACON_BUILDER, epoch, &envelope),
+            )
+            .ok_or("the payload envelope could not be signed")?;
         let signed_envelope = SignedExecutionPayloadEnvelope {
-            signature: key.sign(&signing.root(DOMAIN_BEACON_BUILDER, epoch, &envelope)),
+            xmss_signature: signature.xmss,
+            signature: signature.bls,
             message: envelope,
         };
 
@@ -407,12 +428,16 @@ impl Duties {
         let root = votes
             .signing
             .root(DOMAIN_BEACON_ATTESTER, data.target.epoch, &data);
-        let mut attested = 0usize;
+        // Handed in together and awaited after, as the sync-committee messages below are and
+        // for the same reason: one at a time, each vote waits for the chain task to judge
+        // the one before it, and the last is seconds late.
+        let mut handed = Vec::new();
         for duty in &votes.attesters {
-            let Some(key) = self.signer.key_for_attestation(
+            let Some(signature) = self.signer.sign_attestation(
                 duty.validator_index,
                 data.source.epoch,
                 data.target.epoch,
+                &root,
             ) else {
                 tracing::warn!(
                     slot = slot.0,
@@ -421,26 +446,42 @@ impl Duties {
                 );
                 continue;
             };
-            let signature = key.sign(&root);
             let single = SingleAttestation {
+                xmss_signature: signature.xmss,
                 committee_index: duty.committee_index,
                 attester_index: ValidatorIndex(duty.validator_index),
                 data,
-                signature,
+                signature: signature.bls,
             };
-            if let Err(reason) = self
-                .chain
-                .submit_attestation(validator::single_vote(duty, data, signature))
-                .await
-            {
-                tracing::warn!(slot = slot.0, validator = duty.validator_index, %reason, "own attestation rejected");
-                continue;
+            let payload = single.to_ssz();
+            let chain = self.chain.clone();
+            // [Modified in PQ:EIP8530] An aggregate carries no signature there: the vote
+            // enters the pool as its signed message, the way a peer's does, so that a
+            // proposal can prove it.
+            let verdict = if single.xmss_signature.is_some() {
+                let gossip = Gossip::Attestation(single, duty.subnet);
+                tokio::spawn(async move { chain.submit(gossip).await })
+            } else {
+                let vote = validator::single_vote(duty, data, signature.bls);
+                tokio::spawn(async move { chain.submit_attestation(vote).await })
+            };
+            handed.push((duty, payload, verdict));
+        }
+        let mut attested = 0usize;
+        for (duty, payload, verdict) in handed {
+            match verdict.await {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => {
+                    tracing::warn!(slot = slot.0, validator = duty.validator_index, %reason, "own attestation rejected");
+                    continue;
+                }
+                Err(_) => continue,
             }
             self.publish(
                 GossipKind::Attestation(duty.subnet),
                 "attestation",
                 slot,
-                single.to_ssz(),
+                payload,
             )
             .await;
             attested += 1;
@@ -457,14 +498,14 @@ impl Duties {
         // for the slot it was signed in.
         let mut handed = Vec::new();
         for duty in &votes.sync {
-            let Some(key) = self.signer.key(duty.validator_index) else {
+            let Some(signature) = self.signer.sign(duty.validator_index, &sync_root) else {
                 continue;
             };
             let message = SyncCommitteeMessage {
                 slot,
                 beacon_block_root: data.beacon_block_root,
                 validator_index: ValidatorIndex(duty.validator_index),
-                signature: key.sign(&sync_root),
+                signature: signature.bls,
             };
             for subnet in &duty.subnets {
                 // Into the pool, for this node's own contribution and proposal.
@@ -509,15 +550,21 @@ impl Duties {
     /// Half way into the slot: the aggregate of each committee, and the contribution of
     /// each sync subcommittee, that one of this node's validators is selected to
     /// broadcast. What is aggregated is what the pool heard on the subnets by now.
-    async fn aggregate(&self, slot: Slot, votes: &SlotVotes) {
+    async fn aggregate(&mut self, slot: Slot, votes: &SlotVotes) {
+        // [Modified in PQ:EIP8530] Not performed with leanXMSS keys: an aggregate is then
+        // a STARK over the committee's signatures, and none is broadcast by this node
+        // (`docs/design/xmss.md`). Its proposals prove the votes it heard themselves.
+        if self.signer.is_xmss() {
+            return;
+        }
         let epoch = epoch_of(slot);
         let data = votes.attestation;
         let slot_root = votes.signing.root(DOMAIN_SELECTION_PROOF, epoch, &slot.0);
         for duty in &votes.attesters {
-            let Some(key) = self.signer.key(duty.validator_index) else {
+            let Some(selection_proof) = self.signer.sign(duty.validator_index, &slot_root) else {
                 continue;
             };
-            let selection_proof = key.sign(&slot_root);
+            let selection_proof = selection_proof.bls;
             if !validator::is_aggregator(duty.committee_len, &selection_proof) {
                 continue;
             }
@@ -526,16 +573,20 @@ impl Duties {
             };
             let voters = aggregate.aggregation_bits.count_ones();
             let message = AggregateAndProof {
+                proof: None,
                 aggregator_index: ValidatorIndex(duty.validator_index),
                 aggregate,
                 selection_proof,
             };
+            let root = votes
+                .signing
+                .root(DOMAIN_AGGREGATE_AND_PROOF, epoch, &message);
+            let Some(signature) = self.signer.sign(duty.validator_index, &root) else {
+                continue;
+            };
             let signed = SignedAggregateAndProof {
-                signature: key.sign(&votes.signing.root(
-                    DOMAIN_AGGREGATE_AND_PROOF,
-                    epoch,
-                    &message,
-                )),
+                xmss_signature: None,
+                signature: signature.bls,
                 message,
             };
             self.publish(
@@ -555,19 +606,20 @@ impl Duties {
         }
 
         for duty in &votes.sync {
-            let Some(key) = self.signer.key(duty.validator_index) else {
-                continue;
-            };
             for subnet in &duty.subnets {
                 let selection = SyncAggregatorSelectionData {
                     slot,
                     subcommittee_index: u64::from(*subnet),
                 };
-                let selection_proof = key.sign(&votes.signing.root(
-                    DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF,
-                    epoch,
-                    &selection,
-                ));
+                let Some(selection_proof) = self.signer.sign(
+                    duty.validator_index,
+                    &votes
+                        .signing
+                        .root(DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF, epoch, &selection),
+                ) else {
+                    continue;
+                };
+                let selection_proof = selection_proof.bls;
                 if !validator::is_sync_committee_aggregator(&selection_proof) {
                     continue;
                 }
@@ -584,12 +636,14 @@ impl Duties {
                     contribution,
                     selection_proof,
                 };
+                let root = votes
+                    .signing
+                    .root(DOMAIN_CONTRIBUTION_AND_PROOF, epoch, &message);
+                let Some(signature) = self.signer.sign(duty.validator_index, &root) else {
+                    continue;
+                };
                 let signed = SignedContributionAndProof {
-                    signature: key.sign(&votes.signing.root(
-                        DOMAIN_CONTRIBUTION_AND_PROOF,
-                        epoch,
-                        &message,
-                    )),
+                    signature: signature.bls,
                     message,
                 };
                 self.publish(
@@ -611,7 +665,7 @@ impl Duties {
     }
 
     /// The payload-timeliness vote, three quarters into the slot.
-    async fn payload_vote(&self, slot: Slot, validators: &Validators) {
+    async fn payload_vote(&mut self, slot: Slot, validators: &Validators) {
         let vote = match self.chain.ptc_vote(slot, Arc::clone(validators)).await {
             Ok(Some(vote)) if !vote.members.is_empty() => vote,
             Ok(_) => return,
@@ -621,13 +675,14 @@ impl Duties {
             .signing
             .root(DOMAIN_PTC_ATTESTER, epoch_of(slot), &vote.data);
         for member in &vote.members {
-            let Some(key) = self.signer.key(*member) else {
+            let Some(signature) = self.signer.sign(*member, &root) else {
                 continue;
             };
             let message = PayloadAttestationMessage {
+                xmss_signature: signature.xmss,
                 validator_index: ValidatorIndex(*member),
                 data: vote.data,
-                signature: key.sign(&root),
+                signature: signature.bls,
             };
             let payload = message.to_ssz();
             if let Err(reason) = self.chain.submit_payload_attestation(message).await {

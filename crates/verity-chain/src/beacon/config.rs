@@ -20,6 +20,15 @@ pub struct ChainConfig {
     pub heze_fork_version: Version,
     /// `HEZE_FORK_EPOCH`: where a Gloas state is upgraded. `u64::MAX` is never.
     pub heze_fork_epoch: Epoch,
+    /// `PQ_FORK_VERSION`: what the state's fork becomes at the upgrade.
+    pub pq_fork_version: Version,
+    /// `PQ_FORK_EPOCH`: where a Heze state is upgraded. `u64::MAX` is never.
+    pub pq_fork_epoch: Epoch,
+    /// `X_MAX_COMMITTEE_COUNT_PER_SLOT`: PQ's cap on the committees of a slot.
+    pub x_max_committee_count_per_slot: u64,
+    /// `X_COMMITTEE_COUNTS`: when not empty, the committees per slot of PQ, each entry
+    /// held for eight epochs in turn.
+    pub x_committee_counts: Vec<u64>,
     /// `SLOT_DURATION_MS`.
     pub slot_duration_ms: u64,
     /// `SHARD_COMMITTEE_PERIOD`.
@@ -56,6 +65,10 @@ impl Default for ChainConfig {
             gloas_fork_epoch: u64::MAX,
             heze_fork_version: [8, 0, 0, 0],
             heze_fork_epoch: u64::MAX,
+            pq_fork_version: [0xe0, 0, 0, 0],
+            pq_fork_epoch: u64::MAX,
+            x_max_committee_count_per_slot: 16,
+            x_committee_counts: Vec::new(),
             slot_duration_ms: 12_000,
             shard_committee_period: 256,
             min_validator_withdrawability_delay: 256,

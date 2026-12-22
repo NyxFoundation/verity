@@ -76,7 +76,9 @@ impl Anchor {
     pub fn of_state(state: &BeaconState, spec: &NetworkSpec) -> Result<Self, String> {
         // Gloas, or the fork after it: the state's own shape says which, and its fork
         // version must be that fork's on this network.
-        let expected = if state.is_heze() {
+        let expected = if state.is_pq() {
+            spec.pq_fork_version
+        } else if state.is_heze() {
             spec.next_fork_version
         } else {
             Some(spec.gloas_fork_version)

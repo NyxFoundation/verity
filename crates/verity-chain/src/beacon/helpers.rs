@@ -426,15 +426,28 @@ pub struct Committees {
 impl Committees {
     /// Computes the committees of `epoch` from `state`.
     #[must_use]
-    pub fn new(state: &BeaconState, epoch: Epoch) -> Self {
+    pub fn new(config: &ChainConfig, state: &BeaconState, epoch: Epoch) -> Self {
         let active = active_indices(state, epoch);
         let seed = seed(state, epoch, DOMAIN_BEACON_ATTESTER);
         let shuffled = shuffled_indices(active.len(), &seed)
             .into_iter()
             .map(|position| active[position])
             .collect();
-        let per_slot = (active.len() as u64 / SLOTS_PER_EPOCH / TARGET_COMMITTEE_SIZE)
-            .clamp(1, MAX_COMMITTEES_PER_SLOT);
+        // [Modified in PQ:EIP8530] The epoch's rotation stage when one is configured, else
+        // the experimental cap. The stage is the queried epoch's, never the state's.
+        let stage = config.x_committee_counts.len() as u64;
+        let per_slot = if state.is_pq() && stage > 0 {
+            config.x_committee_counts[at((epoch / 8) % stage)]
+        } else {
+            let cap = if state.is_pq() {
+                config.x_max_committee_count_per_slot
+            } else {
+                MAX_COMMITTEES_PER_SLOT
+            };
+            (active.len() as u64 / SLOTS_PER_EPOCH / TARGET_COMMITTEE_SIZE)
+                .min(cap)
+                .max(1)
+        };
         Self {
             epoch,
             per_slot,
@@ -455,6 +468,23 @@ impl Committees {
         let end = at(total * (position + 1) / count);
         &self.shuffled[start..end]
     }
+}
+
+/// The members of every committee of `slot` together. How many committees a slot is
+/// split into does not change who they are, so this asks for no configuration.
+#[must_use]
+pub fn slot_attesters(state: &BeaconState, slot: Slot) -> Vec<u64> {
+    let epoch = epoch_at(slot);
+    let active = active_indices(state, epoch);
+    let shuffled = shuffled_indices(active.len(), &seed(state, epoch, DOMAIN_BEACON_ATTESTER));
+    let total = active.len() as u64;
+    let position = slot.0 % SLOTS_PER_EPOCH;
+    let start = at(total * position / SLOTS_PER_EPOCH);
+    let end = at(total * (position + 1) / SLOTS_PER_EPOCH);
+    shuffled[start..end]
+        .iter()
+        .map(|position| active[*position])
+        .collect()
 }
 
 /// `compute_balance_weighted_selection`.
@@ -536,8 +566,17 @@ pub fn compute_ptc(
     let indices: Vec<u64> = (0..committees.per_slot)
         .flat_map(|index| committees.committee(slot, index).iter().copied())
         .collect();
-    let selected = balance_weighted_selection(state, &indices, &ptc_seed, at(PTC_SIZE), false)?;
-    Ok(selected.into_iter().map(ValidatorIndex).collect())
+    // [Modified in PQ:EIP8530] `PTC_SIZE_PQ` members. The container's committee stays
+    // `PTC_SIZE` long (`verity_types::beacon::layout`): the rest is zero and unused.
+    let size = if state.is_pq() {
+        verity_types::beacon::preset::PTC_SIZE_PQ
+    } else {
+        at(PTC_SIZE)
+    };
+    let selected = balance_weighted_selection(state, &indices, &ptc_seed, size, false)?;
+    let mut ptc: Vec<ValidatorIndex> = selected.into_iter().map(ValidatorIndex).collect();
+    ptc.resize(at(PTC_SIZE), ValidatorIndex(0));
+    Ok(ptc)
 }
 
 /// `get_ptc`: the payload timeliness committee of `slot`, read from the state's window.
@@ -557,7 +596,12 @@ pub fn ptc(state: &BeaconState, slot: Slot) -> Result<&[ValidatorIndex], Invalid
         );
         (epoch - state_epoch + 1) * SLOTS_PER_EPOCH + slot.0 % SLOTS_PER_EPOCH
     };
-    Ok(&state.ptc_window[at(index)])
+    let ptc = &state.ptc_window[at(index)];
+    Ok(if state.is_pq() {
+        &ptc[..verity_types::beacon::preset::PTC_SIZE_PQ]
+    } else {
+        &ptc[..]
+    })
 }
 
 // --- Churn and exits -----------------------------------------------------------------------
@@ -729,7 +773,12 @@ pub fn queue_excess_active_balance(state: &mut BeaconState, index: u64) -> Resul
             pubkey: validator.pubkey,
             withdrawal_credentials: validator.withdrawal_credentials,
             amount: balance - MIN_ACTIVATION_BALANCE,
-            signature: G2_POINT_AT_INFINITY,
+            // [Modified in PQ:EIP8530] `Bytes96()`: a deposit carries no signature.
+            signature: if state.is_pq() {
+                [0; 96]
+            } else {
+                G2_POINT_AT_INFINITY
+            },
             slot: Slot(0),
         };
         state.pending_deposits.push(deposit);

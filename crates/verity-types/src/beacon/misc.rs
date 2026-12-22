@@ -2,9 +2,12 @@
 //! validator record, headers, sync committees, and the Electra pending queues' elements.
 
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
-use libssz_types::{SszBitvector, SszVector};
+use libssz_types::{ProgressiveList, SszBitvector, SszVector};
 
-use super::preset::{SYNC_COMMITTEE_SIZE, SYNC_SUBCOMMITTEE_SIZE};
+use super::layout::{layout, pq_form, signed};
+use super::preset::{PTC_WINDOW_LENGTH, SYNC_COMMITTEE_SIZE, SYNC_SUBCOMMITTEE_SIZE};
+use super::vrf::VrfRoot;
+use super::xmss::{XmssPubkey, XmssSignature};
 use super::{BlsPubkey, BlsSignature, Gwei, Version};
 use crate::primitives::{Bytes32, Slot, ValidatorIndex};
 
@@ -28,9 +31,14 @@ pub struct Checkpoint {
 }
 
 /// One validator's registry record.
-#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+///
+/// Its own SSZ form is the one before PQ. PQ gives it an `XMSSPubkey` — held here as the
+/// 48 bytes that name one (see [`super::xmss`]) — and a `vrf_root`, which is zero before the
+/// fork; a PQ state lists its validators as `Pq<Validator>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Validator {
     pub pubkey: BlsPubkey,
+    pub vrf_root: VrfRoot,
     pub withdrawal_credentials: Bytes32,
     pub effective_balance: Gwei,
     pub slashed: bool,
@@ -39,6 +47,40 @@ pub struct Validator {
     pub exit_epoch: Epoch,
     pub withdrawable_epoch: Epoch,
 }
+
+layout! {
+    GloasValidator of Validator {
+        pubkey: BlsPubkey,
+        withdrawal_credentials: Bytes32,
+        effective_balance: Gwei,
+        slashed: bool,
+        activation_eligibility_epoch: Epoch,
+        activation_epoch: Epoch,
+        exit_epoch: Epoch,
+        withdrawable_epoch: Epoch,
+    }
+    absent { vrf_root: [0; 40], }
+}
+
+layout! {
+    PqValidator of Validator {
+        pubkey: XmssPubkey,
+        vrf_root: VrfRoot,
+        withdrawal_credentials: Bytes32,
+        effective_balance: Gwei,
+        slashed: bool,
+        activation_eligibility_epoch: Epoch,
+        activation_epoch: Epoch,
+        exit_epoch: Epoch,
+        withdrawable_epoch: Epoch,
+    }
+    absent {}
+}
+
+super::layout::forked!(Validator { _ => GloasValidator }, |bytes| {
+    GloasValidator::from_ssz_bytes(bytes).map(GloasValidator::into_container)
+});
+pq_form!(Validator: PqValidator);
 
 /// The legacy deposit-contract view.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
@@ -58,18 +100,42 @@ pub struct BeaconBlockHeader {
     pub body_root: Bytes32,
 }
 
-/// A header and the proposer's signature over it.
-#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+/// A header and the proposer's signature over it: BLS, or from PQ on leanXMSS.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedBeaconBlockHeader {
     pub message: BeaconBlockHeader,
     pub signature: BlsSignature,
+    pub xmss_signature: Option<XmssSignature>,
 }
+
+signed!(
+    SignedBeaconBlockHeader {
+        message: BeaconBlockHeader
+    },
+    GloasSignedHeader,
+    PqSignedHeader
+);
+pq_form!(SignedBeaconBlockHeader: PqSignedHeader);
 
 /// A sync committee: its members' keys and their aggregate.
 #[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
 pub struct SyncCommittee {
     pub pubkeys: SszVector<BlsPubkey, SYNC_COMMITTEE_SIZE>,
     pub aggregate_pubkey: BlsPubkey,
+}
+
+impl SyncCommittee {
+    /// The committee a state without one holds: PQ removes sync committees (EIP-8390).
+    #[must_use]
+    pub fn empty() -> Self {
+        match vec![[0; 48]; SYNC_COMMITTEE_SIZE].try_into() {
+            Ok(pubkeys) => Self {
+                pubkeys,
+                aggregate_pubkey: [0; 48],
+            },
+            Err(_) => unreachable!("the vector was built at its length"),
+        }
+    }
 }
 
 /// The sync committee's signature over the previous block root.
@@ -151,3 +217,10 @@ pub struct PendingConsolidation {
     pub source_index: ValidatorIndex,
     pub target_index: ValidatorIndex,
 }
+
+/// `AggregationCommittee`: the aggregators of a beacon committee (EIP-8530).
+pub type AggregationCommittee = ProgressiveList<ValidatorIndex>;
+/// `AggregationCommittees`: one per beacon committee of a slot, in committee order.
+pub type AggregationCommittees = ProgressiveList<AggregationCommittee>;
+/// `AggregationCommitteeWindow`: the previous, current and lookahead epochs' committees.
+pub type AggregationCommitteeWindow = SszVector<AggregationCommittees, PTC_WINDOW_LENGTH>;

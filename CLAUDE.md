@@ -301,6 +301,68 @@ is `docs/design/heze.md`. Facts that are easy to get wrong:
 - **Lodestar closes a TCP connection dialled from the host at once** (before any
   request); its blocks arrive through Lighthouse. Not a Heze matter, and not diagnosed.
 
+## leanXMSS on the beacon chain (2026-12-22, branch `pq-devnet-5`)
+
+The fork after Heze, on top of the Heze node and in the same modules. The design record is
+`docs/design/xmss.md`. Facts that are easy to get wrong:
+
+- **`pq` is the specification's placeholder for the fork's name — owner instruction: no
+  `pq` module or file.** What the fork adds is placed by what it is
+  (`xmss`, `vrf`, `aggregation`, `preregistration`, in `verity_types::beacon`,
+  `verity_chain::beacon` and `verity_crypto`). Only what mirrors the network config
+  (`PQ_FORK_VERSION`, `PQ_FORK_EPOCH`), the fork predicate (`is_pq()`), the layout names
+  and the specification's `[New in PQ:EIP…]` markers carry it.
+- **The spec is `ethereum/consensus-specs` branch `pq`, commit `4aa9b2e5`**
+  (`specs/_features/pq`): EIP-8530 (leanXMSS, VRF reveal, STARK-proved attestations),
+  EIP-8390 (no sync committee), EIP-8205 (preregistration), EIP-8531 (exit as an
+  execution request). Heze on that branch is not Heze at v1.7.0; Verity's Heze stays
+  v1.7.0's. There are no consensus-spec vectors for this fork.
+- **Never read Silver's source — owner instruction.** Its README, Dockerfile, `kurtosis/`
+  and `scripts/` only; what it does is learned by running it.
+- **The beacon leanXMSS is a second leanVM revision**, depended on as `lean-vm` (the
+  repository's package `lean-pq`, rev `8b49ee6b`, binding release 0.24: a 2264-byte
+  signature). It shares no type with the lean client's leanVM/leanSig, has no git
+  dependency of its own, and sets jemalloc as the global allocator. `deny.toml` clarifies
+  the license of each of its workspace crates.
+- **A public key is 48 bytes in every fork's Rust type**: `XMSS_DEPOSIT_PREFIX` and the
+  40-byte key from this fork on, the layout storing the 40. A signed container has
+  `signature` and `xmss_signature: Option<_>`; `xmss::verify` accepts only the pair the
+  state's fork expects.
+- **A proposer proves the votes it heard on the subnets itself** (`Pool::insert_vote`,
+  `stark_prove_aggregates` inside `produce_block`). It does not merge received aggregates
+  and performs no aggregator duty: Silver sends aggregates on a transport of its own
+  (EIP-8529), not on gossipsub's `beacon_aggregate_and_proof`, so there is nothing to merge
+  and nobody to hear one.
+- **Validator keys are seeds**: a line of `--validator-keys` is `<leanXMSS seed> <VRF seed>`
+  in hex, and `--xmss-leaves`/`--vrf-slots` (`first:last`) are the ranges the network's
+  keys were built over — the public key and the VRF root depend on them. On a kurtosis
+  devnet the seeds come from `eth2-val-tools pq-seeds --mnemonic … --chain-id …` in the
+  key-generation container, and the ranges are `0:65535` and `0:1048575`.
+- **A leaf signs once.** The slashing-protection record has a fifth column, the next
+  unused leaf, synced before each signature. Taking keys over from another signer needs
+  `--xmss-first-leaf` above every leaf it used; nothing can check that.
+- **Silver's QUIC port (9001/udp) is not published to the host.** From the host, relay
+  it: `docker run -d --network kt-<enclave> -p 19001:19001/udp alpine/socat -T 120
+  UDP4-LISTEN:19001,fork,reuseaddr UDP4:<cl ip>:9001`, then `--peer
+  /ip4/127.0.0.1/udp/19001/quic-v1/p2p/<peer id>`. The beacon API and geth's engine port
+  are published.
+- **The devnet needs disk the checks do not.** Three geth containers take about 1.2 GB
+  each inside the Docker VM and shut themselves down when it runs low — the consensus
+  nodes keep going and the chain stops finalizing. The VM's disk grows only while the
+  host has room, so a full host is a full VM. Check both before a run; `docker start`
+  the geth containers afterwards (their host ports change).
+- **Peer with every Silver node, not one.** A Silver node subscribes only to the
+  attestation subnets its own validators need, and a vote for a subnet no peer is on is
+  not published.
+- **`Store::head` weighs nodes from chains built once per call** (voters merged by
+  supported node, each chain walked into a map). Do not put the per-node `is_ancestor`
+  walk back: without finality a head then takes most of a second and every duty is late.
+  A slot's attestations are handed to the chain task together for the same reason.
+- **Verify by replay**: `VERITY_GLOAS_VECTORS=<dir> cargo test --release -p verity-types
+  --test gloas_devnet_vectors` and `-p verity-node --test beacon_devnet_replay`, `<dir>`
+  holding a genesis `state.ssz`, `config.yaml`, and `block_<slot>.ssz` /
+  `envelope_<slot>.ssz` from a node. Both skip without the variable.
+
 ## Devnet interop (2026-09-11)
 
 Verity is started by [lean-quickstart](https://github.com/blockblaz/lean-quickstart) exactly as

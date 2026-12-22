@@ -21,6 +21,9 @@ fn vector<T: Clone, V: TryFrom<Vec<T>>>(value: T, length: usize) -> V {
 
 fn requests() -> ExecutionRequests {
     ExecutionRequests {
+        builder_preregistrations: None,
+        validator_preregistrations: None,
+        voluntary_exits: None,
         validator_pq_registrations: None,
         builder_pq_registrations: None,
         deposits: ProgressiveList::new(),
@@ -55,6 +58,9 @@ fn state(slot: u64) -> BeaconState {
         aggregate_pubkey: [0u8; 48],
     };
     BeaconState {
+        aggregation_committee_window: None,
+        builder_preregistrations: None,
+        validator_preregistrations: None,
         validator_pq_registrations: None,
         builder_pq_registrations: None,
         genesis_time: 0,
@@ -108,12 +114,15 @@ fn state(slot: u64) -> BeaconState {
 
 fn block(slot: u64) -> SignedBeaconBlock {
     SignedBeaconBlock {
+        xmss_signature: None,
         message: BeaconBlock {
             slot: Slot(slot),
             proposer_index: ValidatorIndex(0),
             parent_root: [0; 32],
             state_root: [0; 32],
             body: BeaconBlockBody {
+                proof: None,
+                vrf_reveal: None,
                 randao_reveal: [0; 96],
                 eth1_data: Eth1Data::default(),
                 graffiti: [0; 32],
@@ -128,6 +137,7 @@ fn block(slot: u64) -> SignedBeaconBlock {
                 },
                 bls_to_execution_changes: Default::default(),
                 signed_execution_payload_bid: SignedExecutionPayloadBid {
+                    xmss_signature: None,
                     message: bid(slot),
                     signature: [0; 96],
                 },
@@ -141,6 +151,7 @@ fn block(slot: u64) -> SignedBeaconBlock {
 
 fn envelope(root: Bytes32, slot: u64) -> SignedExecutionPayloadEnvelope {
     SignedExecutionPayloadEnvelope {
+        xmss_signature: None,
         message: ExecutionPayloadEnvelope {
             payload: ExecutionPayload {
                 parent_hash: [0; 32],

@@ -28,6 +28,10 @@ pub struct NetworkSpec {
     /// The epoch of the first fork after Gloas (`HEZE_FORK_EPOCH`), or `u64::MAX` when
     /// none is scheduled.
     pub next_fork_epoch: Epoch,
+    /// `PQ_FORK_VERSION`, when the file names one: the fork after that.
+    pub pq_fork_version: Option<Version>,
+    /// `PQ_FORK_EPOCH`, or `u64::MAX` when none is scheduled.
+    pub pq_fork_epoch: Epoch,
     /// `BLOB_SCHEDULE`, in file order.
     pub blob_schedule: Vec<BlobParameters>,
     /// What applies before the first schedule entry: `ELECTRA_FORK_EPOCH` and
@@ -199,11 +203,36 @@ impl NetworkSpec {
             ));
         }
 
+        let pq_fork_version = match &raw.pq_fork_version {
+            Some(version) => Some(version.version("PQ_FORK_VERSION")?),
+            None => None,
+        };
+        let pq_fork_epoch = match &raw.pq_fork_epoch {
+            Some(epoch) => epoch.uint("PQ_FORK_EPOCH")?,
+            None => u64::MAX,
+        };
+        if let Some(version) = pq_fork_version {
+            chain.pq_fork_version = version;
+            chain.pq_fork_epoch = pq_fork_epoch;
+        } else if pq_fork_epoch != u64::MAX {
+            return Err(malformed("PQ_FORK_EPOCH is set and PQ_FORK_VERSION is not"));
+        }
+        if let Some(count) = &raw.x_max_committee_count_per_slot {
+            chain.x_max_committee_count_per_slot = count.uint("X_MAX_COMMITTEE_COUNT_PER_SLOT")?;
+        }
+        for count in raw.x_committee_counts.iter().flatten() {
+            chain
+                .x_committee_counts
+                .push(count.uint("X_COMMITTEE_COUNTS")?);
+        }
+
         Ok(Self {
             gloas_fork_version: raw.gloas_fork_version.version("GLOAS_FORK_VERSION")?,
             gloas_fork_epoch,
             next_fork_version,
             next_fork_epoch,
+            pq_fork_version,
+            pq_fork_epoch,
             blob_schedule,
             electra_blob_parameters: BlobParameters {
                 epoch: raw.electra_fork_epoch.uint("ELECTRA_FORK_EPOCH")?,
@@ -226,19 +255,39 @@ impl NetworkSpec {
             .unwrap_or(self.electra_blob_parameters)
     }
 
-    /// Whether the fork after Gloas is in force at `epoch`.
-    #[must_use]
-    pub const fn is_next_fork_past(&self, epoch: Epoch) -> bool {
-        self.next_fork_version.is_some() && epoch >= self.next_fork_epoch
+    /// The forks after Gloas this network schedules, in their order, each with its epoch.
+    fn later_forks(&self) -> impl Iterator<Item = (Version, Epoch)> {
+        [
+            (self.next_fork_version, self.next_fork_epoch),
+            (self.pq_fork_version, self.pq_fork_epoch),
+        ]
+        .into_iter()
+        .filter_map(|(version, epoch)| Some((version?, epoch)))
+        .filter(|(_, epoch)| *epoch != u64::MAX)
     }
 
-    /// `compute_fork_version`: Gloas, or the fork after it from its epoch on.
+    /// Whether the fork `PQ_FORK_EPOCH` schedules is in force at `epoch`: sixteen
+    /// attestation subnets, and no sync committee.
+    #[must_use]
+    pub fn is_pq(&self, epoch: Epoch) -> bool {
+        self.pq_fork_version.is_some() && epoch >= self.pq_fork_epoch
+    }
+
+    /// The first fork scheduled after `epoch`, and its epoch.
+    #[must_use]
+    pub fn next_fork(&self, epoch: Epoch) -> Option<(Version, Epoch)> {
+        self.later_forks()
+            .filter(|(_, scheduled)| *scheduled > epoch)
+            .min_by_key(|(_, scheduled)| *scheduled)
+    }
+
+    /// `compute_fork_version`: Gloas, or the latest fork after it whose epoch has come.
     #[must_use]
     pub fn fork_version(&self, epoch: Epoch) -> Version {
-        match self.next_fork_version {
-            Some(version) if epoch >= self.next_fork_epoch => version,
-            _ => self.gloas_fork_version,
-        }
+        self.later_forks()
+            .filter(|(_, scheduled)| *scheduled <= epoch)
+            .max_by_key(|(_, scheduled)| *scheduled)
+            .map_or(self.gloas_fork_version, |(version, _)| version)
     }
 
     /// Every digest this network has from Gloas on, each with the epoch it starts at: one
@@ -251,7 +300,7 @@ impl NetworkSpec {
             .map(|entry| entry.epoch)
             .filter(|epoch| *epoch > self.gloas_fork_epoch)
             .chain([self.gloas_fork_epoch])
-            .chain(self.next_fork_version.map(|_| self.next_fork_epoch))
+            .chain(self.later_forks().map(|(_, epoch)| epoch))
             .filter(|epoch| *epoch != u64::MAX)
             .collect();
         epochs.sort_unstable();
@@ -278,27 +327,21 @@ impl NetworkSpec {
     /// (`specs/fulu/p2p-interface.md`, "Next fork digest").
     #[must_use]
     pub fn next_fork_digest(&self, genesis_validators_root: Bytes32, epoch: Epoch) -> ForkDigest {
+        let next_fork = self.next_fork(epoch);
         let next_schedule = self
             .blob_schedule
             .iter()
             .map(|entry| entry.epoch)
             .filter(|scheduled| {
-                *scheduled > epoch
-                    && (*scheduled < self.next_fork_epoch || self.is_next_fork_past(epoch))
+                *scheduled > epoch && next_fork.is_none_or(|(_, fork)| *scheduled < fork)
             })
             .min();
-        match (next_schedule, self.next_fork_version) {
+        match (next_schedule, next_fork) {
             (Some(scheduled), _) => self.fork_digest(genesis_validators_root, scheduled),
-            (None, Some(version))
-                if self.next_fork_epoch != u64::MAX && !self.is_next_fork_past(epoch) =>
-            {
-                compute_fork_digest(
-                    version,
-                    genesis_validators_root,
-                    self.blob_parameters(self.next_fork_epoch),
-                )
+            (None, Some((version, fork))) => {
+                compute_fork_digest(version, genesis_validators_root, self.blob_parameters(fork))
             }
-            (None, _) => [0; 4],
+            (None, None) => [0; 4],
         }
     }
 
@@ -375,6 +418,14 @@ struct RawConfig {
     heze_fork_version: Option<Scalar>,
     #[serde(rename = "HEZE_FORK_EPOCH")]
     heze_fork_epoch: Option<Scalar>,
+    #[serde(rename = "PQ_FORK_VERSION")]
+    pq_fork_version: Option<Scalar>,
+    #[serde(rename = "PQ_FORK_EPOCH")]
+    pq_fork_epoch: Option<Scalar>,
+    #[serde(rename = "X_MAX_COMMITTEE_COUNT_PER_SLOT")]
+    x_max_committee_count_per_slot: Option<Scalar>,
+    #[serde(rename = "X_COMMITTEE_COUNTS")]
+    x_committee_counts: Option<Vec<Scalar>>,
     #[serde(rename = "ELECTRA_FORK_EPOCH")]
     electra_fork_epoch: Scalar,
     #[serde(rename = "MAX_BLOBS_PER_BLOCK_ELECTRA")]
@@ -481,8 +532,8 @@ BLOB_SCHEDULE:
         assert_eq!(spec.chain.heze_fork_version, [0x90, 0x00, 0x00, 0x38]);
         assert_eq!(spec.fork_version(3), [0x80, 0x00, 0x00, 0x38]);
         assert_eq!(spec.fork_version(4), [0x90, 0x00, 0x00, 0x38]);
-        assert!(!spec.is_next_fork_past(3));
-        assert!(spec.is_next_fork_past(4));
+        assert_eq!(spec.next_fork(3), Some(([0x90, 0x00, 0x00, 0x38], 4)));
+        assert_eq!(spec.next_fork(4), None);
 
         let root = [7; 32];
         let (before, after) = (spec.fork_digest(root, 3), spec.fork_digest(root, 4));

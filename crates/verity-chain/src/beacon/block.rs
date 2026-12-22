@@ -6,6 +6,7 @@
 //! `process_parent_execution_payload`.
 
 use libssz_types::ProgressiveList;
+use verity_types::beacon::xmss::{deposit_pubkey, xmss_pubkey};
 use verity_types::beacon::{
     Attestation, AttestationData, AttesterSlashing, BeaconBlock, BeaconBlockBody,
     BeaconBlockHeader, BeaconState, Builder, BuilderDepositRequest, BuilderExitRequest,
@@ -13,7 +14,7 @@ use verity_types::beacon::{
     ExecutionRequests, IndexedAttestation, PayloadAttestation, PendingConsolidation,
     PendingDeposit, PendingPartialWithdrawal, ProposerSlashing, SignedBlsToExecutionChange,
     SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedVoluntaryExit, SyncAggregate,
-    Withdrawal, WithdrawalRequest,
+    VoluntaryExitRequest, Withdrawal, WithdrawalRequest,
 };
 use verity_types::{Slot, ValidatorIndex, ZERO_HASH};
 
@@ -27,7 +28,7 @@ use super::pq_registration::{
     process_builder_pq_registration_request, process_validator_pq_registration_request,
     remove_builder_pq_registration, remove_validator_pq_registration,
 };
-use super::{Bls, ChainConfig, Invalid, ensure};
+use super::{Bls, ChainConfig, Invalid, ensure, preregistration, vrf, xmss};
 
 /// `process_block`.
 pub fn process_block(
@@ -39,7 +40,7 @@ pub fn process_block(
     // A block is of the fork its slot is in. The containers tell the two apart by
     // themselves, so this is also what keeps a Gloas-shaped body out of a Heze state.
     ensure!(
-        block.body.is_heze() == state.is_heze(),
+        block.body.is_heze() == state.is_heze() && block.body.is_pq() == state.is_pq(),
         "the block is not of its slot's fork"
     );
     let parent_slot = state.latest_block_header.slot;
@@ -53,6 +54,10 @@ pub fn process_block(
         process_eth1_data(state, &block.body)?;
     }
     process_operations(config, bls, state, &block.body, parent_slot)?;
+    // [Modified in PQ:EIP8390] `process_sync_aggregate` is removed.
+    if state.is_pq() {
+        return Ok(());
+    }
     process_sync_aggregate(bls, state, &block.body.sync_aggregate)
 }
 
@@ -70,8 +75,13 @@ pub fn process_parent_execution_payload(
     let requests = &block.body.parent_execution_requests;
     if bid.parent_block_hash != state.latest_execution_payload_bid.block_hash {
         // The parent was EMPTY: no execution requests are expected.
+        let empty = if requests.is_pq() {
+            ExecutionRequests::empty_pq()
+        } else {
+            ExecutionRequests::empty(requests.is_heze())
+        };
         ensure!(
-            *requests == ExecutionRequests::empty(requests.is_heze()),
+            *requests == empty,
             "execution requests accompany an empty parent payload"
         );
         return Ok(());
@@ -79,16 +89,28 @@ pub fn process_parent_execution_payload(
     // [New in Heze:EIP8483] A full parent from before the fork: its bid committed to
     // the Gloas container, which holds no registration request.
     let parent_bid = &state.latest_execution_payload_bid;
-    let requests_root =
-        if requests.is_heze() && helpers::epoch_at(parent_bid.slot) < config.heze_fork_epoch {
+    // [Modified in PQ:EIP8205:EIP8530:EIP8531] Likewise across the PQ fork: the bid
+    // committed to the Heze container, which holds none of the requests PQ adds
+    // (`compute_pre_fork_execution_requests_root`).
+    let requests_root = if requests.is_pq() {
+        if helpers::epoch_at(parent_bid.slot) < config.pq_fork_epoch {
             ensure!(
-                *requests == requests.as_gloas().into_heze(),
-                "registration requests accompany a parent payload from before Heze"
+                *requests == requests.as_heze().into_pq(),
+                "preregistrations or exits accompany a parent payload from before PQ"
             );
-            helpers::root(&requests.as_gloas())
+            helpers::root(&requests.as_heze())
         } else {
             helpers::root(requests)
-        };
+        }
+    } else if requests.is_heze() && helpers::epoch_at(parent_bid.slot) < config.heze_fork_epoch {
+        ensure!(
+            *requests == requests.as_gloas().into_heze(),
+            "registration requests accompany a parent payload from before Heze"
+        );
+        helpers::root(&requests.as_gloas())
+    } else {
+        helpers::root(requests)
+    };
     // The parent was FULL: the requests must be the ones its bid committed to.
     ensure!(
         requests_root == parent_bid.execution_requests_root,
@@ -138,12 +160,27 @@ fn apply_parent_execution_payload(
     for request in &requests.builder_exits {
         process_builder_exit_request(config, state, request)?;
     }
-    // [New in Heze:EIP8483]
-    for request in requests.validator_pq_registrations.iter().flatten() {
-        process_validator_pq_registration_request(state, request);
-    }
-    for request in requests.builder_pq_registrations.iter().flatten() {
-        process_builder_pq_registration_request(state, request);
+    if state.is_pq() {
+        // [Modified in PQ:EIP8530] The registration requests are no longer processed.
+        // [New in PQ:EIP8205]
+        for request in requests.validator_preregistrations.iter().flatten() {
+            preregistration::process_validator_preregistration_request(state, request);
+        }
+        for request in requests.builder_preregistrations.iter().flatten() {
+            preregistration::process_builder_preregistration_request(state, request);
+        }
+        // [New in PQ:EIP8531]
+        for request in requests.voluntary_exits.iter().flatten() {
+            process_voluntary_exit_request(config, state, request)?;
+        }
+    } else {
+        // [New in Heze:EIP8483]
+        for request in requests.validator_pq_registrations.iter().flatten() {
+            process_validator_pq_registration_request(state, request);
+        }
+        for request in requests.builder_pq_registrations.iter().flatten() {
+            process_builder_pq_registration_request(state, request);
+        }
     }
 
     let _ = state
@@ -155,6 +192,21 @@ fn apply_parent_execution_payload(
 
 /// `process_deposit_request` (Fulu form).
 pub fn process_deposit_request(state: &mut BeaconState, request: &DepositRequest) {
+    // [New in PQ:EIP8205] A deposit for a preregistered key must name the credentials
+    // and the VRF root it was preregistered with, and uses the preregistration up.
+    if state.is_pq() {
+        let pubkey = xmss_pubkey(&xmss::deposit_key(state, &request.pubkey));
+        if let Some(preregistration) =
+            preregistration::validator_preregistration(state, &pubkey, false)
+        {
+            if request.withdrawal_credentials != preregistration.withdrawal_credentials
+                || request.signature[..40] != preregistration.vrf_root
+            {
+                return;
+            }
+            preregistration::validator_preregistration(state, &pubkey, true);
+        }
+    }
     state.pending_deposits.push(PendingDeposit {
         pubkey: request.pubkey,
         withdrawal_credentials: request.withdrawal_credentials,
@@ -322,7 +374,20 @@ pub fn process_builder_deposit_request(
         return Ok(());
     }
     let current_epoch = helpers::current_epoch(state);
-    if let Some(index) = builder_index(state, &request.pubkey) {
+    // [New in PQ:EIP8530] The key the deposit is for, and [New in PQ:EIP8205] the
+    // preregistration it must agree with and uses up.
+    let pubkey = xmss::deposit_key(state, &request.pubkey);
+    if state.is_pq() {
+        let key = xmss_pubkey(&pubkey);
+        if let Some(preregistration) = preregistration::builder_preregistration(state, &key, false)
+        {
+            if request.withdrawal_credentials != preregistration.withdrawal_credentials {
+                return Ok(());
+            }
+            preregistration::builder_preregistration(state, &key, true);
+        }
+    }
+    if let Some(index) = builder_index(state, &pubkey) {
         return state.builders.edit(|builders| {
             let builder = &mut builders[index];
             // An exited and swept builder that is topped up waits out the delay again.
@@ -337,25 +402,34 @@ pub fn process_builder_deposit_request(
             Ok(())
         });
     }
-    if !is_valid_deposit_signature(
-        config,
-        bls,
-        helpers::DOMAIN_BUILDER_DEPOSIT,
-        &request.pubkey,
-        &request.withdrawal_credentials,
-        request.amount,
-        &request.signature,
-    ) {
+    // [Modified in PQ:EIP8530] A deposit carries no signature, so none is verified.
+    if !state.is_pq()
+        && !is_valid_deposit_signature(
+            config,
+            bls,
+            helpers::DOMAIN_BUILDER_DEPOSIT,
+            &request.pubkey,
+            &request.withdrawal_credentials,
+            request.amount,
+            &request.signature,
+        )
+    {
         return Ok(());
     }
     // `add_builder_to_registry`: reuse the first exited and swept slot, else append.
     let builder = Builder {
-        pubkey: request.pubkey,
+        pubkey,
         version: helpers::PAYLOAD_BUILDER_VERSION,
         execution_address: helpers::credential_address(&request.withdrawal_credentials),
         balance: request.amount,
         deposit_epoch: current_epoch,
-        withdrawable_epoch: FAR_FUTURE_EPOCH,
+        // [New in PQ:EIP8530] Nobody can sign for the key derived from a BLS key: its
+        // builder is exited at once (`initiate_builder_exit`).
+        withdrawable_epoch: if pubkey == request.pubkey {
+            FAR_FUTURE_EPOCH
+        } else {
+            current_epoch + config.min_builder_withdrawability_delay
+        },
     };
     state.builders.edit(|builders| {
         let reusable = builders.iter().position(|existing| {
@@ -376,7 +450,13 @@ pub fn process_builder_exit_request(
     state: &mut BeaconState,
     request: &BuilderExitRequest,
 ) -> Result<(), Invalid> {
-    let Some(index) = builder_index(state, &request.pubkey) else {
+    // [Modified in PQ:EIP8530] The builder is named by the last 40 bytes of the key.
+    let pubkey = if state.is_pq() {
+        deposit_pubkey(&xmss_pubkey(&request.pubkey))
+    } else {
+        request.pubkey
+    };
+    let Some(index) = builder_index(state, &pubkey) else {
         return Ok(());
     };
     if !helpers::is_active_builder(state, index as u64)?
@@ -437,6 +517,30 @@ fn process_randao(
     body: &BeaconBlockBody,
 ) -> Result<(), Invalid> {
     let epoch = helpers::current_epoch(state);
+    // [Modified in PQ:EIP8530] The reveal is the proposer's VRF proof for the slot, and
+    // the secret it reveals replaces the mix together with the previous one.
+    if state.is_pq() {
+        let reveal = body
+            .vrf_reveal
+            .as_ref()
+            .ok_or(Invalid("the block has no VRF reveal"))?;
+        ensure!(
+            vrf::is_valid_vrf_proof(
+                state,
+                helpers::beacon_proposer_index(state),
+                state.slot,
+                reveal
+            ),
+            "the RANDAO reveal is invalid"
+        );
+        let mut domain = [0u8; 4];
+        domain[0] = helpers::DOMAIN_RANDAO;
+        let mix = helpers::sha256(&[&helpers::randao_mix(state, epoch), &reveal[0], &domain]);
+        state.randao_mixes.edit(|mixes| {
+            mixes[at(epoch % helpers::EPOCHS_PER_HISTORICAL_VECTOR)] = mix;
+        });
+        return Ok(());
+    }
     let proposer = helpers::validator(state, helpers::beacon_proposer_index(state))?;
     let domain = helpers::domain(state, helpers::DOMAIN_RANDAO, epoch);
     ensure!(
@@ -714,8 +818,14 @@ pub fn process_execution_payload_bid(
 
     if builder_index == BUILDER_INDEX_SELF_BUILD {
         ensure!(amount == 0, "a self-built bid carries a value");
+        // [Modified in PQ:EIP8530] `XMSSSignature()` where the point at infinity was.
         ensure!(
-            signed_bid.signature == helpers::G2_POINT_AT_INFINITY,
+            if state.is_pq() {
+                signed_bid.xmss_signature == Some(Default::default())
+            } else {
+                signed_bid.signature == helpers::G2_POINT_AT_INFINITY
+                    && signed_bid.xmss_signature.is_none()
+            },
             "a self-built bid carries a signature"
         );
     } else {
@@ -741,10 +851,13 @@ pub fn process_execution_payload_bid(
             helpers::current_epoch(state),
         );
         ensure!(
-            bls.verify(
+            xmss::verify(
+                bls,
+                state,
                 &builder.pubkey,
                 &helpers::signing_root(bid, domain),
-                &signed_bid.signature
+                &signed_bid.signature,
+                signed_bid.xmss_signature.as_ref()
             ),
             "the bid's signature is invalid"
         );
@@ -818,7 +931,47 @@ fn process_operations(
     // only into the future, and seeds read mixes the block cannot touch.
     let mut committees: Vec<Committees> = Vec::with_capacity(2);
     for attestation in &body.attestations {
-        process_attestation(bls, state, attestation, parent_slot, &mut committees)?;
+        process_attestation(
+            config,
+            bls,
+            state,
+            attestation,
+            parent_slot,
+            &mut committees,
+        )?;
+    }
+    // [Modified in PQ:EIP8530:EIP8531] One proof for the signatures of every attestation
+    // (`process_stark`), and no exit, credential change or payload attestation: the
+    // body has none.
+    if state.is_pq() {
+        ensure!(
+            body.attestations.len() <= verity_types::beacon::preset::MAX_ATTESTATIONS_PQ,
+            "the block carries too many attestations"
+        );
+        let proof = body
+            .proof
+            .as_ref()
+            .ok_or(Invalid("the block has no proof"))?;
+        // A STARK cannot prove an empty set of claims.
+        if body.attestations.is_empty() {
+            ensure!(proof.is_empty(), "a proof accompanies no attestation");
+            return Ok(());
+        }
+        let mut statements = Vec::new();
+        for attestation in &body.attestations {
+            let committees = committees_of(
+                &mut committees,
+                config,
+                state,
+                attestation.data.target.epoch,
+            );
+            statements.extend(xmss::attestation_statements(state, committees, attestation));
+        }
+        ensure!(
+            bls.stark_verify_aggregates(&statements, proof),
+            "the block's proof of its attestations is invalid"
+        );
+        return Ok(());
     }
     for exit in &body.voluntary_exits {
         process_voluntary_exit(config, bls, state, exit)?;
@@ -860,10 +1013,13 @@ pub fn process_proposer_slashing(
             helpers::epoch_at(signed.message.slot),
         );
         ensure!(
-            bls.verify(
+            xmss::verify(
+                bls,
+                state,
                 &proposer.pubkey,
                 &helpers::signing_root(&signed.message, domain),
-                &signed.signature
+                &signed.signature,
+                signed.xmss_signature.as_ref()
             ),
             "a proposer slashing's header signature is invalid"
         );
@@ -878,6 +1034,7 @@ pub(super) fn is_valid_indexed_attestation(
     indices: &[u64],
     data: &AttestationData,
     signature: &[u8; 96],
+    proof: Option<&[u8]>,
 ) -> bool {
     if indices.is_empty()
         || indices.len() as u64
@@ -899,7 +1056,19 @@ pub(super) fn is_valid_indexed_attestation(
         return false;
     };
     let domain = helpers::domain(state, helpers::DOMAIN_BEACON_ATTESTER, data.target.epoch);
-    bls.fast_aggregate_verify(&pubkeys, &helpers::signing_root(data, domain), signature)
+    let signing_root = helpers::signing_root(data, domain);
+    // [Modified in PQ:EIP8530] A STARK proof of the attesters' signatures.
+    match (state.is_pq(), proof) {
+        (true, Some(proof)) => bls.stark_verify_aggregates(
+            &[xmss::XmssAggregateStatement {
+                pubkeys: pubkeys.iter().map(xmss_pubkey).collect(),
+                message: xmss::message(&signing_root),
+            }],
+            proof,
+        ),
+        (false, None) => bls.fast_aggregate_verify(&pubkeys, &signing_root, signature),
+        _ => false,
+    }
 }
 
 fn indexed(attestation: &IndexedAttestation) -> Vec<u64> {
@@ -934,13 +1103,15 @@ pub fn process_attester_slashing(
             state,
             &indices_1,
             data_1,
-            &slashing.attestation_1.signature
+            &slashing.attestation_1.signature,
+            slashing.attestation_1.proof.as_deref()
         ) && is_valid_indexed_attestation(
             bls,
             state,
             &indices_2,
             data_2,
-            &slashing.attestation_2.signature
+            &slashing.attestation_2.signature,
+            slashing.attestation_2.proof.as_deref()
         ),
         "an attester slashing's attestation is invalid"
     );
@@ -965,6 +1136,7 @@ pub fn process_attester_slashing(
 /// The committees of `epoch`, computed on first use.
 fn committees_of<'a>(
     cache: &'a mut Vec<Committees>,
+    config: &ChainConfig,
     state: &BeaconState,
     epoch: u64,
 ) -> &'a Committees {
@@ -974,7 +1146,7 @@ fn committees_of<'a>(
     {
         Some(position) => position,
         None => {
-            cache.push(Committees::new(state, epoch));
+            cache.push(Committees::new(config, state, epoch));
             cache.len() - 1
         }
     };
@@ -1034,6 +1206,7 @@ fn is_attestation_same_slot(state: &BeaconState, data: &AttestationData) -> Resu
 /// `process_attestation`. Every check precedes the first write, so a refused attestation
 /// leaves `state` as it was — which is what lets a proposer try candidates one by one.
 pub fn process_attestation(
+    config: &ChainConfig,
     bls: &impl Bls,
     state: &mut BeaconState,
     attestation: &Attestation,
@@ -1051,8 +1224,15 @@ pub fn process_attestation(
         data.target.epoch == helpers::epoch_at(data.slot),
         "the attestation's target epoch is not its slot's"
     );
+    // [Modified in PQ:EIP8530] `MIN_ATTESTATION_INCLUSION_DELAY_PQ`: aggregation takes a
+    // slot of its own.
+    let min_inclusion_delay = if state.is_pq() {
+        MIN_ATTESTATION_INCLUSION_DELAY_PQ
+    } else {
+        helpers::MIN_ATTESTATION_INCLUSION_DELAY
+    };
     ensure!(
-        data.slot.0 + helpers::MIN_ATTESTATION_INCLUSION_DELAY <= state.slot.0,
+        data.slot.0 + min_inclusion_delay <= state.slot.0,
         "the attestation is included too early"
     );
     ensure!(
@@ -1060,7 +1240,10 @@ pub fn process_attestation(
         "the attestation's payload index is not 0 or 1"
     );
 
-    let attesters = attesting_indices(committees_of(cache, state, data.target.epoch), attestation)?;
+    let attesters = attesting_indices(
+        committees_of(cache, config, state, data.target.epoch),
+        attestation,
+    )?;
 
     // `get_attestation_participation_flag_indices`.
     let justified = if is_current {
@@ -1078,9 +1261,16 @@ pub fn process_attestation(
         ensure!(data.index == 0, "a same-slot attestation signals a payload");
         true
     } else {
+        // [Modified in PQ:EIP8530] With a delay of two slots the block voted for may be
+        // the grandparent: its payload's availability is looked up at its own slot.
+        let block_slot = if state.is_pq() {
+            latest_block_slot(state, data.slot, parent_slot)?
+        } else {
+            parent_slot
+        };
         let available = state
             .execution_payload_availability
-            .get(at(parent_slot.0 % SLOTS_PER_HISTORICAL_ROOT))
+            .get(at(block_slot.0 % SLOTS_PER_HISTORICAL_ROOT))
             .unwrap_or(false);
         data.index == u64::from(available)
     };
@@ -1091,11 +1281,21 @@ pub fn process_attestation(
     let flags = [
         inclusion_delay <= SLOTS_PER_EPOCH.isqrt(),
         matching_target,
-        matching_head && inclusion_delay == helpers::MIN_ATTESTATION_INCLUSION_DELAY,
+        matching_head && inclusion_delay == min_inclusion_delay,
     ];
 
+    // [Modified in PQ:EIP8530] An attestation carries no signature: the block's proof
+    // covers them all (`process_operations`).
     ensure!(
-        is_valid_indexed_attestation(bls, state, &attesters, data, &attestation.signature),
+        state.is_pq()
+            || is_valid_indexed_attestation(
+                bls,
+                state,
+                &attesters,
+                data,
+                &attestation.signature,
+                None
+            ),
         "the attestation's signature is invalid"
     );
 
@@ -1381,10 +1581,13 @@ pub fn verify_execution_payload_envelope(
         helpers::current_epoch(state),
     );
     ensure!(
-        bls.verify(
+        xmss::verify(
+            bls,
+            state,
             &pubkey,
             &helpers::signing_root(envelope, domain),
-            &signed_envelope.signature
+            &signed_envelope.signature,
+            signed_envelope.xmss_signature.as_ref()
         ),
         "the envelope's signature is invalid"
     );
@@ -1405,7 +1608,8 @@ pub fn verify_execution_payload_envelope(
     // The envelope is of its slot's fork: its requests are the container that fork has.
     // A client with one type per fork cannot decode the other's; this is that refusal.
     ensure!(
-        envelope.execution_requests.is_heze() == state.is_heze(),
+        envelope.execution_requests.is_heze() == state.is_heze()
+            && envelope.execution_requests.is_pq() == state.is_pq(),
         "the envelope is not of its slot's fork"
     );
     let bid = &state.latest_execution_payload_bid;
@@ -1430,4 +1634,49 @@ pub fn verify_execution_payload_envelope(
         "the payload's withdrawals are not the ones the state expects"
     );
     Ok(())
+}
+
+/// `MIN_ATTESTATION_INCLUSION_DELAY_PQ`.
+pub const MIN_ATTESTATION_INCLUSION_DELAY_PQ: u64 = 2;
+
+/// `get_latest_block_slot`: the slot of the latest block at or before `slot`, where
+/// `parent_slot` is the slot of the parent of the block being processed.
+pub fn latest_block_slot(
+    state: &BeaconState,
+    mut slot: Slot,
+    parent_slot: Slot,
+) -> Result<Slot, Invalid> {
+    if parent_slot <= slot {
+        return Ok(parent_slot);
+    }
+    let block_root = helpers::block_root_at_slot(state, slot)?;
+    while slot.0 > 0
+        && slot.0 + SLOTS_PER_HISTORICAL_ROOT > state.slot.0
+        && helpers::block_root_at_slot(state, Slot(slot.0 - 1))? == block_root
+    {
+        slot = Slot(slot.0 - 1);
+    }
+    Ok(slot)
+}
+
+/// `process_voluntary_exit_request`: the exit of the validator with the request's key, if
+/// it can exit. The execution layer's system contract has checked the signature.
+pub fn process_voluntary_exit_request(
+    config: &ChainConfig,
+    state: &mut BeaconState,
+    request: &VoluntaryExitRequest,
+) -> Result<(), Invalid> {
+    let Some(index) = helpers::validator_index(state, &deposit_pubkey(&request.pubkey)) else {
+        return Ok(());
+    };
+    let validator = helpers::validator(state, index)?;
+    let current_epoch = helpers::current_epoch(state);
+    if !helpers::is_active(validator, current_epoch)
+        || validator.exit_epoch != FAR_FUTURE_EPOCH
+        || current_epoch < validator.activation_epoch + config.shard_committee_period
+        || helpers::pending_balance_to_withdraw(state, index) != 0
+    {
+        return Ok(());
+    }
+    helpers::initiate_validator_exit(config, state, index)
 }

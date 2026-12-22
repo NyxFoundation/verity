@@ -123,6 +123,8 @@ mod tests {
 
     fn spec() -> crate::beacon::NetworkSpec {
         crate::beacon::NetworkSpec {
+            pq_fork_epoch: u64::MAX,
+            pq_fork_version: None,
             gloas_fork_version: [0x80, 0, 0, 0x38],
             gloas_fork_epoch: 0,
             next_fork_version: None,
@@ -148,6 +150,7 @@ mod tests {
             next_fork_digest: [0; 4],
             custody_group_count: 8,
             all_subnets: true,
+            pq: false,
         }
     }
 

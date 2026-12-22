@@ -44,6 +44,9 @@ pub struct RecordFields {
     pub custody_group_count: u64,
     /// Whether the node joins every attestation and sync-committee subnet, or none.
     pub all_subnets: bool,
+    /// Whether the record is made on the fork without sync committees (EIP-8390,
+    /// EIP-8530): sixteen attestation subnets, and no `syncnets` entry.
+    pub pq: bool,
 }
 
 /// Builds and signs the record, and returns it with the key that signs its updates.
@@ -70,15 +73,22 @@ pub fn local_record(
     if let Some(address) = fields.address {
         builder.ip4(address);
     }
-    let record = builder
+    let mut attnets = [subnets; 8];
+    if fields.pq {
+        attnets[2..].fill(0);
+    }
+    builder
         .tcp4(fields.tcp_port)
         .udp4(fields.udp_port)
         .add_value("quic", &fields.quic_port)
         .add_value("eth2", &enr_fork_id(fields.fork_digest, fields.epoch, spec))
         .add_value("nfd", &fields.next_fork_digest)
         // `Bitvector[64]` and `Bitvector[4]`, as SSZ.
-        .add_value("attnets", &[subnets; 8])
-        .add_value("syncnets", &[subnets & 0x0f; 1])
+        .add_value("attnets", &attnets);
+    if !fields.pq {
+        builder.add_value("syncnets", &[subnets & 0x0f; 1]);
+    }
+    let record = builder
         .add_value("cgc", &fields.custody_group_count)
         .build(&key)
         .map_err(|error| format!("cannot build the record: {error}"))?;
@@ -88,14 +98,9 @@ pub fn local_record(
 /// `ENRForkID` as SSZ: the current digest, then the next fork's version and epoch — or the
 /// current version and the far-future epoch when none is scheduled.
 fn enr_fork_id(fork_digest: ForkDigest, epoch: u64, spec: &NetworkSpec) -> [u8; 16] {
-    let (next_version, next_epoch) = match spec.next_fork_version {
-        Some(version)
-            if spec.next_fork_epoch != FAR_FUTURE_EPOCH && !spec.is_next_fork_past(epoch) =>
-        {
-            (version, spec.next_fork_epoch)
-        }
-        Some(_) | None => (spec.fork_version(epoch), FAR_FUTURE_EPOCH),
-    };
+    let (next_version, next_epoch) = spec
+        .next_fork(epoch)
+        .unwrap_or((spec.fork_version(epoch), FAR_FUTURE_EPOCH));
     let mut id = [0u8; 16];
     id[..4].copy_from_slice(&fork_digest);
     id[4..8].copy_from_slice(&next_version);
@@ -112,6 +117,8 @@ mod tests {
 
     fn spec() -> NetworkSpec {
         NetworkSpec {
+            pq_fork_epoch: u64::MAX,
+            pq_fork_version: None,
             gloas_fork_version: [0x80, 0, 0, 0x38],
             gloas_fork_epoch: 0,
             next_fork_version: Some([0x90, 0, 0, 0x38]),
@@ -139,6 +146,7 @@ mod tests {
             next_fork_digest: [0; 4],
             custody_group_count: 8,
             all_subnets: true,
+            pq: false,
         };
         let (record, _) = local_record(&keypair, &fields, &spec()).expect("a record");
         let text = record.to_base64();

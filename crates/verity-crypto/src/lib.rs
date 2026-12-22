@@ -46,6 +46,8 @@ pub mod keystore;
 pub mod kzg;
 pub mod scheme;
 pub mod signature;
+pub mod vrf;
+pub mod xmss;
 
 pub use aggregate::{
     MultiMessageProof, SingleMessageProof, aggregate_single_message, merge_single_message_proofs,

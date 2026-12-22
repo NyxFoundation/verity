@@ -4,8 +4,10 @@
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::ProgressiveList;
 
+use super::layout::signed;
 use super::limit::Limited;
 use super::preset;
+use super::xmss::XmssSignature;
 use super::{BlsSignature, ExecutionAddress};
 use crate::primitives::{Bytes32, Slot, ValidatorIndex};
 
@@ -43,12 +45,22 @@ pub struct ProposerPreferences {
     pub target_gas_limit: u64,
 }
 
-/// The `proposer_preferences` gossip payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+/// The `proposer_preferences` gossip payload. Signed with BLS, or from PQ on with
+/// leanXMSS.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedProposerPreferences {
     pub message: ProposerPreferences,
     pub signature: BlsSignature,
+    pub xmss_signature: Option<XmssSignature>,
 }
+
+signed!(
+    SignedProposerPreferences {
+        message: ProposerPreferences
+    },
+    GloasSignedPreferences,
+    PqSignedPreferences
+);
 
 /// `DataColumn`: at most `MAX_BLOB_COMMITMENTS_PER_BLOCK` of them.
 pub type DataColumn = Limited<ProgressiveList<Cell>, { preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>;

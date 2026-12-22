@@ -30,10 +30,12 @@
 //! stated in `verity_node::beacon`.
 
 use std::net::{IpAddr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use verity_node::beacon::signer::KeyRanges;
 use verity_node::beacon::{
     BeaconNode, BeaconNodeConfig, EngineConfig, NetworkSpec, ValidatorConfig,
 };
@@ -218,9 +220,26 @@ struct BeaconArgs {
     jwt_secret: Option<PathBuf>,
 
     /// File holding one BLS secret key per line, as hex: the validators to perform duties
-    /// for. Devnet key handling — there is no keystore and no remote signer.
+    /// for. From the fork that replaces BLS a line is a leanXMSS seed and a VRF seed
+    /// instead. Devnet key handling — there is no keystore and no remote signer.
     #[arg(long, value_name = "PATH", requires = "execution_endpoint")]
     validator_keys: Option<PathBuf>,
+
+    /// The leaves the network's leanXMSS keys are built over, `first:last`, both included.
+    /// A key's public key depends on it. Needed with seeds in `--validator-keys`.
+    #[arg(long, value_name = "FIRST:LAST", requires = "validator_keys", value_parser = parse_range)]
+    xmss_leaves: Option<RangeInclusive<u32>>,
+
+    /// The slots the network's VRF trees are built over, `first:last`, both included. A
+    /// tree's root depends on it. Needed with seeds in `--validator-keys`.
+    #[arg(long, value_name = "FIRST:LAST", requires = "validator_keys", value_parser = parse_range)]
+    vrf_slots: Option<RangeInclusive<u32>>,
+
+    /// The first leanXMSS leaf no signer of these keys has signed at. Give it when the
+    /// keys signed elsewhere before: a leaf used twice lets anyone forge at it. Defaults
+    /// to the first leaf of `--xmss-leaves`, and never moves a recorded leaf down.
+    #[arg(long, value_name = "LEAF", requires = "xmss_leaves")]
+    xmss_first_leaf: Option<u32>,
 
     /// File the slashing-protection record is kept in; created when absent. Defaults to
     /// the keys file's path with `.protection` appended. Losing it while the keys stay in
@@ -242,6 +261,17 @@ struct BeaconArgs {
     /// Log at DEBUG instead of INFO.
     #[arg(short, long)]
     verbose: bool,
+}
+
+/// A range of leaves or slots, `first:last`, both included.
+fn parse_range(text: &str) -> Result<RangeInclusive<u32>, String> {
+    let bounds = text
+        .split_once(':')
+        .and_then(|(first, last)| Some((first.parse::<u32>().ok()?, last.parse::<u32>().ok()?)));
+    match bounds {
+        Some((first, last)) if first <= last => Ok(first..=last),
+        _ => Err("a range is first:last, both included".to_string()),
+    }
 }
 
 /// An execution address: 20 bytes of hex, with or without `0x`.
@@ -393,6 +423,11 @@ async fn run_beacon(args: BeaconArgs) -> Result<(), verity_node::error::NodeErro
                 PathBuf::from(path)
             }),
             keys,
+            key_ranges: KeyRanges {
+                xmss_leaves: args.xmss_leaves.clone(),
+                vrf_slots: args.vrf_slots.clone(),
+                first_leaf: args.xmss_first_leaf,
+            },
             fee_recipient: args.fee_recipient.unwrap_or_default(),
             graffiti,
             target_gas_limit: args.target_gas_limit,

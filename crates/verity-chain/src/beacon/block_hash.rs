@@ -183,6 +183,19 @@ fn requests_hash(requests: &ExecutionRequests) -> Bytes32 {
             || (true, Vec::new()),
             |list| (list.is_empty(), list.to_ssz()),
         ),
+        // [New in PQ:EIP8205:EIP8531] Types 0x07, 0x08 and 0x09.
+        requests.validator_preregistrations.as_ref().map_or_else(
+            || (true, Vec::new()),
+            |list| (list.is_empty(), list.to_ssz()),
+        ),
+        requests.builder_preregistrations.as_ref().map_or_else(
+            || (true, Vec::new()),
+            |list| (list.is_empty(), list.to_ssz()),
+        ),
+        requests.voluntary_exits.as_ref().map_or_else(
+            || (true, Vec::new()),
+            |list| (list.is_empty(), list.to_ssz()),
+        ),
     ];
     let mut hashes = Vec::new();
     for (request_type, (empty, ssz)) in (0u8..).zip(&lists) {
@@ -377,6 +390,9 @@ mod tests {
         let requests = ExecutionRequests {
             validator_pq_registrations: None,
             builder_pq_registrations: None,
+            validator_preregistrations: None,
+            builder_preregistrations: None,
+            voluntary_exits: None,
             deposits: ProgressiveList::new(),
             withdrawals: verity_types::beacon::WithdrawalRequests::from(vec![WithdrawalRequest {
                 source_address: [0x88; 20],

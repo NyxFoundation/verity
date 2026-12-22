@@ -31,6 +31,8 @@ pub enum Protocol {
     Ping,
     /// The peer's subnets and custody, version 3 (Fulu: adds `custody_group_count`).
     MetaData,
+    /// The same, version 4 (EIP-8390: without `syncnets`, there being no sync committee).
+    MetaDataV4,
     /// Blocks by slot range, version 2 (fork-digest context per chunk).
     BlocksByRange,
     /// Blocks by root, version 2.
@@ -52,6 +54,7 @@ impl AsRef<str> for Protocol {
             Self::Goodbye => "/eth2/beacon_chain/req/goodbye/1/ssz_snappy",
             Self::Ping => "/eth2/beacon_chain/req/ping/1/ssz_snappy",
             Self::MetaData => "/eth2/beacon_chain/req/metadata/3/ssz_snappy",
+            Self::MetaDataV4 => "/eth2/beacon_chain/req/metadata/4/ssz_snappy",
             Self::BlocksByRange => "/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy",
             Self::BlocksByRoot => "/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy",
             Self::EnvelopesByRange => {
