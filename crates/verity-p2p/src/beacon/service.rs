@@ -155,6 +155,11 @@ enum Command {
     Disconnect {
         peer: PeerId,
     },
+    Rejoin {
+        fork_digest: ForkDigest,
+        topics: Vec<GossipKind>,
+        metadata: MetaData,
+    },
 }
 
 /// A cloneable handle to the network task.
@@ -249,6 +254,24 @@ impl BeaconHandle {
         self.send(Command::Disconnect { peer }).await
     }
 
+    /// Moves the node to `fork_digest`: leaves the channels it is on, joins `topics` on
+    /// the new digest, and answers `MetaData` requests with `metadata` from now on. What a
+    /// fork changes on the wire, and what a rotation of the subnets joined does. Channels
+    /// that stay — same kind, same digest — are not left.
+    pub async fn rejoin(
+        &self,
+        fork_digest: ForkDigest,
+        topics: Vec<GossipKind>,
+        metadata: MetaData,
+    ) -> Result<(), CommandError> {
+        self.send(Command::Rejoin {
+            fork_digest,
+            topics,
+            metadata,
+        })
+        .await
+    }
+
     async fn send(&self, command: Command) -> Result<(), CommandError> {
         self.commands
             .send(command)
@@ -304,6 +327,7 @@ pub async fn spawn(
         control_events: control_tx,
         pending: HashMap::new(),
         fork_digest: config.fork_digest,
+        topics: config.topics,
         metadata: config.metadata,
         counters: Arc::clone(&counters),
         ready: Some(ready_tx),
@@ -366,6 +390,8 @@ struct Service {
     pending:
         HashMap<(Protocol, OutboundRequestId), oneshot::Sender<Result<Response, RequestError>>>,
     fork_digest: ForkDigest,
+    /// The channels joined, on `fork_digest`.
+    topics: Vec<GossipKind>,
     metadata: MetaData,
     counters: Arc<NetworkCounters>,
     ready: Option<oneshot::Sender<Result<(), String>>>,
@@ -455,7 +481,33 @@ impl Service {
             Command::Disconnect { peer } => {
                 let _ = self.swarm.disconnect_peer_id(peer);
             }
+            Command::Rejoin {
+                fork_digest,
+                topics,
+                metadata,
+            } => self.rejoin(fork_digest, topics, metadata),
         }
+    }
+
+    fn rejoin(&mut self, fork_digest: ForkDigest, topics: Vec<GossipKind>, metadata: MetaData) {
+        let moved = fork_digest != self.fork_digest;
+        let gossipsub = &mut self.swarm.behaviour_mut().gossipsub;
+        for kind in &self.topics {
+            if moved || !topics.contains(kind) {
+                let topic = GossipTopic::new(*kind, self.fork_digest);
+                gossipsub.unsubscribe(&IdentTopic::new(topic.to_string()));
+            }
+        }
+        for kind in &topics {
+            if moved || !self.topics.contains(kind) {
+                let topic = GossipTopic::new(*kind, fork_digest);
+                // Refused only by a subscription filter, and none is set.
+                let _ = gossipsub.subscribe(&IdentTopic::new(topic.to_string()));
+            }
+        }
+        self.fork_digest = fork_digest;
+        self.topics = topics;
+        self.metadata = metadata;
     }
 
     fn publish(&mut self, kind: GossipKind, payload: &[u8]) -> Result<(), PublishError> {

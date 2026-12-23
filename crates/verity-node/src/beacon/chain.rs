@@ -49,7 +49,7 @@ use verity_chain::beacon::fork_choice::{
 };
 use verity_chain::beacon::gossip::{self, SEEN, Seen};
 use verity_chain::beacon::validator::{
-    self, BlockInputs, Pool, ProposalContext, PtcVote, Signing, SlotVotes,
+    self, AggregateInputs, BlockInputs, Pool, ProposalContext, PtcVote, SlotVotes,
 };
 use verity_chain::beacon::xmss::{self, XmssAggregateStatement};
 use verity_chain::beacon::{
@@ -154,6 +154,38 @@ impl Bls for BlstVerifier {
             .collect();
         verity_crypto::xmss::aggregate(&signed)
     }
+
+    fn stark_merge_proofs(
+        &self,
+        proofs: &[(XmssAggregateStatement, Vec<u8>)],
+        statements: &[XmssAggregateStatement],
+        signatures: &[Vec<XmssSignature>],
+    ) -> Option<Vec<u8>> {
+        let children: Vec<_> = proofs
+            .iter()
+            .map(|(statement, proof)| {
+                (
+                    xmss::claims(core::slice::from_ref(statement)),
+                    proof.clone(),
+                )
+            })
+            .collect();
+        let signed: Vec<_> = xmss::claims(statements)
+            .into_iter()
+            .zip(signatures.iter().flatten())
+            .map(|((pubkey, message), signature)| (pubkey, message, *signature.as_bytes()))
+            .collect();
+        let started = std::time::Instant::now();
+        let proof = verity_crypto::xmss::merge(&children, &signed);
+        tracing::info!(
+            aggregates = children.len(),
+            committees_from_votes = statements.len(),
+            proved = proof.is_some(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "block proof merged"
+        );
+        proof
+    }
 }
 
 /// `verity-crypto`'s KZG, as the capability a column sidecar is checked with.
@@ -245,6 +277,10 @@ pub enum Gossip {
     Contribution(SignedContributionAndProof),
     /// `proposer_preferences`.
     Preferences(SignedProposerPreferences),
+    /// `proposer_slashing`.
+    ProposerSlashing(verity_types::beacon::ProposerSlashing),
+    /// `attester_slashing`.
+    AttesterSlashing(verity_types::beacon::AttesterSlashing),
     /// `execution_payload_bid`.
     Bid(SignedExecutionPayloadBid),
     /// `data_column_sidecar_{subnet}`; no subnet for one fetched by request or built here.
@@ -295,12 +331,13 @@ enum Command {
     Proposal(Slot, Validators, Reply<Option<ProposalContext>>),
     Produce(Box<Production>, Reply<BeaconBlock>),
     Aggregate(Box<AttestationData>, u64, Reply<Option<Attestation>>),
+    AggregateInputs(Box<AttestationData>, u64, Reply<Option<AggregateInputs>>),
     Contribution(Slot, Bytes32, u8, Reply<Option<SyncCommitteeContribution>>),
     Preferences(
         Validators,
         ExecutionAddress,
         u64,
-        Reply<Option<(Signing, Vec<ProposerPreferences>)>>,
+        Reply<Option<Vec<(ProposerPreferences, Bytes32)>>>,
     ),
     Bid(
         Slot,
@@ -330,13 +367,17 @@ impl After {
             Command::Block(..) | Command::Envelope(..) => Some(Self::Publish),
             Command::Attestation(..) | Command::PayloadAttestation(..) => Some(Self::Vote),
             Command::Gossip(message, _) => match **message {
-                Gossip::Aggregate(_) | Gossip::Attestation(..) => Some(Self::Vote),
+                // A slashing takes its attesters' weight away.
+                Gossip::Aggregate(_) | Gossip::Attestation(..) | Gossip::AttesterSlashing(_) => {
+                    Some(Self::Vote)
+                }
                 // A column moves nothing by itself; the payload it releases does
                 // (`apply_pending`).
                 Gossip::Column(..)
                 | Gossip::SyncMessage(..)
                 | Gossip::Contribution(_)
                 | Gossip::Preferences(_)
+                | Gossip::ProposerSlashing(_)
                 | Gossip::Bid(_) => None,
             },
             Command::Votes(..)
@@ -344,6 +385,7 @@ impl After {
             | Command::Proposal(..)
             | Command::Produce(..)
             | Command::Aggregate(..)
+            | Command::AggregateInputs(..)
             | Command::Contribution(..)
             | Command::Preferences(..)
             | Command::Bid(..)
@@ -609,6 +651,21 @@ impl ChainHandle {
             .await
     }
 
+    /// The votes held for `data` from `committee`, with what an aggregator of the fork
+    /// that proves its aggregates needs to prove them.
+    ///
+    /// # Errors
+    ///
+    /// Only when the chain task has stopped.
+    pub async fn aggregate_inputs(
+        &self,
+        data: AttestationData,
+        committee: u64,
+    ) -> Result<Option<AggregateInputs>, Invalid> {
+        self.ask(|reply| Command::AggregateInputs(Box::new(data), committee, reply))
+            .await
+    }
+
     /// What is held of one sync subcommittee's signatures over `root` at `slot`.
     ///
     /// # Errors
@@ -634,7 +691,7 @@ impl ChainHandle {
         validators: Validators,
         fee_recipient: ExecutionAddress,
         target_gas_limit: u64,
-    ) -> Result<Option<(Signing, Vec<ProposerPreferences>)>, Invalid> {
+    ) -> Result<Option<Vec<(ProposerPreferences, Bytes32)>>, Invalid> {
         self.ask(|reply| Command::Preferences(validators, fee_recipient, target_gas_limit, reply))
             .await
     }
@@ -970,6 +1027,16 @@ impl ChainTask {
             Command::Aggregate(data, committee, reply) => {
                 let _ = reply.send(Ok(self.pool.aggregate(&data, committee).cloned()));
             }
+            Command::AggregateInputs(data, committee, reply) => {
+                let _ = reply.send(Ok(validator::aggregate_inputs(
+                    &self.config,
+                    bls,
+                    &mut self.store,
+                    &self.pool,
+                    &data,
+                    committee,
+                )));
+            }
             Command::Contribution(slot, root, subcommittee, reply) => {
                 let held = self
                     .pool
@@ -979,6 +1046,7 @@ impl ChainTask {
             Command::Preferences(validators, fee_recipient, target_gas_limit, reply) => {
                 let _ = reply.send(self.judged_head().map(|()| {
                     validator::proposer_preferences(
+                        &self.config,
                         &self.store,
                         &validators,
                         fee_recipient,
@@ -1101,6 +1169,22 @@ impl ChainTask {
                     &head_root,
                 )
             }
+            Gossip::ProposerSlashing(slashing) => gossip::on_proposer_slashing(
+                &self.config,
+                bls,
+                &self.store,
+                &mut self.pool,
+                &mut self.seen,
+                &slashing,
+            ),
+            Gossip::AttesterSlashing(slashing) => gossip::on_attester_slashing(
+                &self.config,
+                bls,
+                &mut self.store,
+                &mut self.pool,
+                &mut self.seen,
+                &slashing,
+            ),
             Gossip::Preferences(signed) => gossip::on_proposer_preferences(
                 &self.config,
                 bls,

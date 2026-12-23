@@ -42,11 +42,27 @@ pub struct RecordFields {
     pub next_fork_digest: ForkDigest,
     /// How many custody groups the node keeps.
     pub custody_group_count: u64,
-    /// Whether the node joins every attestation and sync-committee subnet, or none.
-    pub all_subnets: bool,
-    /// Whether the record is made on the fork without sync committees (EIP-8390,
-    /// EIP-8530): sixteen attestation subnets, and no `syncnets` entry.
-    pub pq: bool,
+    /// `attnets`: the attestation subnets joined, a `Bitvector[64]` as SSZ.
+    pub attnets: [u8; 8],
+    /// `syncnets`: the sync-committee subnets joined, a `Bitvector[4]` as SSZ. `None` on
+    /// the fork without sync committees (EIP-8390), whose records have no such entry.
+    pub syncnets: Option<u8>,
+}
+
+/// The key that signs this node's record: its libp2p identity's.
+///
+/// # Errors
+///
+/// A rendered reason when the identity is not secp256k1.
+pub fn record_key(keypair: &Keypair) -> Result<CombinedKey, String> {
+    let mut secret = keypair
+        .clone()
+        .try_into_secp256k1()
+        .map_err(|error| format!("the node identity is not secp256k1: {error}"))?
+        .secret()
+        .to_bytes();
+    CombinedKey::secp256k1_from_bytes(&mut secret)
+        .map_err(|error| format!("the node key cannot sign a record: {error}"))
 }
 
 /// Builds and signs the record, and returns it with the key that signs its updates.
@@ -59,23 +75,11 @@ pub fn local_record(
     fields: &RecordFields,
     spec: &NetworkSpec,
 ) -> Result<(discv5::Enr, CombinedKey), String> {
-    let mut secret = keypair
-        .clone()
-        .try_into_secp256k1()
-        .map_err(|error| format!("the node identity is not secp256k1: {error}"))?
-        .secret()
-        .to_bytes();
-    let key = CombinedKey::secp256k1_from_bytes(&mut secret)
-        .map_err(|error| format!("the node key cannot sign a record: {error}"))?;
+    let key = record_key(keypair)?;
 
-    let subnets = if fields.all_subnets { 0xff } else { 0 };
     let mut builder = discv5::Enr::builder();
     if let Some(address) = fields.address {
         builder.ip4(address);
-    }
-    let mut attnets = [subnets; 8];
-    if fields.pq {
-        attnets[2..].fill(0);
     }
     builder
         .tcp4(fields.tcp_port)
@@ -84,15 +88,51 @@ pub fn local_record(
         .add_value("eth2", &enr_fork_id(fields.fork_digest, fields.epoch, spec))
         .add_value("nfd", &fields.next_fork_digest)
         // `Bitvector[64]` and `Bitvector[4]`, as SSZ.
-        .add_value("attnets", &attnets);
-    if !fields.pq {
-        builder.add_value("syncnets", &[subnets & 0x0f; 1]);
+        .add_value("attnets", &fields.attnets);
+    if let Some(syncnets) = fields.syncnets {
+        builder.add_value("syncnets", &[syncnets; 1]);
     }
     let record = builder
         .add_value("cgc", &fields.custody_group_count)
         .build(&key)
         .map_err(|error| format!("cannot build the record: {error}"))?;
     Ok((record, key))
+}
+
+/// Brings a record this node already serves to what `fields` say of the fork and the
+/// subnets: `eth2`, `nfd`, `attnets`, and `syncnets` — removed when the fork has none.
+/// The addresses and ports stay as they are.
+///
+/// # Errors
+///
+/// A rendered reason when the record cannot be signed again.
+pub fn refresh(
+    record: &mut discv5::Enr,
+    key: &CombinedKey,
+    fields: &RecordFields,
+    spec: &NetworkSpec,
+) -> Result<(), String> {
+    let failed = |error| format!("cannot update the record: {error}");
+    record
+        .insert(
+            "eth2",
+            &enr_fork_id(fields.fork_digest, fields.epoch, spec),
+            key,
+        )
+        .map_err(failed)?;
+    record
+        .insert("nfd", &fields.next_fork_digest, key)
+        .map_err(failed)?;
+    record
+        .insert("attnets", &fields.attnets, key)
+        .map_err(failed)?;
+    match fields.syncnets {
+        Some(syncnets) => record
+            .insert("syncnets", &[syncnets; 1], key)
+            .map(|_| ())
+            .map_err(failed),
+        None => record.remove_key("syncnets", key).map_err(failed),
+    }
 }
 
 /// `ENRForkID` as SSZ: the current digest, then the next fork's version and epoch — or the
@@ -134,6 +174,49 @@ mod tests {
     }
 
     #[test]
+    fn should_move_a_record_to_the_fork_without_sync_committees() {
+        let keypair = Keypair::generate_secp256k1();
+        let before = RecordFields {
+            address: Some(Ipv4Addr::new(10, 0, 0, 7)),
+            tcp_port: 9000,
+            udp_port: 9000,
+            quic_port: 9001,
+            epoch: 0,
+            fork_digest: [1, 2, 3, 4],
+            next_fork_digest: [5, 6, 7, 8],
+            custody_group_count: 8,
+            attnets: [0xff; 8],
+            syncnets: Some(0x0f),
+        };
+        let (mut record, key) = local_record(&keypair, &before, &spec()).expect("a record");
+        let sequence = record.seq();
+
+        let after = RecordFields {
+            epoch: 5,
+            fork_digest: [5, 6, 7, 8],
+            next_fork_digest: [0; 4],
+            attnets: [0x04, 0, 0, 0, 0, 0, 0, 0],
+            syncnets: None,
+            ..before
+        };
+        refresh(&mut record, &key, &after, &spec()).expect("the record is signed again");
+
+        assert!(record.verify());
+        assert!(record.seq() > sequence);
+        let eth2 = record.get_decodable::<[u8; 16]>("eth2").expect("eth2");
+        assert_eq!(eth2.expect("decodes")[..4], [5, 6, 7, 8]);
+        assert_eq!(record.get_decodable::<[u8; 4]>("nfd"), Some(Ok([0; 4])));
+        assert_eq!(
+            record.get_decodable::<[u8; 8]>("attnets"),
+            Some(Ok([0x04, 0, 0, 0, 0, 0, 0, 0]))
+        );
+        assert!(record.get_decodable::<[u8; 1]>("syncnets").is_none());
+        // Where the node is reached does not move with the fork.
+        assert_eq!(record.ip4(), Some(Ipv4Addr::new(10, 0, 0, 7)));
+        assert_eq!(record.tcp4(), Some(9000));
+    }
+
+    #[test]
     fn should_sign_a_record_that_names_this_node_and_its_ports() {
         let keypair = Keypair::generate_secp256k1();
         let fields = RecordFields {
@@ -145,8 +228,8 @@ mod tests {
             fork_digest: [0x25, 0x4f, 0xa0, 0xbf],
             next_fork_digest: [0; 4],
             custody_group_count: 8,
-            all_subnets: true,
-            pq: false,
+            attnets: [0xff; 8],
+            syncnets: Some(0x0f),
         };
         let (record, _) = local_record(&keypair, &fields, &spec()).expect("a record");
         let text = record.to_base64();

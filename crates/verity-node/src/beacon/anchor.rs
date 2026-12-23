@@ -8,11 +8,13 @@
 //! boundary, and that the block served with it is the block the state names.
 
 use libssz_merkle::{HashTreeRoot, Sha2Hasher};
+use verity_chain::beacon::process_slots;
 use verity_p2p::beacon::Status;
 use verity_types::beacon::preset::SLOTS_PER_EPOCH;
 use verity_types::beacon::{BeaconState, Epoch, ForkDigest, SignedBeaconBlock};
 use verity_types::{Bytes32, Slot, ZERO_HASH};
 
+use super::chain::BlstVerifier;
 use super::config::{NetworkSpec, epoch_of};
 use crate::sync::checkpoint::{CheckpointError, decode, fetch, http_client};
 
@@ -167,7 +169,25 @@ pub async fn fetch_anchor(
 
     let state_url = format!("{base}{FINALIZED_STATE_ENDPOINT}");
     let state_bytes = fetch(&client, &state_url, MAX_STATE_SIZE).await?;
-    let state = decode::<BeaconState>(&state_bytes, &state_url, "Gloas mainnet-preset state")?;
+    let mut state = decode::<BeaconState>(&state_bytes, &state_url, "Gloas mainnet-preset state")?;
+    // A checkpoint's state is its block's, advanced to the first slot of the epoch. A node
+    // may serve the block's own when the slots between were empty (Silver does): the
+    // rest of the way is then taken here.
+    let epoch = SLOTS_PER_EPOCH as u64;
+    if !state.slot.0.is_multiple_of(epoch) {
+        let boundary = Slot(state.slot.0.next_multiple_of(epoch));
+        tracing::info!(
+            slot = state.slot.0,
+            boundary = boundary.0,
+            "the served state is its block's: advancing it to the checkpoint"
+        );
+        process_slots(&spec.chain, &BlstVerifier, &mut state, boundary).map_err(|reason| {
+            CheckpointError::Rejected {
+                url: base.to_string(),
+                reason: reason.to_string(),
+            }
+        })?;
+    }
     tracing::info!(
         slot = state.slot.0,
         validators = state.validators.len(),

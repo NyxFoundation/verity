@@ -825,25 +825,30 @@ pub fn is_active_builder(state: &BeaconState, builder_index: u64) -> Result<bool
         && builder.withdrawable_epoch == FAR_FUTURE_EPOCH)
 }
 
+/// `compute_shuffled_index` exactly as the specification writes it, one index at a time:
+/// where `index` of `count` goes. `count` is not zero and `index` is below it.
+#[must_use]
+pub fn shuffled_index(mut index: usize, count: usize, seed: &Bytes32) -> usize {
+    for round in 0..SHUFFLE_ROUND_COUNT {
+        let hash = sha256(&[seed, &[round]]);
+        let mut prefix = [0u8; 8];
+        prefix.copy_from_slice(&hash[..8]);
+        let pivot = at(u64::from_le_bytes(prefix) % count as u64);
+        let flip = (pivot + count - index) % count;
+        let position = index.max(flip);
+        // Below 2^32 for any list the chain shuffles.
+        let bucket = (position / 256) as u32;
+        let source = sha256(&[seed, &[round], &bucket.to_le_bytes()]);
+        if (source[(position % 256) / 8] >> (position % 8)) & 1 == 1 {
+            index = flip;
+        }
+    }
+    index
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `compute_shuffled_index` exactly as the specification writes it, one index at a time.
-    fn shuffled_index(mut index: usize, count: usize, seed: &Bytes32) -> usize {
-        for round in 0..SHUFFLE_ROUND_COUNT {
-            let hash = sha256(&[seed, &[round]]);
-            let pivot = at(u64::from_le_bytes(hash[..8].try_into().unwrap()) % count as u64);
-            let flip = (pivot + count - index) % count;
-            let position = index.max(flip);
-            let bucket = u32::try_from(position / 256).unwrap();
-            let source = sha256(&[seed, &[round], &bucket.to_le_bytes()]);
-            if (source[(position % 256) / 8] >> (position % 8)) & 1 == 1 {
-                index = flip;
-            }
-        }
-        index
-    }
 
     #[test]
     fn should_shuffle_every_index_as_the_one_at_a_time_form_does() {

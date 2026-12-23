@@ -87,6 +87,20 @@ impl Default for ChainConfig {
 }
 
 impl ChainConfig {
+    /// `compute_fork_version(epoch)` from Heze on: the version of the latest of Heze and
+    /// PQ whose epoch has come. `None` before either, where the node knows one fork only
+    /// and the state's own version is the answer.
+    #[must_use]
+    pub const fn scheduled_fork_version(&self, epoch: Epoch) -> Option<Version> {
+        if epoch >= self.pq_fork_epoch {
+            Some(self.pq_fork_version)
+        } else if epoch >= self.heze_fork_epoch {
+            Some(self.heze_fork_version)
+        } else {
+            None
+        }
+    }
+
     /// `get_blob_parameters(epoch).max_blobs_per_block`.
     #[must_use]
     pub fn max_blobs_per_block(&self, epoch: Epoch) -> u64 {

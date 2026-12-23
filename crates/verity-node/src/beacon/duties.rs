@@ -29,27 +29,30 @@ use std::sync::Arc;
 
 use libssz::SszEncode;
 use tokio::sync::{Mutex, watch};
+use verity_chain::beacon::Bls as _;
 use verity_chain::beacon::das;
 use verity_chain::beacon::fork_choice::{ATTESTATION_DUE_BPS, PAYLOAD_ATTESTATION_DUE_BPS};
 use verity_chain::beacon::gossip::SEEN;
 use verity_chain::beacon::helpers::{
     DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_BUILDER,
-    DOMAIN_BEACON_PROPOSER, DOMAIN_CONTRIBUTION_AND_PROOF, DOMAIN_PROPOSER_PREFERENCES,
-    DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO, DOMAIN_SELECTION_PROOF, DOMAIN_SYNC_COMMITTEE,
-    DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF,
+    DOMAIN_BEACON_PROPOSER, DOMAIN_CONTRIBUTION_AND_PROOF, DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO,
+    DOMAIN_SELECTION_PROOF, DOMAIN_SYNC_COMMITTEE, DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF,
 };
-use verity_chain::beacon::validator::{self, AGGREGATE_DUE_BPS, ProposalContext, SlotVotes};
+use verity_chain::beacon::validator::{
+    self, AGGREGATE_DUE_BPS, AggregateInputs, AttesterDuty, ProposalContext, SlotVotes,
+};
 use verity_crypto::kzg::Kzg;
 use verity_p2p::beacon::{BeaconHandle, GossipKind};
 use verity_types::beacon::{
-    AggregateAndProof, ContributionAndProof, DataColumnSidecar, Epoch, ExecutionAddress, KzgProof,
-    NUMBER_OF_COLUMNS, PayloadAttestationMessage, SignedAggregateAndProof, SignedBeaconBlock,
-    SignedContributionAndProof, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SingleAttestation, SyncAggregatorSelectionData, SyncCommitteeMessage,
+    AggregateAndProof, Attestation, AttestationProof, ContributionAndProof, DataColumnSidecar,
+    Epoch, ExecutionAddress, KzgProof, NUMBER_OF_COLUMNS, PayloadAttestationMessage,
+    SignedAggregateAndProof, SignedBeaconBlock, SignedContributionAndProof,
+    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SingleAttestation,
+    SyncAggregatorSelectionData, SyncCommitteeMessage,
 };
 use verity_types::{Bytes32, Slot, ValidatorIndex};
 
-use super::chain::{ChainHandle, Clock, Gossip, Validators};
+use super::chain::{BlstVerifier, ChainHandle, Clock, Gossip, Validators};
 use super::config::epoch_of;
 use super::engine::EngineClient;
 use super::signer::Signer;
@@ -60,6 +63,33 @@ const WEI_PER_GWEI: u128 = 1_000_000_000;
 /// How far behind the wall clock the head may be before the node counts as syncing and
 /// performs no duty: one epoch.
 const SYNCED_WITHIN_SLOTS: u64 = 32;
+
+/// Where in the slot the wait for the last aggregate's proof ends: the next slot's
+/// proposal is not held up for it.
+const LAST_PROOF_BPS: u64 = 9500;
+
+/// A proof of one committee's votes, as far as it has come.
+enum Proof {
+    Running(tokio::task::JoinHandle<Option<Vec<u8>>>),
+    Done(Vec<u8>),
+    Failed,
+}
+
+/// One aggregate this node proves in a slot.
+struct Build {
+    aggregate: Attestation,
+    proof: Proof,
+    /// Whether one of this node's aggregators has broadcast it.
+    broadcast: bool,
+}
+
+/// The aggregates this node's aggregators prove in one slot, and which aggregator
+/// broadcasts which.
+#[derive(Default)]
+struct SlotProofs {
+    builds: Vec<Build>,
+    assigned: Vec<(u64, usize)>,
+}
 
 /// Everything the duty task works with.
 pub struct Duties {
@@ -116,6 +146,12 @@ impl Duties {
         } else {
             None
         };
+        // [Modified in PQ:EIP8530] An aggregator has a cutoff and a broadcast of its own,
+        // by its place in the aggregation committee, and the last of them is as late as
+        // the PTC vote: the rest of the slot is one schedule.
+        if self.signer.is_xmss() {
+            return self.prove_and_vote(slot, validators, votes.as_ref()).await;
+        }
         tokio::time::sleep(self.clock.until(slot, AGGREGATE_DUE_BPS)).await;
         if let Some(votes) = votes
             && self.ready(slot)
@@ -126,6 +162,204 @@ impl Duties {
         if self.ready(slot) {
             self.payload_vote(slot, validators).await;
         }
+    }
+
+    /// The rest of a slot from PQ on: each aggregator among this node's validators stops
+    /// collecting at its cutoff and starts proving, and broadcasts when its aggregate is
+    /// due; the PTC vote goes out at its own deadline between them.
+    async fn prove_and_vote(
+        &mut self,
+        slot: Slot,
+        validators: &Validators,
+        votes: Option<&SlotVotes>,
+    ) {
+        enum Step {
+            Cutoff(AttesterDuty, u64),
+            PayloadVote,
+            Due(AttesterDuty),
+        }
+        let mut steps = vec![(PAYLOAD_ATTESTATION_DUE_BPS, Step::PayloadVote)];
+        for duty in votes.iter().flat_map(|votes| &votes.attesters) {
+            if let Some(position) = duty.aggregator {
+                let cutoff = validator::aggregation_cutoff_bps(position);
+                steps.push((cutoff, Step::Cutoff(*duty, position)));
+                steps.push((validator::aggregate_due_bps(position), Step::Due(*duty)));
+            }
+        }
+        // Stable: at one instant the PTC vote goes first.
+        steps.sort_by_key(|(bps, _)| *bps);
+        let deadlines: Vec<u64> = steps.iter().map(|(bps, _)| *bps).collect();
+
+        let mut proofs = SlotProofs::default();
+        for (index, (bps, step)) in steps.into_iter().enumerate() {
+            tokio::time::sleep(self.clock.until(slot, bps)).await;
+            if !self.ready(slot) {
+                continue;
+            }
+            match (step, votes) {
+                (Step::PayloadVote, _) => self.payload_vote(slot, validators).await,
+                (Step::Cutoff(duty, position), Some(votes)) => {
+                    self.start_aggregate(slot, votes, &duty, position, &mut proofs)
+                        .await;
+                }
+                (Step::Due(duty), Some(votes)) => {
+                    // A proof still running may not hold the next duty up.
+                    let patience = deadlines.get(index + 1).copied().unwrap_or(LAST_PROOF_BPS);
+                    let wait = self.clock.until(slot, patience);
+                    self.broadcast_aggregate(slot, votes, &duty, wait, &mut proofs)
+                        .await;
+                }
+                (Step::Cutoff(..) | Step::Due(..), None) => {}
+            }
+        }
+    }
+
+    /// "Construct aggregate": what the pool heard from the aggregator's committee by its
+    /// cutoff, handed to the prover. Another of this node's aggregators that already took
+    /// the same votes shares its proof.
+    async fn start_aggregate(
+        &self,
+        slot: Slot,
+        votes: &SlotVotes,
+        duty: &AttesterDuty,
+        position: u64,
+        proofs: &mut SlotProofs,
+    ) {
+        let asked = self
+            .chain
+            .aggregate_inputs(votes.attestation, duty.committee_index)
+            .await;
+        let Ok(Some(inputs)) = asked else {
+            return;
+        };
+        let voters = inputs.aggregate.aggregation_bits.count_ones();
+        let build = match proofs
+            .builds
+            .iter()
+            .position(|build| build.aggregate == inputs.aggregate)
+        {
+            Some(build) => build,
+            None => {
+                let AggregateInputs {
+                    aggregate,
+                    statements,
+                    signatures,
+                } = inputs;
+                // Seconds of work, on a thread that may block.
+                let task = tokio::task::spawn_blocking(move || {
+                    BlstVerifier.stark_prove_aggregates(&statements, &[signatures])
+                });
+                proofs.builds.push(Build {
+                    aggregate,
+                    proof: Proof::Running(task),
+                    broadcast: false,
+                });
+                proofs.builds.len() - 1
+            }
+        };
+        proofs.assigned.push((duty.validator_index, build));
+        tracing::debug!(
+            slot = slot.0,
+            aggregator = duty.validator_index,
+            committee = duty.committee_index,
+            position,
+            voters,
+            "aggregating"
+        );
+    }
+
+    /// "Broadcast aggregate": signed and published when its proof is there, unless an
+    /// aggregate with all its attesters is already out (`should_broadcast_aggregate`).
+    async fn broadcast_aggregate(
+        &mut self,
+        slot: Slot,
+        votes: &SlotVotes,
+        duty: &AttesterDuty,
+        wait: std::time::Duration,
+        proofs: &mut SlotProofs,
+    ) {
+        let Some((_, build)) = proofs
+            .assigned
+            .iter()
+            .find(|(validator, _)| *validator == duty.validator_index)
+        else {
+            return;
+        };
+        let build = &mut proofs.builds[*build];
+        if let Proof::Running(task) = &mut build.proof {
+            build.proof = match tokio::time::timeout(wait, task).await {
+                Ok(Ok(Some(proof))) => Proof::Done(proof),
+                Ok(_) => Proof::Failed,
+                Err(_) => {
+                    tracing::warn!(
+                        slot = slot.0,
+                        aggregator = duty.validator_index,
+                        "aggregate not proved in time"
+                    );
+                    return;
+                }
+            };
+        }
+        let Proof::Done(proof) = &build.proof else {
+            tracing::warn!(
+                slot = slot.0,
+                aggregator = duty.validator_index,
+                "aggregate not proved"
+            );
+            return;
+        };
+        // One of this node's own aggregators has broadcast these attesters already: no
+        // leaf is spent on a message gossip would ignore.
+        if build.broadcast {
+            return;
+        }
+        let Ok(proof) = AttestationProof::try_from(proof.clone()) else {
+            return;
+        };
+        let aggregate = build.aggregate.clone();
+        let voters = aggregate.aggregation_bits.count_ones();
+        let message = AggregateAndProof {
+            proof: Some(proof),
+            aggregator_index: ValidatorIndex(duty.validator_index),
+            aggregate,
+            selection_proof: [0; 96],
+        };
+        let root = votes
+            .signing
+            .root(DOMAIN_AGGREGATE_AND_PROOF, epoch_of(slot), &message);
+        let Some(signature) = self.signer.sign(duty.validator_index, &root) else {
+            return;
+        };
+        let signed = SignedAggregateAndProof {
+            xmss_signature: signature.xmss,
+            signature: signature.bls,
+            message,
+        };
+        let payload = signed.to_ssz();
+        // Through gossip's own validation, as a peer's would go: it is what refuses an
+        // aggregate a received one already covers, and what records this one as seen.
+        match self.chain.submit(Gossip::Aggregate(signed)).await {
+            Ok(()) => {}
+            Err(reason) if reason == SEEN => return,
+            Err(reason) => {
+                return tracing::warn!(slot = slot.0, aggregator = duty.validator_index, %reason, "own aggregate rejected");
+            }
+        }
+        build.broadcast = true;
+        // Nobody on the topic is not a fault of this node's: said once, below.
+        let published = self
+            .network
+            .publish(GossipKind::AggregateAndProof, payload)
+            .await
+            .is_ok();
+        tracing::info!(
+            slot = slot.0,
+            aggregator = duty.validator_index,
+            committee = duty.committee_index,
+            voters,
+            published,
+            "aggregated"
+        );
     }
 
     /// Whether the node is at the chain's tip, on a judged head, and so may sign. A range
@@ -157,17 +391,12 @@ impl Duties {
             .chain
             .preferences(Arc::clone(validators), self.fee_recipient, target_gas_limit)
             .await;
-        let Ok(Some((signing, preferences))) = asked else {
+        let Ok(Some(preferences)) = asked else {
             return;
         };
         self.announced = Some(epoch_of(slot));
-        for message in preferences {
+        for (message, root) in preferences {
             let proposal_slot = message.proposal_slot;
-            let root = signing.root(
-                DOMAIN_PROPOSER_PREFERENCES,
-                epoch_of(proposal_slot),
-                &message,
-            );
             let Some(signature) = self.signer.sign(message.validator_index.0, &root) else {
                 continue;
             };
@@ -551,12 +780,6 @@ impl Duties {
     /// each sync subcommittee, that one of this node's validators is selected to
     /// broadcast. What is aggregated is what the pool heard on the subnets by now.
     async fn aggregate(&mut self, slot: Slot, votes: &SlotVotes) {
-        // [Modified in PQ:EIP8530] Not performed with leanXMSS keys: an aggregate is then
-        // a STARK over the committee's signatures, and none is broadcast by this node
-        // (`docs/design/xmss.md`). Its proposals prove the votes it heard themselves.
-        if self.signer.is_xmss() {
-            return;
-        }
         let epoch = epoch_of(slot);
         let data = votes.attestation;
         let slot_root = votes.signing.root(DOMAIN_SELECTION_PROOF, epoch, &slot.0);

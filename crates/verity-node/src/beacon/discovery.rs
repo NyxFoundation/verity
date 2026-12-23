@@ -23,6 +23,8 @@ use verity_types::beacon::ForkDigest;
 pub struct Discovery {
     discv5: Discv5,
     fork_digest: ForkDigest,
+    /// Signs the record when the fork or the subnets in it change.
+    key: CombinedKey,
 }
 
 impl Discovery {
@@ -38,6 +40,7 @@ impl Discovery {
         port: u16,
         bootnodes: &[String],
         fork_digest: ForkDigest,
+        update_key: CombinedKey,
     ) -> Result<Self, String> {
         let listen = ListenConfig::Ipv4 {
             ip: Ipv4Addr::UNSPECIFIED,
@@ -59,7 +62,24 @@ impl Discovery {
         Ok(Self {
             discv5,
             fork_digest,
+            key: update_key,
         })
+    }
+
+    /// Moves the record and the peers looked for to the fork and subnets of `fields`.
+    ///
+    /// # Errors
+    ///
+    /// A rendered reason when the record cannot be signed again; it is then unchanged.
+    pub fn rejoin(
+        &mut self,
+        fields: &super::enr::RecordFields,
+        spec: &super::NetworkSpec,
+    ) -> Result<(), String> {
+        let record = self.discv5.external_enr();
+        super::enr::refresh(&mut record.write(), &self.key, fields, spec)?;
+        self.fork_digest = fields.fork_digest;
+        Ok(())
     }
 
     /// This node's record as it stands: discovery updates the address in it from what
@@ -149,8 +169,8 @@ mod tests {
             fork_digest: DIGEST,
             next_fork_digest: [0; 4],
             custody_group_count: 8,
-            all_subnets: true,
-            pq: false,
+            attnets: [0xff; 8],
+            syncnets: Some(0x0f),
         }
     }
 
@@ -187,7 +207,8 @@ mod tests {
             let keypair = Keypair::generate_secp256k1();
             let (record, key) =
                 local_record(&keypair, &fields(loopback, port), &spec()).expect("record");
-            let discovery = Discovery::start(record, key, port, bootnodes, DIGEST)
+            let update_key = crate::beacon::enr::record_key(&keypair).expect("a key");
+            let discovery = Discovery::start(record, key, port, bootnodes, DIGEST, update_key)
                 .await
                 .expect("discovery starts");
             (keypair.public().to_peer_id(), discovery)

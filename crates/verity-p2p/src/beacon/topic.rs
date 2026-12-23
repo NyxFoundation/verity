@@ -30,6 +30,10 @@ pub enum GossipKind {
     SyncContribution,
     /// `SignedProposerPreferences` — what a coming slot's proposer asks of builders.
     ProposerPreferences,
+    /// `ProposerSlashing`.
+    ProposerSlashing,
+    /// `AttesterSlashing`.
+    AttesterSlashing,
     /// `SingleAttestation` on `beacon_attestation_{subnet_id}`.
     Attestation(u8),
     /// `SyncCommitteeMessage` on `sync_committee_{subnet_id}`.
@@ -47,7 +51,7 @@ pub const DATA_COLUMN_SIDECAR_SUBNET_COUNT: u8 = 128;
 
 impl GossipKind {
     /// Every global kind, in subscription order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::BeaconBlock,
         Self::ExecutionPayload,
         Self::ExecutionPayloadBid,
@@ -55,6 +59,8 @@ impl GossipKind {
         Self::AggregateAndProof,
         Self::SyncContribution,
         Self::ProposerPreferences,
+        Self::ProposerSlashing,
+        Self::AttesterSlashing,
     ];
 
     /// The `name` segment.
@@ -68,6 +74,8 @@ impl GossipKind {
             Self::AggregateAndProof => "beacon_aggregate_and_proof".to_string(),
             Self::SyncContribution => "sync_committee_contribution_and_proof".to_string(),
             Self::ProposerPreferences => "proposer_preferences".to_string(),
+            Self::ProposerSlashing => "proposer_slashing".to_string(),
+            Self::AttesterSlashing => "attester_slashing".to_string(),
             Self::Attestation(subnet) => format!("beacon_attestation_{subnet}"),
             Self::SyncCommittee(subnet) => format!("sync_committee_{subnet}"),
             Self::DataColumnSidecar(subnet) => format!("data_column_sidecar_{subnet}"),

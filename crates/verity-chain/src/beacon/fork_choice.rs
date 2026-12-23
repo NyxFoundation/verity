@@ -686,7 +686,11 @@ impl Store {
                 ptc_votes: vec![None; at(PTC_SIZE)],
             },
         );
-        self.notify_ptc_messages(signed_block, root);
+        // [Modified in PQ:EIP8530] `notify_ptc_messages` is removed: a block carries no
+        // payload attestation.
+        if !signed_block.message.body.is_pq() {
+            self.notify_ptc_messages(signed_block, root);
+        }
         self.record_block_votes(config, signed_block, root);
         for slashing in &signed_block.message.body.attester_slashings {
             self.record_attester_slashing(slashing);

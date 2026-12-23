@@ -99,18 +99,54 @@ at rev `8b49ee6b`. It has no git dependency of its own, so it brings neither lea
 Plonky3 and does not touch their pins. It declares jemalloc as the global allocator of
 whatever links it.
 
-### 4. A proposer proves the votes it heard
+### 4. A proposer merges the aggregates it received, and proves the votes they lack
 
-An attestation of this fork has no signature, so a block's attestations need a proof
-made from the attesters' own signatures. The pool keeps each vote's leanXMSS signature
-by committee position (`Pool::insert_vote`), and `produce_block` builds, per attestation
-data, the aggregate of what it holds and one proof over all of them
-(`stark_prove_aggregates`). When proving fails the block carries no attestation and the
-empty proof, which is valid.
+An attestation of this fork has no signature, so a block's attestations need a proof of
+the attesters' signatures. The specification's proposer takes network aggregates —
+`compute_on_chain_aggregate` — and sets the block's proof to `stark_merge_proofs` over
+theirs. The pool keeps each aggregate gossip validated with its proof
+(`Pool::insert_aggregate`), and each single vote's leanXMSS signature by committee
+position (`Pool::insert_vote`).
 
-The specification's other route — merge the proofs of the aggregates heard on
-`beacon_aggregate_and_proof` (`stark_merge_proofs`) — is not implemented, and neither is
-the aggregator's duty. See "What is not done".
+`Pool::on_chain_parts` builds, per attestation data, one aggregate of each committee and
+says what proves it: the widest received aggregate's proof when it has more voters than
+the node heard votes of, and otherwise the signatures of those votes. `produce_block` hands both to one call — `Bls::stark_merge_proofs(proofs,
+statements, signatures)` — which leanVM proves as one aggregate over child aggregates and
+raw signatures together. With aggregates only it is the specification's merge; with none
+it is `stark_prove_aggregates` as before.
+
+Proving the votes as well is this node's addition, and it is what keeps a Verity
+proposer's blocks full beside Silver, whose aggregates do not come on gossipsub. When
+proving fails the block carries no attestation and the empty proof, which is valid.
+
+A proof takes at most sixteen children; more are merged in groups first
+(`verity_crypto::xmss::merge`). Measured in a release build: two proofs of three
+signatures each 1.0 s together, merging them with one more signature 0.6 s.
+
+The votes win a tie because a child proof is dear. With two Verity validators of 32 keys
+each beside three Silver nodes (2026-12-22), preferring the aggregate on a tie merged six
+to eight proofs into a block and took 1.8 to 15.9 s: the blocks left 2.9 to 4.1 s late
+on average and one of 21 was orphaned. Preferring the votes, a block merged two proofs
+in 0.75 to 0.9 s, left at most 1.3 s late, and 19 of 19 were canonical.
+
+### 4a. An aggregator proves off the chain task, on the slot's one schedule
+
+A validator in its committee's aggregation committee aggregates
+(`AttesterDuty::aggregator` is its position there). From the attestation deadline on, the
+duty task runs the slot as one list of deadlines: each aggregator's cutoff
+(`aggregation_cutoff_bps`: 40 % of the slot and 5 % more per position), its broadcast
+(`aggregate_due_bps`: 60 %, likewise), and the PTC vote at 75 %, which goes first when it
+shares an instant with a broadcast.
+
+At its cutoff an aggregator asks the chain task for what the pool heard from its committee
+(`validator::aggregate_inputs`: the aggregate, `get_attestation_statements`, the
+signatures in committee order) and proves it on a blocking thread — leanVM runs proofs one
+at a time and the chain task must not wait for one. Two of this node's aggregators that
+took the same votes share one proof. When it is due the aggregate is signed and handed to
+the chain task as gossip, so that it passes the validation a peer's would: that is where
+`should_broadcast_aggregate` is decided (`Pool::has_superset`: one received aggregate with
+all its attesters, never several that have them between them), and what records it as
+seen. A proof not there by the next deadline is left; the next duty is not held for it.
 
 ### 5. Keys are seeds, and a leaf is recorded before it signs
 
@@ -140,6 +176,32 @@ discover which leaves another signer used.
   aggregation committee, carry that member's signature, and its proof must prove
   `get_attestation_statements`.
 - The Engine API calls are the Heze ones with request types 0x07, 0x08 and 0x09 added.
+
+### 7. The wire follows the clock
+
+`Wire::at(epoch)` says what the node is on at an epoch: the fork digest, the gossip
+channels, `MetaData`. The peer task asks it every second and, when the answer is not what
+it is on, moves there (`BeaconHandle::rejoin`): the channels of the old digest are left
+and the new ones joined, `MetaData`'s number goes up, the record's `eth2`, `nfd`,
+`attnets` are signed again and `syncnets` removed where the fork has no sync committee,
+and `Status` and discovery go by the new digest. A node no longer has to be restarted
+across a fork. The specification's two epochs of both forks' channels are not kept: the
+move is at the fork's first slot.
+
+A follower joins `compute_subscribed_subnets` — two of 64 by its record's identifier,
+one of sixteen from this fork on, moving every 256 epochs. A validating node joins all
+of its fork's: its attesters' subnets change with every slot and its aggregators must
+hear theirs.
+
+`proposer_slashing` and `attester_slashing` are joined, validated as the transition
+would process them on the head's state (`gossip::on_proposer_slashing`,
+`on_attester_slashing` — the topic's conditions are the operation's), relayed, applied
+to fork choice, and kept for this node's own blocks. The Gloas and Heze networking
+vectors run both.
+
+Proposer preferences are signed and checked under `compute_fork_version(proposal_epoch)`
+(`Signing::preferences_root`), not the state's fork: they are announced an epoch ahead,
+which across a fork is before the upgrade.
 
 ## Verifying it
 
@@ -216,18 +278,108 @@ Facts found by running, none in the specification:
   three peers that still happened for one slot in about sixty.
 - **Geth shuts itself down when the Docker VM's disk runs low**, and the consensus
   nodes go on without it: blocks keep coming, nothing finalizes. `docker start` on the
-  three containers brings them back; their engine ports change.
+  three containers brings them back; their engine ports change. That is not always
+  enough: left without an engine for twenty minutes, the Silver nodes stopped proposing
+  (head optimistic) and did not start again when geth returned. The enclave was rebuilt.
+- **Silver serves its finalized block's state, not the checkpoint's.** When the first
+  slot of the finalized epoch is empty, `/eth/v2/debug/beacon/states/finalized` is at the
+  block's slot. `fetch_anchor` advances such a state to the epoch's first slot
+  (`process_slots`) instead of refusing it.
+- **The aggregator's duty, run** (2026-12-22, a fresh enclave, validators 0–63 from
+  slot 1): every aggregate was proved before it was due — none late, none refused by the
+  node's own validation — and every one logged `published=false`, Silver not being on
+  the topic. Head and finality agreed with the three Silver nodes and every proposed
+  block was canonical.
+
+- **Silver's aggregation is the first thing a busy host takes away.** While this machine
+  ran release builds and the spec vectors beside the devnet, and while a second Verity
+  used a Silver node's geth as its engine, Silver's blocks carried one attester of six
+  instead of six; they were back to six within a few slots of both stopping. In that
+  stretch finality rested on the blocks Verity proposed (sixteen attestations, all six
+  votes each), and one epoch with few Verity proposals in its second half was justified
+  an epoch late. Do not build on the host during a run that is meant to show finality,
+  and give a follower no engine that a participant drives.
+
+## Compared with the specification again
+
+2026-12-22, the same commit (`4aa9b2e5`; neither the branch nor Silver's had moved). Every
+line of `beacon-chain.md`, `fork.md`, `fork-choice.md`, `p2p-interface.md`, `validator.md`
+and `builder.md` was read against the code. Nothing was found that changes a state root,
+a head, a signed message or what is accepted from the wire on a network that starts in
+the fork — which is what the replay and the devnet had already said. What was found, and
+changed:
+
+- **`X_COMMITTEE_COUNTS` and `X_MAX_COMMITTEE_COUNT_PER_SLOT` are checked when read.**
+  The specification has a client refuse an invalid list rather than repair it: an entry
+  that is not a power of two, exceeds the cap or repeats, a cap outside
+  `1..=MAX_COMMITTEES_PER_SLOT_PQ`, or a list on a network whose `PQ_FORK_EPOCH` is not 0.
+- **A bid is ignored when the parent's payload names its builder by the last 40 bytes of
+  an exit request's key**, as `process_builder_exit_request` names it. The comparison was
+  over all 48.
+- **`on_block` does not call `notify_ptc_messages` for a block of this fork**, and
+  `AttestingIndices.LIMIT` counts `MAX_COMMITTEES_PER_SLOT_PQ` committees. Neither was
+  reachable from the wire: the body's layout has no payload attestation.
+- **`upgrade_to_pq` has unit tests**, and treats a Heze *consolidation* registration as no
+  registration (next section).
+
+Known to differ, and left:
+
+- **The domain of `ProposerPreferences`** is `get_domain` of the head state, where the
+  specification says `compute_fork_version(proposal_epoch)`. The two differ only for a
+  proposal in the first epoch of a fork announced from the state before it. It is the
+  Gloas code, signer and verifier alike.
+- **`proposer_slashing` and `attester_slashing` are not subscribed**, as before this fork.
+  Slashings arrive in blocks.
+- **`AGGREGATE_DUE_BPS_PQ`, `AGGREGATION_CUTOFF_BPS`, `AGGREGATOR_DELAY_BPS`** are the
+  specification's values in the code, not read from `config.yaml` — as every other
+  deadline is.
+- **A proposer proves again what earlier blocks included**, and one bad vote costs the
+  block all its attestations. Both are valid blocks; neither is how a large committee
+  could be served.
+
+### The devnet as planned, and the Heze under it
+
+The generation's plan (ethpandaops, `pq-devnet-5`, a draft) is Gloas at genesis, Heze at
+epoch 1 and this fork at epoch 5, with keys registered through the EIP-8483 contract in
+between and every unregistered validator exited at the fork. That network cannot be
+started locally yet: the package patches Silver ships refuse `x_committee_counts` unless
+`pq_fork_epoch` is 0, and the plan lists the genesis generator and the registration step
+as tooling still to be written. What runs locally is every fork at epoch 0.
+
+Crossing the fork needs more than `upgrade_to_pq`. The Heze this fork is specified on is
+the `pq` branch's, and it is not Heze at v1.7.0, which is Verity's (`heze.md`): there a
+`ValidatorPQRegistration` is `validator_index` and `pq_data` and a request is 148 bytes;
+at v1.7.0 they carry `target_index`, `sweep_threshold` and `slot` too, and a registration
+may be a consolidation. A Heze state or block of one is not the other's, so on a network
+that spends epochs in Heze the two disagree from the first registration. The plan lists
+porting the v1.7.0 form to the `pq` branch as open; until the specification says which
+Heze the fork stands on, Verity keeps v1.7.0's and `upgrade_to_pq` reads it: a
+registration whose target is another validator has zero material and is taken as none.
 
 ## What is not done
 
-- **The aggregator's duty**, and merging received aggregates into a block
-  (`stark_merge_proofs`). On this devnet nobody would hear the first and nothing would
-  feed the second. A committee whose aggregators are all Verity's is aggregated by no one.
+- **Preregistering and exiting** (`validator.md`, "Preregister", "Voluntary exits"). Both
+  are a message signed at a new leaf and given to a system contract that verifies it.
+  The message is the contract's to define and this specification does not: the published
+  EIP-8205 signs with BLS, and EIP-8531 is not published. `verity deposit-data` prints
+  what a preregistered key deposits with; the transaction is the operator's.
+- **Backfill** (`verify_backfilled_execution_payload_envelope_signature`). The node
+  fetches nothing older than its anchor, so there is no envelope to check that way.
+- **`get_committee_assignment`** as a function. `validator::slot_votes` finds each slot's
+  duties from the same committees; nothing looks an epoch ahead.
+- **Duty subnets joined for the length of a duty.** A validating node joins every
+  attestation subnet instead (`Wire`, decision 7).
+- **The full key.** `XMSS_KEY_LEAVES` is 2^32 and the VRF tree has a leaf for every slot
+  of 2^32; keys and trees are built over the ranges the network's were (`--xmss-leaves`,
+  `--vrf-slots`), which is what makes a public key and a VRF root match the registry's.
+- **An aggregate reaches only a peer on `beacon_aggregate_and_proof`.** Silver is not, so
+  on this devnet a committee whose aggregators are all Verity's still reaches no Silver
+  proposer.
 - **Proving runs on the chain task**, inside `produce_block`. It is a few votes on a
   devnet; a real committee would need it off that task and ahead of the slot.
 - **Preregistration, the execution-layer exit and the builder flows have met no real
   block.** Unit tests only.
 - **The fork transition itself** (`upgrade_to_pq`) has run on no chain: the devnet starts
-  in the fork.
+  in the fork. Unit tests only, and see "The devnet as planned" above.
 - **Keystores** (ERC-8519) are not read; seeds are given raw.
 - **Kani**: no harness covers the new arithmetic yet.

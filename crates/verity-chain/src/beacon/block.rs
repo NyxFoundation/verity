@@ -1036,9 +1036,14 @@ pub(super) fn is_valid_indexed_attestation(
     signature: &[u8; 96],
     proof: Option<&[u8]>,
 ) -> bool {
+    // [Modified in PQ:EIP8530] `AttestingIndices.LIMIT` counts PQ's committees.
+    let committees = if state.is_pq() {
+        verity_types::beacon::preset::MAX_COMMITTEES_PER_SLOT_PQ as u64
+    } else {
+        helpers::MAX_COMMITTEES_PER_SLOT
+    };
     if indices.is_empty()
-        || indices.len() as u64
-            > helpers::MAX_VALIDATORS_PER_COMMITTEE * helpers::MAX_COMMITTEES_PER_SLOT
+        || indices.len() as u64 > helpers::MAX_VALIDATORS_PER_COMMITTEE * committees
         || !indices.windows(2).all(|pair| pair[0] < pair[1])
     {
         return false;

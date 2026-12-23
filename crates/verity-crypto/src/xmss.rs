@@ -66,6 +66,46 @@ pub fn aggregate(signed: &[(PublicKeyBytes, Message, SignatureBytes)]) -> Option
     Some(lean_vm::aggregate(&[], &signed, &[]).ok()?.to_bytes())
 }
 
+/// A proof, with the `(public key, message)` pairs it proves.
+pub type Proved = (Vec<(PublicKeyBytes, Message)>, Vec<u8>);
+
+/// The most child aggregates one proof takes.
+const MAX_CHILDREN: usize = 16;
+
+/// `stark_merge_proofs`: one proof of everything `children` prove — each a proof with the
+/// `(public key, message)` pairs it proves — and of `signed` besides, as [`aggregate`]
+/// proves them. `None` when a child does not prove its pairs, a signature does not
+/// verify, or the prover fails. More children than one proof takes are merged in groups
+/// first.
+#[must_use]
+pub fn merge(
+    children: &[Proved],
+    signed: &[(PublicKeyBytes, Message, SignatureBytes)],
+) -> Option<Vec<u8>> {
+    let mut parts: Vec<Aggregate> = children
+        .iter()
+        .map(|(pairs, proof)| Aggregate::from_bytes(proof, &claims(pairs)?, &[]).ok())
+        .collect::<Option<_>>()?;
+    let signed: Vec<_> = signed
+        .iter()
+        .map(|(pubkey, message, signature)| {
+            Some((
+                xmss::PublicKey::from_bytes(pubkey).ok()?,
+                *message,
+                xmss::Signature::from_bytes(signature).ok()?,
+            ))
+        })
+        .collect::<Option<_>>()?;
+    while parts.len() > MAX_CHILDREN {
+        parts = parts
+            .chunks(MAX_CHILDREN)
+            .map(|group| lean_vm::aggregate(&group.iter().collect::<Vec<_>>(), &[], &[]).ok())
+            .collect::<Option<_>>()?;
+    }
+    let parts: Vec<&Aggregate> = parts.iter().collect();
+    Some(lean_vm::aggregate(&parts, &signed, &[]).ok()?.to_bytes())
+}
+
 /// A validator's leanXMSS key over a range of leaves. A leaf signs once: the caller keeps
 /// the record of which were used (`verity_node::beacon::signer`).
 #[derive(Debug)]

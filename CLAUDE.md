@@ -179,9 +179,11 @@ extending this. Facts that break interop silently when wrong:
   the one place availability is not enforced.
 - **Custody is fixed at startup**: eight columns for a follower, one per 32 ETH of the
   validators' effective balance (at least eight) for a validator, derived from the ENR node
-  id. The node joins those `data_column_sidecar_{subnet}` topics, and all 64 attestation
-  and 4 sync-committee subnets — aggregation needs to hear them, and the long-lived subnet
-  selection by node id is not implemented.
+  id. The node joins those `data_column_sidecar_{subnet}` topics. **Attestation subnets
+  are by role** (`Wire` in `verity_node::beacon`): a validating node joins every one of
+  its fork's and, before PQ, the four sync-committee ones — aggregation needs to hear
+  them; a follower joins only the long-lived ones its node id gives
+  (`validator::subscribed_subnets`).
 - **Builders' bids are opt-in through `--target-gas-limit`.** That flag is what makes the
   node announce `SignedProposerPreferences`, and a bid validates only against announced
   preferences. A bid is taken when `bid.value` exceeds the engine's `blockValue`; the node
@@ -285,8 +287,9 @@ is `docs/design/heze.md`. Facts that are easy to get wrong:
   `HEZE_FORK_VERSION`). The first Heze block after a full Gloas parent is checked against
   the root of the *Gloas* `ExecutionRequests`.
 - **A response chunk is typed by its own slot's fork digest** (`ForkDigests`), not the
-  node's current one. **Gossip topics do not move at the fork**: a node running across it
-  must be restarted to hear gossip again.
+  node's current one. **Gossip topics, `MetaData` and the ENR move at the fork** (since
+  2026-12-22: the peer task's `rejoin`, every second against the clock). Unit-tested
+  only — no node has yet been run across a live fork with it.
 - **Run the vectors for both forks**: `VERITY_CONSENSUS_SPEC_FORK=heze` selects the Heze
   ones, unset is Gloas. Same release, same pin, same harnesses, not in CI.
 - **The devnet generation for this revision is `hegota-devnet-1`** (Heze with the
@@ -317,6 +320,13 @@ The fork after Heze, on top of the Heze node and in the same modules. The design
   EIP-8390 (no sync committee), EIP-8205 (preregistration), EIP-8531 (exit as an
   execution request). Heze on that branch is not Heze at v1.7.0; Verity's Heze stays
   v1.7.0's. There are no consensus-spec vectors for this fork.
+- **The generation's plan is Gloas at genesis, Heze at epoch 1, this fork at epoch 5**, keys
+  registered through the EIP-8483 contract in between. It cannot be run locally: Silver's
+  package patches refuse `pq_fork_epoch` other than 0. And the Heze under the `pq` branch
+  is not Verity's (v1.7.0): the registration containers differ, so a network that spends
+  epochs in Heze diverges at the first registration. `upgrade_to_pq` reads v1.7.0's and
+  takes a consolidation registration as none. Which Heze the fork stands on is open
+  upstream (`docs/design/xmss.md`).
 - **Never read Silver's source — owner instruction.** Its README, Dockerfile, `kurtosis/`
   and `scripts/` only; what it does is learned by running it.
 - **The beacon leanXMSS is a second leanVM revision**, depended on as `lean-vm` (the
@@ -328,11 +338,24 @@ The fork after Heze, on top of the Heze node and in the same modules. The design
   40-byte key from this fork on, the layout storing the 40. A signed container has
   `signature` and `xmss_signature: Option<_>`; `xmss::verify` accepts only the pair the
   state's fork expects.
-- **A proposer proves the votes it heard on the subnets itself** (`Pool::insert_vote`,
-  `stark_prove_aggregates` inside `produce_block`). It does not merge received aggregates
-  and performs no aggregator duty: Silver sends aggregates on a transport of its own
-  (EIP-8529), not on gossipsub's `beacon_aggregate_and_proof`, so there is nothing to merge
-  and nobody to hear one.
+- **A proposer merges the aggregates it received and proves the votes they lack, in one
+  proof** (`Pool::on_chain_parts`, `Bls::stark_merge_proofs` inside `produce_block`): per
+  committee the widest received aggregate only when it has more voters than the votes
+  heard, else those votes. The votes win a tie on purpose: a merged child proof costs
+  seconds, and preferring aggregates made blocks 3–4 s late (one orphaned).
+  Do not drop the votes: Silver's aggregates do not come on gossipsub, and without them
+  a Verity block beside Silver carries nothing. **An aggregator does its duty** (`duties.rs`,
+  `prove_and_vote`): cutoff and broadcast by its position in the aggregation committee,
+  the proof on a blocking thread, never on the chain task. Silver sends aggregates on a
+  transport of its own (EIP-8529), not on gossipsub's `beacon_aggregate_and_proof`, so on
+  a Silver devnet the broadcast finds no peer on the topic (`published=false`) — that is
+  not a fault.
+- **`proposer_slashing` and `attester_slashing` are validated by running the operation**
+  on a copy of the head's state (`gossip::on_proposer_slashing`, `on_attester_slashing`),
+  for every fork; valid ones go into this node's blocks.
+- **Preregistration and the exit are not signed by Verity.** The contract defines the
+  signed message and no published text does (EIP-8205 as published is BLS; EIP-8531 is
+  not published). `verity deposit-data` prints a deposit's four fields from seeds.
 - **Validator keys are seeds**: a line of `--validator-keys` is `<leanXMSS seed> <VRF seed>`
   in hex, and `--xmss-leaves`/`--vrf-slots` (`first:last`) are the ranges the network's
   keys were built over — the public key and the VRF root depend on them. On a kurtosis

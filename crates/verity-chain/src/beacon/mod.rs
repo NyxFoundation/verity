@@ -142,6 +142,19 @@ pub trait Bls {
     ) -> Option<Vec<u8>> {
         None
     }
+    /// `stark_merge_proofs`: one proof of what `proofs` prove — each with the statement
+    /// it proves — and, proved with them, of `signatures` for `statements` as
+    /// [`Self::stark_prove_aggregates`] takes them. The specification merges proofs
+    /// only; the signatures are the committees no network aggregate covered as well as
+    /// the votes this node heard. `None` when no prover is at hand.
+    fn stark_merge_proofs(
+        &self,
+        _proofs: &[(xmss::XmssAggregateStatement, Vec<u8>)],
+        _statements: &[xmss::XmssAggregateStatement],
+        _signatures: &[Vec<XmssSignature>],
+    ) -> Option<Vec<u8>> {
+        None
+    }
 
     /// `bls.Verify`.
     fn verify(&self, pubkey: &BlsPubkey, message: &[u8; 32], signature: &BlsSignature) -> bool;
@@ -297,6 +310,11 @@ pub fn upgrade_to_pq(config: &ChainConfig, state: &mut BeaconState) -> Result<()
         .map(ProgressiveList::into_inner)
         .unwrap_or_default()
         .into_iter()
+        // Heze at v1.7.0 also records consolidations here: zero material and another
+        // validator as the target. The specification read for this fork has no such
+        // registration and gives it no meaning, and its zero key cannot be a validator's,
+        // so its validator is unregistered.
+        .filter(|registration| registration.target_index == registration.validator_index)
         .filter(|registration| !legacy_validators.contains(&key_of(&registration.pq_data)))
         .collect();
     let builder_registrations: Vec<_> = state
@@ -426,4 +444,182 @@ pub fn upgrade_to_pq(config: &ChainConfig, state: &mut BeaconState) -> Result<()
             .map_err(|_| Invalid("the aggregation committee window has the wrong size"))?,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use verity_types::beacon::{BuilderPendingWithdrawal, PendingDeposit, ValidatorPqRegistration};
+
+    use super::fork_choice::tests::state;
+    use super::*;
+
+    fn registration(validator: u64, target: u64, pq_data: [u8; 80]) -> ValidatorPqRegistration {
+        ValidatorPqRegistration {
+            validator_index: ValidatorIndex(validator),
+            pq_data,
+            target_index: ValidatorIndex(target),
+            sweep_threshold: 0,
+            slot: Slot(0),
+        }
+    }
+
+    /// A Heze state at the first slot of epoch 2 with four validators of distinct keys:
+    /// 0 registered for itself, 1 not registered, 2 registered with the key derived from
+    /// validator 1's BLS key, 3 registered as a consolidation into 0.
+    fn heze_state() -> BeaconState {
+        let mut state = state(4);
+        state.slot = Slot(2 * helpers::SLOTS_PER_EPOCH);
+        state.validators.edit(|validators| {
+            for (index, validator) in validators.iter_mut().enumerate() {
+                validator.pubkey = [index as u8 + 1; 48];
+            }
+        });
+        upgrade_to_heze(&ChainConfig::default(), &mut state);
+        let mut derived = [7; 80];
+        derived[..40].copy_from_slice(&xmss::legacy_pubkey(&[2; 48])[8..]);
+        state.validator_pq_registrations = Some(ProgressiveList::from(vec![
+            registration(0, 0, [5; 80]),
+            registration(2, 2, derived),
+            registration(3, 0, [0; 80]),
+        ]));
+        state
+    }
+
+    #[test]
+    fn should_give_a_registered_validator_its_key_when_the_state_is_upgraded() {
+        let mut state = heze_state();
+        upgrade_to_pq(&ChainConfig::default(), &mut state).expect("the upgrade applies");
+
+        assert!(state.is_pq());
+        assert_eq!(state.fork.current_version, [0xe0, 0, 0, 0]);
+        assert_eq!(state.fork.epoch, 2);
+        assert!(state.validator_pq_registrations.is_none());
+        assert!(state.builder_pq_registrations.is_none());
+
+        let registered = &state.validators[0];
+        assert_eq!(registered.pubkey[..8], [0; 8]);
+        assert_eq!(registered.pubkey[8..], [5; 40]);
+        assert_eq!(registered.vrf_root, [5; 40]);
+        assert_eq!(registered.exit_epoch, u64::MAX);
+        assert_eq!(registered.withdrawable_epoch, u64::MAX);
+    }
+
+    #[test]
+    fn should_exit_a_validator_when_it_has_no_registration_of_its_own() {
+        let mut state = heze_state();
+        upgrade_to_pq(&ChainConfig::default(), &mut state).expect("the upgrade applies");
+
+        // Not registered, registered with a key anyone can derive, and registered only
+        // as the source of a consolidation.
+        for index in 1..4 {
+            let validator = &state.validators[index];
+            let bls = [index as u8 + 1; 48];
+            assert_eq!(validator.pubkey, xmss::legacy_pubkey(&bls), "{index}");
+            assert_eq!(validator.vrf_root, vrf::legacy_vrf_root(&bls), "{index}");
+            assert_eq!(validator.exit_epoch, 2, "{index}");
+            assert_eq!(
+                validator.withdrawable_epoch,
+                2 + UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY,
+                "{index}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_keep_a_slashed_validators_withdrawable_epoch_when_it_is_unregistered() {
+        let mut state = heze_state();
+        state.validators.edit(|validators| {
+            validators[1].slashed = true;
+            validators[1].exit_epoch = 1;
+            validators[1].withdrawable_epoch = 1 << 20;
+        });
+        upgrade_to_pq(&ChainConfig::default(), &mut state).expect("the upgrade applies");
+
+        assert_eq!(state.validators[1].exit_epoch, 1);
+        assert_eq!(state.validators[1].withdrawable_epoch, 1 << 20);
+    }
+
+    #[test]
+    fn should_rename_a_pending_deposit_only_when_its_validator_exists() {
+        let mut state = heze_state();
+        let deposit = |pubkey| PendingDeposit {
+            pubkey,
+            withdrawal_credentials: [0; 32],
+            amount: 1,
+            signature: [0; 96],
+            slot: Slot(0),
+        };
+        state.pending_deposits.push(deposit([1; 48]));
+        state.pending_deposits.push(deposit([9; 48]));
+        upgrade_to_pq(&ChainConfig::default(), &mut state).expect("the upgrade applies");
+
+        assert_eq!(state.pending_deposits[0].pubkey, state.validators[0].pubkey);
+        assert_eq!(state.pending_deposits[1].pubkey, [9; 48]);
+    }
+
+    #[test]
+    fn should_settle_an_unregistered_builders_payment_only_when_it_reached_the_quorum() {
+        let mut state = heze_state();
+        state.builders.push(verity_types::beacon::Builder {
+            pubkey: [0xb0; 48],
+            version: 0,
+            execution_address: [0; 20],
+            balance: 0,
+            deposit_epoch: 0,
+            withdrawable_epoch: u64::MAX,
+        });
+        let quorum = epoch::builder_payment_quorum_threshold(&state);
+        let payment = |weight, amount| BuilderPendingPayment {
+            weight,
+            withdrawal: BuilderPendingWithdrawal {
+                fee_recipient: [0; 20],
+                amount,
+                builder_index: 0,
+            },
+            ..Default::default()
+        };
+        state.builder_pending_payments.edit(|payments| {
+            payments[0] = payment(quorum, 11);
+            payments[1] = payment(quorum - 1, 12);
+        });
+        upgrade_to_pq(&ChainConfig::default(), &mut state).expect("the upgrade applies");
+
+        let owed: Vec<u64> = state
+            .builder_pending_withdrawals
+            .iter()
+            .map(|withdrawal| withdrawal.amount)
+            .collect();
+        assert_eq!(owed, [11]);
+        assert!(
+            state
+                .builder_pending_payments
+                .iter()
+                .all(|payment| payment.withdrawal.amount == 0)
+        );
+        // The builder itself is unregistered: withdrawable at once.
+        assert_eq!(state.builders[0].withdrawable_epoch, 2);
+        assert_eq!(state.builders[0].pubkey, xmss::legacy_pubkey(&[0xb0; 48]));
+    }
+
+    #[test]
+    fn should_start_the_aggregation_window_with_an_empty_previous_epoch() {
+        let mut state = heze_state();
+        upgrade_to_pq(&ChainConfig::default(), &mut state).expect("the upgrade applies");
+
+        let window = state
+            .aggregation_committee_window
+            .as_ref()
+            .expect("a PQ state has the window");
+        let epoch = helpers::at(helpers::SLOTS_PER_EPOCH);
+        assert!(window[..epoch].iter().all(|slot| slot.is_empty()));
+        // One committee a slot from there on, whether or not anyone is left in it.
+        assert!(window[epoch..].iter().all(|slot| slot.len() == 1));
+        // Each PTC keeps its first `PTC_SIZE_PQ` members.
+        assert!(
+            state
+                .ptc_window
+                .iter()
+                .all(|ptc| ptc[PTC_SIZE_PQ..].iter().all(|member| member.0 == 0))
+        );
+    }
 }

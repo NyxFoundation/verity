@@ -49,7 +49,9 @@ use verity_chain::beacon::xmss::message;
 use verity_crypto::bls::SecretKey;
 use verity_crypto::{vrf, xmss};
 use verity_types::beacon::xmss::deposit_pubkey;
-use verity_types::beacon::{BeaconState, BlsSignature, Epoch, VrfProof, XmssSignature};
+use verity_types::beacon::{
+    BeaconState, BlsSignature, DepositData, Epoch, VrfProof, XmssSignature,
+};
 use verity_types::{Bytes32, Slot};
 
 use crate::error::ConfigError;
@@ -419,6 +421,65 @@ impl Signer {
         file.sync_all()?;
         std::fs::rename(&temporary, &self.path)
     }
+}
+
+/// "Submit deposit" (EIP-8530): what each seed pair of `keys_path` deposits `amount` Gwei
+/// with, and the root the deposit contract is given with it. A deposit carries no
+/// signature from this fork on: its `pubkey` is `XMSS_DEPOSIT_PREFIX` and the leanXMSS
+/// key, its `signature` the VRF root and 56 zero bytes. Lines that are not seed pairs are
+/// passed over.
+///
+/// The deposit is good only after the key's preregistration is in the state
+/// (`validator_preregistrations`) with these withdrawal credentials and this root: the
+/// preregistration, and the transaction that carries a deposit, are not made here.
+///
+/// # Errors
+///
+/// [`ConfigError`] when the file is unreadable or a pair gives no key over `leaves` and
+/// `slots`.
+pub fn deposit_data(
+    keys_path: &Path,
+    leaves: &RangeInclusive<u32>,
+    slots: &RangeInclusive<u32>,
+    withdrawal_credentials: Bytes32,
+    amount: u64,
+) -> Result<Vec<(DepositData, Bytes32)>, ConfigError> {
+    let text = std::fs::read_to_string(keys_path).map_err(|error| ConfigError::Unreadable {
+        path: keys_path.to_path_buf(),
+        reason: error.to_string(),
+    })?;
+    let seed = |text: &str| {
+        hex::decode(text.trim().trim_start_matches("0x"))
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+    };
+    let seeds: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once(char::is_whitespace))
+        .filter_map(|(xmss_seed, vrf_seed)| Some((seed(xmss_seed)?, seed(vrf_seed)?)))
+        .collect();
+    build(&seeds, leaves, slots)
+        .into_iter()
+        .enumerate()
+        .map(|(number, built)| {
+            let (key, tree) = built.ok_or_else(|| ConfigError::Malformed {
+                path: keys_path.to_path_buf(),
+                reason: format!("no key can be built from seed pair {}", number + 1),
+            })?;
+            let mut signature = [0u8; 96];
+            signature[..40].copy_from_slice(&tree.root());
+            let data = DepositData {
+                pubkey: deposit_pubkey(&key.public_key()),
+                withdrawal_credentials,
+                amount,
+                signature,
+            };
+            let root = verity_chain::beacon::helpers::root(&data);
+            Ok((data, root))
+        })
+        .collect()
 }
 
 /// The key and the tree of each seed pair, built on every core: a key over 2^16 leaves and

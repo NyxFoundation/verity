@@ -38,13 +38,14 @@ use std::collections::{HashMap, HashSet};
 
 use libssz_types::SszBitvector;
 use verity_types::beacon::{
-    Epoch, ProposerPreferences, SignedAggregateAndProof, SignedContributionAndProof,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SingleAttestation, SyncAggregatorSelectionData, SyncCommitteeContribution,
-    SyncCommitteeMessage,
+    AttesterSlashing, Epoch, ProposerPreferences, ProposerSlashing, SignedAggregateAndProof,
+    SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    SignedProposerPreferences, SingleAttestation, SyncAggregatorSelectionData,
+    SyncCommitteeContribution, SyncCommitteeMessage,
 };
 use verity_types::{Bytes32, Slot};
 
+use super::block::{process_attester_slashing, process_proposer_slashing};
 use super::block_hash::execution_block_hash;
 use super::fork_choice::{ExecutionEngine, UNKNOWN_BLOCK};
 use super::helpers::{self, Committees, MIN_SEED_LOOKAHEAD, SLOTS_PER_EPOCH, at};
@@ -75,6 +76,10 @@ const RETENTION: u64 = 2 * SLOTS_PER_EPOCH;
 #[derive(Debug, Default)]
 pub struct Seen {
     proposers: HashSet<(Slot, u64)>,
+    /// The proposers a valid slashing was seen for.
+    slashed_proposers: HashSet<u64>,
+    /// The attesters a valid slashing was seen for.
+    slashed_attesters: HashSet<u64>,
     aggregators: HashSet<(Epoch, u64)>,
     attesters: HashSet<(Epoch, u64)>,
     sync_messages: HashSet<(Slot, u64, u8)>,
@@ -175,9 +180,13 @@ pub fn on_aggregate_and_proof(
     let (Some(committee_index), None) = (named.next(), named.next()) else {
         return Err(Invalid("the aggregate does not name exactly one committee"));
     };
-    if pool.covers(aggregate, committee_index)
-        || seen.aggregators.contains(&(data.target.epoch, aggregator))
-    {
+    // [Modified in PQ:EIP8530] Against each aggregate seen on its own, not their union.
+    let covered = if message.is_pq() {
+        pool.has_superset(aggregate, committee_index)
+    } else {
+        pool.covers(aggregate, committee_index)
+    };
+    if covered || seen.aggregators.contains(&(data.target.epoch, aggregator)) {
         return Err(SEEN);
     }
 
@@ -208,17 +217,18 @@ pub fn on_aggregate_and_proof(
             ),
             "the aggregator's signature is invalid"
         );
-        ensure!(
-            message.proof.as_ref().is_some_and(|proof| {
+        let proof = message
+            .proof
+            .as_ref()
+            .filter(|proof| {
                 bls.stark_verify_aggregates(
                     &xmss::attestation_statements(state, &committees, aggregate),
                     proof,
                 )
-            }),
-            "the aggregate's proof is invalid"
-        );
+            })
+            .ok_or(Invalid("the aggregate's proof is invalid"))?;
         store.on_attestation(config, bls, aggregate)?;
-        pool.insert_aggregate(aggregate, committee_index);
+        pool.insert_aggregate(aggregate, committee_index, proof);
         payload_vote_is_judged(store, data.index, &data.beacon_block_root)?;
         seen.aggregators.insert((data.target.epoch, aggregator));
         return Ok(());
@@ -320,6 +330,7 @@ pub fn on_single_attestation(
         position,
         committee_len: committee.len(),
         subnet,
+        aggregator: None,
     };
     // [Modified in PQ:EIP8530] The vote's own leanXMSS signature is checked here: the
     // attestation it becomes carries none, and `on_attestation` checks none.
@@ -651,13 +662,96 @@ pub fn on_proposer_preferences(
             bls,
             state,
             &pubkey,
-            &Signing::of(state).root(helpers::DOMAIN_PROPOSER_PREFERENCES, epoch, preferences),
+            &Signing::of(state).preferences_root(config, preferences),
             &signed.signature,
             signed.xmss_signature.as_ref()
         ),
         "the preferences' signature is invalid"
     );
     seen.preferences.insert(key, *preferences);
+    Ok(())
+}
+
+/// `validate_proposer_slashing_gossip`: the first valid slashing of its proposer, judged
+/// on the head's state as a block carrying it would be. A valid one is kept for this
+/// node's own blocks.
+///
+/// # Errors
+///
+/// [`SEEN`] for a proposer already seen slashed, or the [`Invalid`] the transition's
+/// `process_proposer_slashing` refuses it with.
+pub fn on_proposer_slashing(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    store: &Store,
+    pool: &mut Pool,
+    seen: &mut Seen,
+    slashing: &ProposerSlashing,
+) -> Result<(), Invalid> {
+    let proposer = slashing.signed_header_1.message.proposer_index.0;
+    if seen.slashed_proposers.contains(&proposer) {
+        return Err(SEEN);
+    }
+    let state = store
+        .state(&store.head().root)
+        .ok_or(Invalid("the head is not in the store"))?;
+    // Every condition of the topic is one of the operation's: the slots and proposers
+    // match, the headers differ, the proposer exists and is slashable, both signatures
+    // are valid — leanXMSS ones from PQ on.
+    process_proposer_slashing(config, bls, &mut state.clone(), slashing)?;
+    seen.slashed_proposers.insert(proposer);
+    pool.insert_proposer_slashing(slashing.clone());
+    Ok(())
+}
+
+/// `validate_attester_slashing_gossip`: a slashing that names an attester not yet seen
+/// slashed, judged on the head's state as a block carrying it would be — from PQ on each
+/// attestation by its STARK. A valid one discounts its attesters in fork choice
+/// (`on_attester_slashing`) and is kept for this node's own blocks.
+///
+/// # Errors
+///
+/// [`SEEN`] when every attester in both attestations was seen slashed, or the
+/// [`Invalid`] the transition's `process_attester_slashing` refuses it with.
+pub fn on_attester_slashing(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    store: &mut Store,
+    pool: &mut Pool,
+    seen: &mut Seen,
+    slashing: &AttesterSlashing,
+) -> Result<(), Invalid> {
+    let second: HashSet<u64> = slashing
+        .attestation_2
+        .attesting_indices
+        .iter()
+        .map(|index| index.0)
+        .collect();
+    let slashable: Vec<u64> = slashing
+        .attestation_1
+        .attesting_indices
+        .iter()
+        .map(|index| index.0)
+        .filter(|index| second.contains(index))
+        .collect();
+    if slashable
+        .iter()
+        .all(|index| seen.slashed_attesters.contains(index))
+    {
+        return Err(SEEN);
+    }
+    let state = store
+        .state(&store.head().root)
+        .ok_or(Invalid("the head is not in the store"))?;
+    // The operation's conditions are the topic's: slashable data, indices that exist,
+    // are sorted, unique and not empty, valid signatures or proofs, and a slashable
+    // validator among those in both.
+    process_attester_slashing(config, bls, &mut state.clone(), slashing)?;
+    // Fork choice judges it on the justified state; what it refuses there is still a
+    // slashing a block may carry.
+    let _ = store.on_attester_slashing(bls, slashing);
+    seen.slashed_attesters.extend(slashable);
+    pool.insert_attester_slashing(slashing.clone());
     Ok(())
 }
 
@@ -811,9 +905,15 @@ pub fn on_bid(
         && let Some(requests) = store.payload_requests(&bid.parent_block_root)
     {
         ensure!(
+            // [Modified in PQ:EIP8530] The builder is named by the last 40 bytes of the
+            // key, whatever precedes them (`process_builder_exit_request`).
             !requests.builder_exits.iter().any(|request| {
-                request.pubkey == builder.pubkey
-                    && request.source_address == builder.execution_address
+                let named = if state.is_pq() {
+                    request.pubkey[8..] == builder.pubkey[8..]
+                } else {
+                    request.pubkey == builder.pubkey
+                };
+                named && request.source_address == builder.execution_address
             }),
             "the parent's payload may exit the builder"
         );

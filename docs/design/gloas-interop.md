@@ -205,10 +205,11 @@ the gossip it validated, and finds its peers by discovery.*
     — the slot under `DOMAIN_SELECTION_PROOF`, a `SyncAggregatorSelectionData` under
     `DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF` — and, where `is_aggregator` /
     `is_sync_committee_aggregator` selects it, broadcasts the widest aggregate the pool
-    holds for its committee or subcommittee. Joining every subnet is a devnet's answer:
-    the specification asks a node for two long-lived subnets by its identifier plus its
-    validators' duty subnets, found through discovery; that selection is not implemented,
-    and `MetaData` and the ENR say truthfully that all are joined.
+    holds for its committee or subcommittee. Joining every subnet is a validating
+    node's answer to its duty subnets, which the specification has it join one at a time.
+    A follower joins the two long-lived subnets its identifier gives
+    (`validator::subscribed_subnets`, since 2026-12-22) and no sync-committee subnet;
+    `MetaData` and the ENR say truthfully what is joined.
 16. **A message is relayed when its handler accepted it.** Gossipsub holds a received
     message until the application reports a verdict. The wire crate cannot give one — it
     has no chain — so the message leaves as an event with its message ID, the node decodes
@@ -771,8 +772,7 @@ node's storage.
 ## What stages 1 to 4 do not do
 
 Blocks, envelopes and columns are served only from the finalized block on (decision 20)
-unless a data directory is given (decision 21), with no rate limit. No peer scoring, so no `REJECT`. No choice of peers by the subnets or custody they advertise, and no
-long-lived subnet selection: every attestation and sync subnet is joined. No column
+unless a data directory is given (decision 21), with no rate limit. No peer scoring, so no `REJECT`. No choice of peers by the subnets or custody they advertise. No column
 reconstruction and no blobs fetched from the engine: a column comes from gossip or from a
 peer, or the payload waits. No unfinalized chain state persisted: the slashing-protection
 record and, with a data directory, the finalized chain are what is written to disk. No proposer re-orgs (decision 10). No builder of its own:

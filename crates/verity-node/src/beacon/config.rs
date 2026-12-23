@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 use verity_chain::beacon::ChainConfig;
-use verity_types::beacon::preset::SLOTS_PER_EPOCH;
+use verity_types::beacon::preset::{MAX_COMMITTEES_PER_SLOT_PQ, SLOTS_PER_EPOCH};
 use verity_types::beacon::{BlobParameters, Epoch, ForkDigest, Version, compute_fork_digest};
 use verity_types::{Bytes32, Slot};
 
@@ -220,10 +220,30 @@ impl NetworkSpec {
         if let Some(count) = &raw.x_max_committee_count_per_slot {
             chain.x_max_committee_count_per_slot = count.uint("X_MAX_COMMITTEE_COUNT_PER_SLOT")?;
         }
+        // An invalid explicit configuration is refused, not repaired: the list is shared
+        // by every client and never sorted, clamped or filtered here.
+        let cap = chain.x_max_committee_count_per_slot;
+        if !(1..=MAX_COMMITTEES_PER_SLOT_PQ as u64).contains(&cap) {
+            return Err(malformed(
+                "X_MAX_COMMITTEE_COUNT_PER_SLOT is not between 1 and MAX_COMMITTEES_PER_SLOT_PQ",
+            ));
+        }
         for count in raw.x_committee_counts.iter().flatten() {
-            chain
-                .x_committee_counts
-                .push(count.uint("X_COMMITTEE_COUNTS")?);
+            let count = count.uint("X_COMMITTEE_COUNTS")?;
+            if !count.is_power_of_two() || count > cap {
+                return Err(malformed(
+                    "an X_COMMITTEE_COUNTS entry is not a power of two within the cap",
+                ));
+            }
+            if chain.x_committee_counts.contains(&count) {
+                return Err(malformed("X_COMMITTEE_COUNTS repeats an entry"));
+            }
+            chain.x_committee_counts.push(count);
+        }
+        if !chain.x_committee_counts.is_empty() && chain.pq_fork_epoch != 0 {
+            return Err(malformed(
+                "X_COMMITTEE_COUNTS is set and PQ_FORK_EPOCH is not the genesis epoch",
+            ));
         }
 
         Ok(Self {

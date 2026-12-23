@@ -57,6 +57,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use discv5::enr::EnrKey as _;
 use libssz::{SszDecode, SszEncode};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
@@ -72,7 +73,7 @@ use verity_p2p::beacon::{
 };
 use verity_p2p::multiaddr::Protocol;
 use verity_p2p::{Multiaddr, PeerId, identity::Keypair};
-use verity_types::beacon::{ExecutionAddress, ForkDigest, SignedBeaconBlock};
+use verity_types::beacon::{Epoch, ExecutionAddress, ForkDigest, SignedBeaconBlock};
 use verity_types::{Bytes32, Slot};
 
 pub use anchor::{Anchor, fetch_anchor};
@@ -391,27 +392,43 @@ impl BeaconNode {
                 NodeError::Config(ConfigError::UnsupportedSetting { setting, reason })
             }
         };
-        // [Modified in PQ:EIP8390:EIP8530] Sixteen attestation subnets and no sync
-        // committee, on the wire as in the state.
-        let pq = config.spec.is_pq(current_epoch);
-        let fields = enr::RecordFields {
-            address: config.enr_address,
-            tcp_port: config.tcp_port,
-            udp_port: config.discovery_port.unwrap_or(config.tcp_port),
-            quic_port: config.quic_port,
-            epoch: current_epoch,
-            fork_digest,
-            next_fork_digest: config
-                .spec
-                .next_fork_digest(anchor.genesis_validators_root, current_epoch),
+        // The record's identifier is its key's, so it is known before the record is
+        // made — and the subnets the record names follow from it.
+        let node_id: Bytes32 = discv5::enr::NodeId::from(
+            enr::record_key(&config.keypair)
+                .map_err(unsupported("ENR"))?
+                .public(),
+        )
+        .raw();
+        let custody = das::custody_columns(&node_id, custody_group_count);
+        tracing::info!(custody_group_count, columns = ?custody, "data column custody");
+        let wire = Wire {
+            spec: config.spec.clone(),
+            genesis_validators_root: anchor.genesis_validators_root,
+            node_id,
+            validating: signer.is_some(),
+            custody: custody.clone(),
             custody_group_count,
-            all_subnets: true,
-            pq,
         };
+        let joined = wire.at(current_epoch, METADATA_SEQ);
+        let fields = wire.record_fields(
+            &joined,
+            current_epoch,
+            enr::RecordFields {
+                address: config.enr_address,
+                tcp_port: config.tcp_port,
+                udp_port: config.discovery_port.unwrap_or(config.tcp_port),
+                quic_port: config.quic_port,
+                epoch: current_epoch,
+                fork_digest,
+                next_fork_digest: [0; 4],
+                custody_group_count,
+                attnets: [0; 8],
+                syncnets: None,
+            },
+        );
         let (record, record_key) = enr::local_record(&config.keypair, &fields, &config.spec)
             .map_err(unsupported("ENR"))?;
-        let custody = das::custody_columns(&record.node_id().raw(), custody_group_count);
-        tracing::info!(custody_group_count, columns = ?custody, "data column custody");
 
         let listen = vec![
             Multiaddr::from(Ipv4Addr::UNSPECIFIED).with(Protocol::Tcp(config.tcp_port)),
@@ -419,46 +436,13 @@ impl BeaconNode {
                 .with(Protocol::Udp(config.quic_port))
                 .with(Protocol::QuicV1),
         ];
+        let update_key = enr::record_key(&config.keypair).map_err(unsupported("ENR"))?;
         let mut network = BeaconConfig::new(config.keypair, listen, fork_digest);
         network.peers = config.peers;
         // Room for the same burst the chain task's queue is sized for.
         network.event_buffer = 2048;
-        // Every attestation and sync-committee subnet — what an aggregator needs to hear,
-        // and at devnet scale no burden — and the subnets of the columns kept.
-        let attestation_subnets = if pq {
-            verity_chain::beacon::validator::ATTESTATION_SUBNET_COUNT_PQ as u8
-        } else {
-            verity_p2p::beacon::topic::ATTESTATION_SUBNET_COUNT
-        };
-        network
-            .topics
-            .extend((0..attestation_subnets).map(GossipKind::Attestation));
-        if pq {
-            network
-                .topics
-                .retain(|kind| *kind != GossipKind::SyncContribution);
-        } else {
-            network.topics.extend(
-                (0..verity_p2p::beacon::topic::SYNC_COMMITTEE_SUBNET_COUNT)
-                    .map(GossipKind::SyncCommittee),
-            );
-        }
-        network.topics.extend(
-            custody
-                .iter()
-                .map(|column| GossipKind::DataColumnSidecar(*column as u8)),
-        );
-        network.metadata = MetaData {
-            seq_number: METADATA_SEQ,
-            custody_group_count,
-            ..MetaData::default()
-        };
-        for subnet in 0..usize::from(attestation_subnets) {
-            let _ = network.metadata.attnets.set(subnet, true);
-        }
-        for subnet in 0..if pq { 0 } else { 4 } {
-            let _ = network.metadata.syncnets.set(subnet, true);
-        }
+        network.topics = joined.topics.clone();
+        network.metadata = joined.metadata.clone();
         let (handle, events, network_task) = verity_p2p::beacon::spawn(network)
             .await
             .map_err(NodeError::Network)?;
@@ -472,6 +456,7 @@ impl BeaconNode {
                     port,
                     &config.bootnodes,
                     fork_digest,
+                    update_key,
                 )
                 .await
                 .map_err(unsupported("discovery"))?,
@@ -506,6 +491,10 @@ impl BeaconNode {
             events,
             fork_digest,
             fork_digests: config.spec.fork_digests(anchor.genesis_validators_root),
+            clock: Clock::new(anchor.genesis_time, config.spec.clone()),
+            wire,
+            record: fields,
+            joined,
             chain: chain.clone(),
             counters: Arc::clone(&counters),
             connected: HashSet::new(),
@@ -621,12 +610,134 @@ impl BeaconNode {
     }
 }
 
+/// How often the fork and the subnets the node is on are checked against the clock: well
+/// inside a slot, so that a fork's first slot is heard.
+const REJOIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What decides the fork and the subnets a node is on at an epoch.
+struct Wire {
+    spec: NetworkSpec,
+    genesis_validators_root: Bytes32,
+    /// The record's identifier: the long-lived attestation subnets follow from it.
+    node_id: Bytes32,
+    /// Whether the node performs duties. An attester's committee and its subnet change
+    /// with every slot and an aggregator must hear its own, so a validating node joins
+    /// every attestation subnet — and before PQ every sync-committee one — where the
+    /// specification has it join each for the length of a duty.
+    validating: bool,
+    custody: Vec<u64>,
+    custody_group_count: u64,
+}
+
+/// The fork and the channels a node is on.
+struct Joined {
+    fork_digest: ForkDigest,
+    topics: Vec<GossipKind>,
+    metadata: MetaData,
+}
+
+impl Wire {
+    /// What the node is on at `epoch`, its `MetaData` numbered `seq_number`.
+    fn at(&self, epoch: Epoch, seq_number: u64) -> Joined {
+        // [Modified in PQ:EIP8390:EIP8530] Sixteen attestation subnets and no sync
+        // committee, on the wire as in the state.
+        let pq = self.spec.is_pq(epoch);
+        let attestation_subnets: Vec<u8> = if self.validating {
+            let count = if pq {
+                verity_chain::beacon::validator::ATTESTATION_SUBNET_COUNT_PQ as u8
+            } else {
+                verity_p2p::beacon::topic::ATTESTATION_SUBNET_COUNT
+            };
+            (0..count).collect()
+        } else {
+            verity_chain::beacon::validator::subscribed_subnets(&self.node_id, epoch, pq)
+        };
+        let sync_subnets = if self.validating && !pq {
+            verity_p2p::beacon::topic::SYNC_COMMITTEE_SUBNET_COUNT
+        } else {
+            0
+        };
+
+        let mut topics = GossipKind::ALL.to_vec();
+        if pq {
+            topics.retain(|kind| *kind != GossipKind::SyncContribution);
+        }
+        topics.extend(
+            attestation_subnets
+                .iter()
+                .copied()
+                .map(GossipKind::Attestation),
+        );
+        topics.extend((0..sync_subnets).map(GossipKind::SyncCommittee));
+        topics.extend(
+            self.custody
+                .iter()
+                .map(|column| GossipKind::DataColumnSidecar(*column as u8)),
+        );
+
+        let mut metadata = MetaData {
+            seq_number,
+            custody_group_count: self.custody_group_count,
+            ..MetaData::default()
+        };
+        for subnet in attestation_subnets {
+            let _ = metadata.attnets.set(usize::from(subnet), true);
+        }
+        for subnet in 0..usize::from(sync_subnets) {
+            let _ = metadata.syncnets.set(subnet, true);
+        }
+        Joined {
+            fork_digest: self.spec.fork_digest(self.genesis_validators_root, epoch),
+            topics,
+            metadata,
+        }
+    }
+
+    /// `fields` as a record made at `epoch` on `joined` has them: the fork, the next
+    /// one, and the subnets. Addresses and ports are kept.
+    fn record_fields(
+        &self,
+        joined: &Joined,
+        epoch: Epoch,
+        fields: enr::RecordFields,
+    ) -> enr::RecordFields {
+        let mut attnets = [0u8; 8];
+        let mut syncnets = 0u8;
+        for kind in &joined.topics {
+            match kind {
+                GossipKind::Attestation(subnet) => {
+                    attnets[usize::from(subnet / 8)] |= 1 << (subnet % 8)
+                }
+                GossipKind::SyncCommittee(subnet) => syncnets |= 1 << subnet,
+                _ => {}
+            }
+        }
+        enr::RecordFields {
+            epoch,
+            fork_digest: joined.fork_digest,
+            next_fork_digest: self
+                .spec
+                .next_fork_digest(self.genesis_validators_root, epoch),
+            attnets,
+            syncnets: (!self.spec.is_pq(epoch)).then_some(syncnets),
+            ..fields
+        }
+    }
+}
+
 /// The task that owns the peer table.
 struct PeerTask {
     handle: BeaconHandle,
     events: BeaconEvents,
     fork_digest: ForkDigest,
     fork_digests: ForkDigests,
+    clock: Clock,
+    /// What decides the fork and the subnets the node is on at an epoch.
+    wire: Wire,
+    /// The record's fields as they were last made.
+    record: enr::RecordFields,
+    /// The fork and the channels the node is on now.
+    joined: Joined,
     chain: ChainHandle,
     counters: Arc<BeaconCounters>,
     connected: HashSet<PeerId>,
@@ -648,6 +759,8 @@ impl PeerTask {
         ping.tick().await;
         let mut discover = tokio::time::interval(DISCOVERY_INTERVAL);
         discover.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut epoch = tokio::time::interval(REJOIN_INTERVAL);
+        epoch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
@@ -658,6 +771,7 @@ impl PeerTask {
                 },
                 _ = ping.tick() => self.ping_all(),
                 _ = discover.tick() => self.discover(),
+                _ = epoch.tick() => self.rejoin().await,
             }
         }
         self.say_goodbye().await;
@@ -754,6 +868,43 @@ impl PeerTask {
         tokio::spawn(discovery.walk());
     }
 
+    /// Moves the node to the fork and the subnets of the epoch the clock is in, when
+    /// they are not the ones it is on: the topics, `MetaData`, the record, and the digest
+    /// `Status` and discovery go by. A fork changes all of them; the long-lived
+    /// attestation subnets move every 256 epochs.
+    async fn rejoin(&mut self) {
+        let epoch = epoch_of(self.clock.position().0);
+        let next = self.wire.at(epoch, self.joined.metadata.seq_number);
+        if next.fork_digest == self.joined.fork_digest && next.topics == self.joined.topics {
+            return;
+        }
+        // What a peer was told changed, so the number that says so moves.
+        let next = self.wire.at(epoch, self.joined.metadata.seq_number + 1);
+        if self
+            .handle
+            .rejoin(next.fork_digest, next.topics.clone(), next.metadata.clone())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        self.record = self.wire.record_fields(&next, epoch, self.record);
+        if let Some(discovery) = &mut self.discovery
+            && let Err(reason) = discovery.rejoin(&self.record, &self.wire.spec)
+        {
+            tracing::warn!(%reason, "the record was not moved to the fork");
+        }
+        tracing::info!(
+            epoch,
+            fork_digest = %hex::encode(next.fork_digest),
+            was = %hex::encode(self.joined.fork_digest),
+            topics = next.topics.len(),
+            "rejoined the network"
+        );
+        self.fork_digest = next.fork_digest;
+        self.joined = next;
+    }
+
     fn conversation(&self) -> Conversation {
         Conversation {
             handle: self.handle.clone(),
@@ -780,11 +931,12 @@ impl PeerTask {
             envelopes_served = load(&self.counters.envelopes_served),
             "network"
         );
+        let seq_number = self.joined.metadata.seq_number;
         for peer in self.connected.iter().copied() {
             let handle = self.handle.clone();
             let counters = Arc::clone(&self.counters);
             tokio::spawn(async move {
-                match handle.request(peer, Request::Ping(METADATA_SEQ)).await {
+                match handle.request(peer, Request::Ping(seq_number)).await {
                     Ok(Response::Pong(seq_number)) => {
                         BeaconCounters::bump(&counters.pings_answered_by_peers);
                         tracing::debug!(%peer, seq_number, "pong");
@@ -999,6 +1151,14 @@ impl Conversation {
             GossipKind::ProposerPreferences => {
                 let signed = self.decode(kind, source, payload)?;
                 self.chain.gossip(Gossip::Preferences(signed)).await
+            }
+            GossipKind::ProposerSlashing => {
+                let slashing = self.decode(kind, source, payload)?;
+                self.chain.gossip(Gossip::ProposerSlashing(slashing)).await
+            }
+            GossipKind::AttesterSlashing => {
+                let slashing = self.decode(kind, source, payload)?;
+                self.chain.gossip(Gossip::AttesterSlashing(slashing)).await
             }
             GossipKind::ExecutionPayloadBid => {
                 let signed: verity_types::beacon::SignedExecutionPayloadBid =
@@ -1240,5 +1400,96 @@ impl Conversation {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wire(validating: bool) -> Wire {
+        Wire {
+            spec: NetworkSpec {
+                pq_fork_epoch: 5,
+                pq_fork_version: Some([0xe0, 0, 0, 0x38]),
+                gloas_fork_version: [0x80, 0, 0, 0x38],
+                gloas_fork_epoch: 0,
+                next_fork_version: Some([0x90, 0, 0, 0x38]),
+                next_fork_epoch: 1,
+                blob_schedule: Vec::new(),
+                electra_blob_parameters: verity_types::beacon::BlobParameters {
+                    epoch: 0,
+                    max_blobs_per_block: 9,
+                },
+                slot_duration_ms: 12_000,
+                chain: verity_chain::beacon::ChainConfig::default(),
+            },
+            genesis_validators_root: [7; 32],
+            node_id: [0xb4; 32],
+            validating,
+            custody: vec![3, 9],
+            custody_group_count: 8,
+        }
+    }
+
+    fn attestation_subnets(joined: &Joined) -> usize {
+        joined
+            .topics
+            .iter()
+            .filter(|kind| matches!(kind, GossipKind::Attestation(_)))
+            .count()
+    }
+
+    #[test]
+    fn should_move_to_each_fork_s_digest_and_channels_at_its_epoch() {
+        let wire = wire(true);
+        let (gloas, heze, pq) = (wire.at(0, 1), wire.at(1, 1), wire.at(5, 1));
+        assert_ne!(gloas.fork_digest, heze.fork_digest);
+        assert_ne!(heze.fork_digest, pq.fork_digest);
+        assert_eq!(wire.at(4, 1).fork_digest, heze.fork_digest);
+
+        // A validating node hears every subnet of its fork: 64 and four, then sixteen and
+        // no sync committee at all.
+        assert_eq!(attestation_subnets(&heze), 64);
+        assert!(heze.topics.contains(&GossipKind::SyncCommittee(3)));
+        assert!(heze.topics.contains(&GossipKind::SyncContribution));
+        assert_eq!(attestation_subnets(&pq), 16);
+        assert!(!pq.topics.contains(&GossipKind::SyncCommittee(0)));
+        assert!(!pq.topics.contains(&GossipKind::SyncContribution));
+        assert!(pq.topics.contains(&GossipKind::AttesterSlashing));
+        assert!(pq.topics.contains(&GossipKind::DataColumnSidecar(9)));
+        assert_eq!(pq.metadata.syncnets.count_ones(), 0);
+
+        let fields = enr::RecordFields {
+            address: None,
+            tcp_port: 9000,
+            udp_port: 9000,
+            quic_port: 9001,
+            epoch: 0,
+            fork_digest: [0; 4],
+            next_fork_digest: [0; 4],
+            custody_group_count: 8,
+            attnets: [0; 8],
+            syncnets: None,
+        };
+        let before = wire.record_fields(&heze, 4, fields);
+        assert_eq!(before.syncnets, Some(0x0f));
+        assert_eq!(before.attnets, [0xff; 8]);
+        assert_eq!(before.next_fork_digest, pq.fork_digest);
+        let after = wire.record_fields(&pq, 5, before);
+        assert_eq!(after.syncnets, None);
+        assert_eq!(after.attnets, [0xff, 0xff, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(after.fork_digest, pq.fork_digest);
+    }
+
+    #[test]
+    fn should_keep_a_follower_on_its_long_lived_subnets_only() {
+        let wire = wire(false);
+        let (heze, pq) = (wire.at(1, 1), wire.at(5, 1));
+        assert_eq!(attestation_subnets(&heze), 2);
+        assert_eq!(heze.metadata.attnets.count_ones(), 2);
+        assert!(!heze.topics.contains(&GossipKind::SyncCommittee(0)));
+        assert_eq!(attestation_subnets(&pq), 1);
+        assert_eq!(pq.metadata.attnets.count_ones(), 1);
     }
 }

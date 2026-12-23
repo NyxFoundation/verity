@@ -341,6 +341,24 @@ impl World {
                 &required(case, name),
                 &head_root,
             )
+        } else if name.starts_with("proposer_slashing_") {
+            gossip::on_proposer_slashing(
+                &self.config,
+                &self.bls,
+                &self.store,
+                &mut self.pool,
+                &mut self.seen,
+                &required(case, name),
+            )
+        } else if name.starts_with("attester_slashing_") {
+            gossip::on_attester_slashing(
+                &self.config,
+                &self.bls,
+                &mut self.store,
+                &mut self.pool,
+                &mut self.seen,
+                &required(case, name),
+            )
         } else if name.starts_with("proposer_preferences_") {
             gossip::on_proposer_preferences(
                 &self.config,
@@ -544,13 +562,11 @@ fn topic(handler: &str) {
 }
 
 /// Topics the vectors hold and Verity does not validate, because it neither subscribes to
-/// them nor relays them: the four operation topics (a block is where Verity meets a
-/// slashing, an exit or a credential change) and partial data columns.
+/// them nor relays them: two operation topics (a block is where Verity meets an exit or
+/// a credential change) and partial data columns.
 const NOT_VALIDATED: &[&str] = &[
-    "gossip_attester_slashing",
     "gossip_bls_to_execution_change",
     "gossip_partial_data_column_sidecar",
-    "gossip_proposer_slashing",
     "gossip_voluntary_exit",
 ];
 
@@ -568,6 +584,8 @@ macro_rules! topics {
 }
 
 topics! {
+    should_match_the_spec_for_gossip_attester_slashing = "gossip_attester_slashing",
+    should_match_the_spec_for_gossip_proposer_slashing = "gossip_proposer_slashing",
     should_match_the_spec_for_gossip_beacon_aggregate_and_proof = "gossip_beacon_aggregate_and_proof",
     should_match_the_spec_for_gossip_beacon_attestation = "gossip_beacon_attestation",
     should_match_the_spec_for_gossip_beacon_block = "gossip_beacon_block",

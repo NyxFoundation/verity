@@ -158,7 +158,34 @@ struct Args {
 enum Command {
     /// Follow a Gloas beacon network from a finalized checkpoint and, given an execution
     /// engine and validator keys, perform those validators' duties on it.
-    Beacon(BeaconArgs),
+    Beacon(Box<BeaconArgs>),
+    /// Print what leanXMSS validator keys deposit with (EIP-8530): one JSON object a seed
+    /// pair, the deposit contract's four arguments. Each key must be preregistered first.
+    DepositData(DepositArgs),
+}
+
+/// The deposits of a file of validator seeds.
+#[derive(Debug, clap::Args)]
+struct DepositArgs {
+    /// File of `<leanXMSS seed> <VRF seed>` lines in hex, as `verity beacon` takes.
+    #[arg(long, value_name = "PATH")]
+    validator_keys: PathBuf,
+
+    /// The leaves the keys are built over, `first:last`, both included.
+    #[arg(long, value_name = "FIRST:LAST", value_parser = parse_range)]
+    xmss_leaves: RangeInclusive<u32>,
+
+    /// The slots the VRF trees are built over, `first:last`, both included.
+    #[arg(long, value_name = "FIRST:LAST", value_parser = parse_range)]
+    vrf_slots: RangeInclusive<u32>,
+
+    /// The 32-byte withdrawal credentials every deposit names, in hex.
+    #[arg(long, value_name = "HEX", value_parser = parse_bytes32)]
+    withdrawal_credentials: [u8; 32],
+
+    /// The amount of each deposit, in Gwei.
+    #[arg(long, value_name = "GWEI", default_value_t = 32_000_000_000)]
+    amount: u64,
 }
 
 /// A Gloas beacon node.
@@ -275,6 +302,45 @@ fn parse_range(text: &str) -> Result<RangeInclusive<u32>, String> {
 }
 
 /// An execution address: 20 bytes of hex, with or without `0x`.
+fn parse_bytes32(text: &str) -> Result<[u8; 32], String> {
+    let digits = text.strip_prefix("0x").unwrap_or(text);
+    let mut bytes = [0u8; 32];
+    if digits.len() != 64 || !digits.is_ascii() {
+        return Err("expected 32 bytes of hex".to_string());
+    }
+    for (byte, pair) in bytes.iter_mut().zip(digits.as_bytes().chunks_exact(2)) {
+        let pair = core::str::from_utf8(pair).map_err(|error| error.to_string())?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|error| error.to_string())?;
+    }
+    Ok(bytes)
+}
+
+/// Prints the deposits of the seeds in `args`, one JSON object a line.
+fn print_deposit_data(args: &DepositArgs) -> Result<(), verity_node::error::NodeError> {
+    let hex = |bytes: &[u8]| {
+        let digits: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("0x{digits}")
+    };
+    let deposits = verity_node::beacon::signer::deposit_data(
+        &args.validator_keys,
+        &args.xmss_leaves,
+        &args.vrf_slots,
+        args.withdrawal_credentials,
+        args.amount,
+    )?;
+    for (data, root) in deposits {
+        println!(
+            r#"{{"pubkey":"{}","withdrawal_credentials":"{}","amount":{},"signature":"{}","deposit_data_root":"{}"}}"#,
+            hex(&data.pubkey),
+            hex(&data.withdrawal_credentials),
+            data.amount,
+            hex(&data.signature),
+            hex(&root),
+        );
+    }
+    Ok(())
+}
+
 fn parse_address(text: &str) -> Result<[u8; 20], String> {
     let digits = text.strip_prefix("0x").unwrap_or(text);
     let mut address = [0u8; 20];
@@ -294,7 +360,11 @@ async fn main() -> ExitCode {
     let result = match args.command.take() {
         Some(Command::Beacon(beacon)) => {
             init_logging(beacon.verbose);
-            run_beacon(beacon).await
+            run_beacon(*beacon).await
+        }
+        Some(Command::DepositData(deposit)) => {
+            init_logging(false);
+            print_deposit_data(&deposit)
         }
         None => {
             init_logging(args.verbose);

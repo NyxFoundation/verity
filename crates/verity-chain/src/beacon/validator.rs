@@ -33,24 +33,29 @@ use std::collections::{BTreeMap, HashMap};
 
 use libssz_merkle::HashTreeRoot;
 use libssz_types::{ProgressiveBitlist, SszBitvector};
-use verity_types::beacon::preset::MAX_ATTESTATIONS_PQ;
+use verity_types::beacon::preset::{
+    MAX_ATTESTATIONS_PQ, MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_PROPOSER_SLASHINGS,
+};
 use verity_types::beacon::{
-    Attestation, AttestationData, AttestationProof, BeaconBlock, BeaconBlockBody, BeaconState,
-    Checkpoint, Epoch, ExecutionAddress, ExecutionPayload, ExecutionPayloadBid,
+    Attestation, AttestationData, AttestationProof, AttesterSlashing, BeaconBlock, BeaconBlockBody,
+    BeaconState, Checkpoint, Epoch, ExecutionAddress, ExecutionPayload, ExecutionPayloadBid,
     ExecutionPayloadEnvelope, ExecutionRequests, Fork, KzgCommitment, PayloadAttestation,
-    PayloadAttestationData, PayloadAttestationMessage, ProposerPreferences,
+    PayloadAttestationData, PayloadAttestationMessage, ProposerPreferences, ProposerSlashing,
     SignedExecutionPayloadBid, SyncAggregate, SyncCommittee, SyncCommitteeContribution, VrfProof,
     Withdrawal, XmssSignature,
 };
 use verity_types::{Bytes32, Slot, ValidatorIndex, ZERO_HASH};
 
-use super::block::{payload_withdrawals, process_attestation, process_block};
+use super::block::{
+    payload_withdrawals, process_attestation, process_attester_slashing, process_block,
+    process_proposer_slashing,
+};
 use super::fork_choice::{ExecutionHead, PayloadStatus};
 use super::helpers::{
     self, BUILDER_INDEX_SELF_BUILD, Committees, EPOCHS_PER_SYNC_COMMITTEE_PERIOD,
     G2_POINT_AT_INFINITY, MAX_ATTESTATIONS_ELECTRA, SLOTS_PER_EPOCH, at,
 };
-use super::{Bls, ChainConfig, Invalid, Store, ensure, process_slots, xmss};
+use super::{Bls, ChainConfig, Invalid, Store, aggregation, ensure, process_slots, xmss};
 
 /// `ATTESTATION_SUBNET_COUNT`.
 pub const ATTESTATION_SUBNET_COUNT: u64 = 64;
@@ -60,6 +65,29 @@ pub const SYNC_COMMITTEE_SUBNET_COUNT: usize = 4;
 const TARGET_AGGREGATORS: usize = 16;
 /// `AGGREGATE_DUE_BPS_GLOAS` and `CONTRIBUTION_DUE_BPS_GLOAS`, in basis points of a slot.
 pub const AGGREGATE_DUE_BPS: u64 = 5000;
+/// `AGGREGATION_CUTOFF_BPS`: from PQ on, where the first aggregator of a committee stops
+/// collecting votes and starts proving them.
+pub const AGGREGATION_CUTOFF_BPS: u64 = 4000;
+/// `AGGREGATE_DUE_BPS_PQ`: where that aggregator broadcasts.
+pub const AGGREGATE_DUE_BPS_PQ: u64 = 6000;
+/// `AGGREGATOR_DELAY_BPS`: how much later each further aggregator of the committee does
+/// both, in the order of the aggregation committee.
+pub const AGGREGATOR_DELAY_BPS: u64 = 500;
+
+/// `get_aggregation_cutoff_ms`, in basis points of the slot: where the aggregator at
+/// `position` in its aggregation committee stops collecting attestations.
+#[must_use]
+pub const fn aggregation_cutoff_bps(position: u64) -> u64 {
+    AGGREGATION_CUTOFF_BPS + position * AGGREGATOR_DELAY_BPS
+}
+
+/// `get_aggregate_due_ms` of PQ, in basis points of the slot: where the aggregator at
+/// `position` in its aggregation committee broadcasts its aggregate.
+#[must_use]
+pub const fn aggregate_due_bps(position: u64) -> u64 {
+    AGGREGATE_DUE_BPS_PQ + position * AGGREGATOR_DELAY_BPS
+}
+
 /// Members of one sync subcommittee.
 pub(super) const SYNC_SUBCOMMITTEE_SIZE: usize = at_const(helpers::SYNC_COMMITTEE_SIZE) / 4;
 
@@ -101,6 +129,28 @@ impl Signing {
         let domain = helpers::compute_domain(domain_type, version, self.genesis_validators_root);
         helpers::signing_root(object, domain)
     }
+
+    /// The signing root of proposer preferences: under
+    /// `compute_fork_version(proposal_epoch)`, the version the network schedules for the
+    /// slot, not the one the state has. They differ for a slot across a fork from the
+    /// state: announced an epoch ahead, preferences are signed before the upgrade.
+    #[must_use]
+    pub fn preferences_root(
+        &self,
+        config: &ChainConfig,
+        preferences: &ProposerPreferences,
+    ) -> Bytes32 {
+        let epoch = helpers::epoch_at(preferences.proposal_slot);
+        let Some(version) = config.scheduled_fork_version(epoch) else {
+            return self.root(helpers::DOMAIN_PROPOSER_PREFERENCES, epoch, preferences);
+        };
+        let domain = helpers::compute_domain(
+            helpers::DOMAIN_PROPOSER_PREFERENCES,
+            version,
+            self.genesis_validators_root,
+        );
+        helpers::signing_root(preferences, domain)
+    }
 }
 
 /// One validator's place in a slot's beacon committee.
@@ -116,6 +166,9 @@ pub struct AttesterDuty {
     pub committee_len: usize,
     /// `compute_subnet_for_attestation`.
     pub subnet: u8,
+    /// [New in PQ:EIP8530] `is_aggregator`: the validator's position in the committee's
+    /// aggregation committee, when it is in it. Its cutoff and broadcast follow from it.
+    pub aggregator: Option<u64>,
 }
 
 /// One validator's sync-committee duty for a slot.
@@ -170,6 +223,34 @@ fn state_in_epoch(
 
 /// `ATTESTATION_SUBNET_COUNT_PQ`.
 pub const ATTESTATION_SUBNET_COUNT_PQ: u64 = 16;
+
+/// `EPOCHS_PER_SUBNET_SUBSCRIPTION`: how long a node stays on its long-lived subnets.
+const EPOCHS_PER_SUBNET_SUBSCRIPTION: u64 = 256;
+
+/// `compute_subscribed_subnets`: the attestation subnets a node with the record
+/// identifier `node_id` (256 bits, big-endian) stays on at `epoch` — `SUBNETS_PER_NODE`
+/// of 64, and from PQ on `SUBNETS_PER_NODE_PQ` of 16 (EIP-8530). They move every
+/// `EPOCHS_PER_SUBNET_SUBSCRIPTION` epochs, at an offset the identifier gives.
+#[must_use]
+pub fn subscribed_subnets(node_id: &Bytes32, epoch: Epoch, pq: bool) -> Vec<u8> {
+    let (subnets, per_node) = if pq {
+        (ATTESTATION_SUBNET_COUNT_PQ, 1)
+    } else {
+        (ATTESTATION_SUBNET_COUNT, 2)
+    };
+    // `compute_attestation_subnet_prefix_bits`: `ATTESTATION_SUBNET_EXTRA_BITS` is zero
+    // and the count a power of two, six bits or four — the top of the first byte.
+    let prefix_bits = subnets.trailing_zeros();
+    let prefix = usize::from(node_id[0] >> (8 - prefix_bits));
+    // `node_id % EPOCHS_PER_SUBNET_SUBSCRIPTION`: the last byte.
+    let offset = u64::from(node_id[31]);
+    let period = epoch.saturating_add(offset) / EPOCHS_PER_SUBNET_SUBSCRIPTION;
+    let seed = helpers::sha256(&[&period.to_le_bytes()]);
+    let permutated = helpers::shuffled_index(prefix, 1 << prefix_bits, &seed) as u64;
+    (0..per_node)
+        .map(|index| ((permutated + index) % subnets) as u8)
+        .collect()
+}
 
 /// `compute_subnet_for_attestation`, among the subnets of `state`'s fork. Below 64 by the
 /// modulus.
@@ -243,6 +324,7 @@ pub fn slot_votes(
                     position,
                     committee_len: committee.len(),
                     subnet: attestation_subnet(state, committees.per_slot, slot, committee_index),
+                    aggregator: aggregator_position(state, slot, committee_index, *member),
                 });
             }
         }
@@ -279,6 +361,23 @@ pub fn slot_votes(
         attesters,
         sync,
     })
+}
+
+/// `is_aggregator` of PQ, as the place it gives: `validator_index`'s position in the
+/// aggregation committee of the beacon committee at `slot` for `index`. `None` before PQ,
+/// where a selection proof decides ([`is_aggregator`]).
+#[must_use]
+pub fn aggregator_position(
+    state: &BeaconState,
+    slot: Slot,
+    index: u64,
+    validator_index: u64,
+) -> Option<u64> {
+    aggregation::aggregation_committee(state, slot, index)
+        .ok()?
+        .iter()
+        .position(|member| member.0 == validator_index)
+        .map(|position| position as u64)
 }
 
 /// Whether a selection proof's hash falls on a multiple of `modulo`.
@@ -372,6 +471,42 @@ pub fn ptc_vote(
     }))
 }
 
+/// What an aggregator of PQ proves: `get_aggregate_stark`'s arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AggregateInputs {
+    /// The aggregate of one committee: the votes heard on its subnet by the cutoff.
+    pub aggregate: Attestation,
+    /// `get_attestation_statements(state, aggregate)`.
+    pub statements: Vec<xmss::XmssAggregateStatement>,
+    /// The signatures of its attesters, in the order of their committee.
+    pub signatures: Vec<XmssSignature>,
+}
+
+/// "Construct aggregate" of PQ: the votes the pool holds for `data` from `committee`, with
+/// what proves them. `None` when none is held or the target's state cannot be had.
+pub fn aggregate_inputs(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    store: &mut Store,
+    pool: &Pool,
+    data: &AttestationData,
+    committee: u64,
+) -> Option<AggregateInputs> {
+    let state = store.target_state(config, bls, data).ok()?;
+    let committees = Committees::new(config, state, data.target.epoch);
+    if committee >= committees.per_slot {
+        return None;
+    }
+    let length = committees.committee(data.slot, committee).len();
+    let (aggregate, signatures) = pool.committee_votes(data, committee, length)?;
+    let statements = xmss::attestation_statements(state, &committees, &aggregate);
+    Some(AggregateInputs {
+        aggregate,
+        statements,
+        signatures,
+    })
+}
+
 // --- The pool --------------------------------------------------------------------------------
 
 /// The votes a proposer may include, each admitted after its signature was verified.
@@ -387,6 +522,40 @@ pub struct Pool {
     /// leanXMSS signature by its position in the committee. A PQ attestation carries no
     /// signature, so these are what a proposer proves its block's attestations from.
     votes: HashMap<AttestationData, BTreeMap<u64, BTreeMap<usize, XmssSignature>>>,
+    /// [New in PQ:EIP8530] By what was attested, then by committee: the voters of each
+    /// aggregate received, one entry an aggregate. A proposer includes one aggregate per
+    /// committee, so an aggregate is redundant only beside a single one that has all its
+    /// voters — never beside several that have them between them.
+    received: HashMap<AttestationData, BTreeMap<u64, Vec<Received>>>,
+    /// Slashings heard on gossip, for this node's blocks; the oldest give way.
+    proposer_slashings: Vec<ProposerSlashing>,
+    attester_slashings: Vec<AttesterSlashing>,
+}
+
+/// How many slashings of each kind the pool holds: several blocks' worth.
+const SLASHINGS_HELD: usize = 64;
+
+/// An aggregate of one committee as it was received: its voters, and the proof of their
+/// signatures.
+#[derive(Debug)]
+struct Received {
+    bits: Vec<bool>,
+    proof: Vec<u8>,
+}
+
+impl Received {
+    fn voters(&self) -> usize {
+        self.bits.iter().filter(|bit| **bit).count()
+    }
+}
+
+/// What proves one committee's part of an on-chain aggregate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Proved {
+    /// A network aggregate's proof, to be merged (`stark_merge_proofs`).
+    Merged(Vec<u8>),
+    /// The voters' own signatures, in committee order, to be proved.
+    Signed(Vec<XmssSignature>),
 }
 
 fn bits_of(attestation: &Attestation) -> impl Iterator<Item = bool> + '_ {
@@ -435,6 +604,22 @@ impl Pool {
         }
     }
 
+    /// Keeps a slashing gossip validated, for a block of this node's to carry.
+    pub fn insert_proposer_slashing(&mut self, slashing: ProposerSlashing) {
+        if self.proposer_slashings.len() == SLASHINGS_HELD {
+            self.proposer_slashings.remove(0);
+        }
+        self.proposer_slashings.push(slashing);
+    }
+
+    /// Keeps a slashing gossip validated, for a block of this node's to carry.
+    pub fn insert_attester_slashing(&mut self, slashing: AttesterSlashing) {
+        if self.attester_slashings.len() == SLASHINGS_HELD {
+            self.attester_slashings.remove(0);
+        }
+        self.attester_slashings.push(slashing);
+    }
+
     /// [New in PQ:EIP8530] Keeps a verified vote of one attester — `vote` is
     /// [`single_vote`]'s — with the signature it was gossiped under.
     pub fn insert_vote(&mut self, vote: Attestation, position: usize, signature: XmssSignature) {
@@ -463,10 +648,18 @@ impl Pool {
         }
     }
 
-    /// [New in PQ:EIP8530] Records the voters of a verified aggregate of one committee,
-    /// for [`Self::covers`]. Its proof is not kept: a block's proof is made from the
-    /// votes' own signatures ([`Self::insert_vote`]), and an aggregate has none.
-    pub fn insert_aggregate(&mut self, aggregate: &Attestation, committee: u64) {
+    /// [New in PQ:EIP8530] Keeps a verified aggregate of one committee with its proof: a
+    /// network aggregate, which a proposer merges into its block's proof.
+    pub fn insert_aggregate(&mut self, aggregate: &Attestation, committee: u64, proof: &[u8]) {
+        self.received
+            .entry(aggregate.data)
+            .or_default()
+            .entry(committee)
+            .or_default()
+            .push(Received {
+                bits: bits_of(aggregate).collect(),
+                proof: proof.to_vec(),
+            });
         match self
             .attestations
             .entry(aggregate.data)
@@ -492,26 +685,61 @@ impl Pool {
         }
     }
 
-    /// [New in PQ:EIP8530] `compute_on_chain_aggregate` over the votes whose signatures
-    /// are held: per attested data, the committees joined in committee order, and for
-    /// each committee the signatures of its voters in committee order — one list per
-    /// statement of `get_attestation_statements`. Newest slot first.
-    fn on_chain_votes(&self) -> Vec<(Attestation, Vec<Vec<XmssSignature>>)> {
-        let mut aggregates: Vec<_> = self
-            .votes
-            .iter()
-            .filter_map(|(data, by_committee)| {
+    /// [New in PQ:EIP8530] `compute_on_chain_aggregate`: per attested data, one aggregate
+    /// of each committee joined in committee order, with what proves each — the proof it
+    /// was received with when it has more voters than the node heard votes of, and
+    /// otherwise the signatures of the votes heard on its subnet. A proof merged in costs
+    /// several signatures' worth of proving, so the votes are taken when they do as well.
+    /// Newest slot first.
+    fn on_chain_parts(&self) -> Vec<(Attestation, Vec<Proved>)> {
+        let empty = BTreeMap::new();
+        let mut data: Vec<&AttestationData> = self.votes.keys().collect();
+        data.extend(
+            self.received
+                .keys()
+                .filter(|data| !self.votes.contains_key(data)),
+        );
+        let mut aggregates: Vec<_> = data
+            .into_iter()
+            .filter_map(|data| {
+                let votes = self.votes.get(data);
+                let received = self.received.get(data);
                 let lengths = self.attestations.get(data)?;
                 let mut aggregation_bits = ProgressiveBitlist::new();
                 let mut committee_bits = SszBitvector::new();
-                let mut signatures = Vec::with_capacity(by_committee.len());
-                for (committee, votes) in by_committee {
-                    let length = lengths.get(committee)?.aggregation_bits.len();
+                let mut parts = Vec::new();
+                for (committee, known) in lengths {
+                    let length = known.aggregation_bits.len();
+                    let votes = votes
+                        .and_then(|votes| votes.get(committee))
+                        .unwrap_or(&empty);
+                    let widest = received
+                        .and_then(|received| received.get(committee))
+                        .into_iter()
+                        .flatten()
+                        .filter(|aggregate| aggregate.bits.len() == length)
+                        .max_by_key(|aggregate| aggregate.voters());
+                    let part = match widest {
+                        Some(aggregate) if aggregate.voters() > votes.len() => {
+                            aggregate
+                                .bits
+                                .iter()
+                                .for_each(|bit| aggregation_bits.push(*bit));
+                            Proved::Merged(aggregate.proof.clone())
+                        }
+                        _ if votes.is_empty() => continue,
+                        _ => {
+                            (0..length).for_each(|position| {
+                                aggregation_bits.push(votes.contains_key(&position));
+                            });
+                            Proved::Signed(votes.range(..length).map(|(_, s)| s.clone()).collect())
+                        }
+                    };
                     let _ = committee_bits.set(at(*committee), true);
-                    (0..length).for_each(|position| {
-                        aggregation_bits.push(votes.contains_key(&position));
-                    });
-                    signatures.push(votes.values().cloned().collect());
+                    parts.push(part);
+                }
+                if parts.is_empty() {
+                    return None;
                 }
                 let attestation = Attestation {
                     aggregation_bits: aggregation_bits.into(),
@@ -519,7 +747,7 @@ impl Pool {
                     signature: [0; 96],
                     committee_bits,
                 };
-                Some((attestation, signatures))
+                Some((attestation, parts))
             })
             .collect();
         aggregates.sort_by_key(|(aggregate, _)| {
@@ -557,6 +785,57 @@ impl Pool {
                         .zip(bits_of(attestation))
                         .all(|(held, new)| held || !new)
             })
+    }
+
+    /// [New in PQ:EIP8530] Whether one aggregate received for the same data and committee
+    /// has every voter of `aggregate`: gossip's "a non-strict superset has already been
+    /// seen", and the negation of `should_broadcast_aggregate`.
+    #[must_use]
+    pub fn has_superset(&self, aggregate: &Attestation, committee: u64) -> bool {
+        self.received
+            .get(&aggregate.data)
+            .and_then(|by_committee| by_committee.get(&committee))
+            .is_some_and(|received| {
+                received.iter().any(|held| {
+                    held.bits.len() == aggregate.aggregation_bits.len()
+                        && held
+                            .bits
+                            .iter()
+                            .zip(bits_of(aggregate))
+                            .all(|(held, new)| *held || !new)
+                })
+            })
+    }
+
+    /// [New in PQ:EIP8530] The votes held for `data` from a `committee` of `length`
+    /// members: the aggregate of exactly that committee, and its voters' signatures in
+    /// committee order. `None` when no vote is held.
+    #[must_use]
+    pub fn committee_votes(
+        &self,
+        data: &AttestationData,
+        committee: u64,
+        length: usize,
+    ) -> Option<(Attestation, Vec<XmssSignature>)> {
+        let votes = self.votes.get(data)?.get(&committee)?;
+        let mut aggregation_bits = ProgressiveBitlist::with_length(length);
+        let mut signatures = Vec::with_capacity(votes.len());
+        for (position, signature) in votes.range(..length) {
+            let _ = aggregation_bits.set(*position, true);
+            signatures.push(signature.clone());
+        }
+        if signatures.is_empty() {
+            return None;
+        }
+        let mut committee_bits = SszBitvector::new();
+        let _ = committee_bits.set(at(committee), true);
+        let aggregate = Attestation {
+            aggregation_bits: aggregation_bits.into(),
+            data: *data,
+            signature: [0; 96],
+            committee_bits,
+        };
+        Some((aggregate, signatures))
     }
 
     /// The widest aggregate held for `data` from `committee`: what that committee's
@@ -623,6 +902,8 @@ impl Pool {
         self.attestations
             .retain(|data, _| data.slot.0 + ATTESTATION_RETENTION >= current_slot.0);
         self.votes
+            .retain(|data, _| data.slot.0 + ATTESTATION_RETENTION >= current_slot.0);
+        self.received
             .retain(|data, _| data.slot.0 + ATTESTATION_RETENTION >= current_slot.0);
         self.payload_attestations
             .retain(|(_, slot), _| slot.0 + NEXT_BLOCK_RETENTION >= current_slot.0);
@@ -914,16 +1195,18 @@ pub fn proposal_context(
 /// What the proposers among `validators` tell builders about their coming slots
 /// (`get_upcoming_proposal_slots`, `get_signed_proposer_preferences` less the signature):
 /// one per slot after `store`'s current one that the head state's lookahead gives to one
-/// of them. Each is signed under `DOMAIN_PROPOSER_PREFERENCES` at its slot's epoch.
+/// of them, each with the root it is signed over ([`Signing::preferences_root`]).
 #[must_use]
 pub fn proposer_preferences(
+    config: &ChainConfig,
     store: &Store,
     validators: &[u64],
     fee_recipient: ExecutionAddress,
     target_gas_limit: u64,
-) -> Option<(Signing, Vec<ProposerPreferences>)> {
+) -> Option<Vec<(ProposerPreferences, Bytes32)>> {
     let head = store.head();
     let state = store.state(&head.root)?;
+    let signing = Signing::of(state);
     let epoch_start = helpers::start_slot(helpers::current_epoch(state));
     let preferences = state
         .proposer_lookahead
@@ -941,8 +1224,12 @@ pub fn proposer_preferences(
                 target_gas_limit,
             })
         })
+        .map(|preferences| {
+            let root = signing.preferences_root(config, &preferences);
+            (preferences, root)
+        })
         .collect();
-    Some((Signing::of(state), preferences))
+    Some(preferences)
 }
 
 /// The bid of a proposer that builds its own payload: no builder, no value, and the point
@@ -1051,6 +1338,22 @@ pub fn produce_block(
     };
 
     let mut scratch = state.clone();
+    // The slashings heard that still slash someone, in the order `process_operations`
+    // takes them: before the attestations.
+    let proposer_slashings: Vec<ProposerSlashing> = pool
+        .proposer_slashings
+        .iter()
+        .filter(|slashing| process_proposer_slashing(config, bls, &mut scratch, slashing).is_ok())
+        .take(MAX_PROPOSER_SLASHINGS)
+        .cloned()
+        .collect();
+    let attester_slashings: Vec<AttesterSlashing> = pool
+        .attester_slashings
+        .iter()
+        .filter(|slashing| process_attester_slashing(config, bls, &mut scratch, slashing).is_ok())
+        .take(MAX_ATTESTER_SLASHINGS_ELECTRA)
+        .cloned()
+        .collect();
     let mut committees = Vec::with_capacity(2);
     let mut try_attestation = |attestation: &Attestation| {
         process_attestation(
@@ -1064,11 +1367,13 @@ pub fn produce_block(
         .is_ok()
     };
     // [Modified in PQ:EIP8530] The attestations carry no signature: the block proves
-    // its voters' signatures together, here from the signatures themselves. Without a
-    // proof the block carries no attestation.
+    // its voters' signatures together — `stark_merge_proofs` over the network aggregates
+    // behind its attestations, and with them the signatures of the committees this node
+    // heard more votes of than any aggregate brought. Without a proof the block carries
+    // no attestation.
     let (attestations, proof) = if state.is_pq() {
-        let (attestations, signatures): (Vec<Attestation>, Vec<_>) = pool
-            .on_chain_votes()
+        let (attestations, parts): (Vec<Attestation>, Vec<_>) = pool
+            .on_chain_parts()
             .into_iter()
             .filter(|(attestation, _)| try_attestation(attestation))
             .take(MAX_ATTESTATIONS_PQ)
@@ -1078,16 +1383,32 @@ pub fn produce_block(
             helpers::previous_epoch(&state),
         ];
         let committees = epochs.map(|epoch| Committees::new(config, &state, epoch));
-        let statements: Vec<_> = attestations
-            .iter()
-            .flat_map(|attestation| {
-                let of_target = usize::from(attestation.data.target.epoch != epochs[0]);
-                xmss::attestation_statements(&state, &committees[of_target], attestation)
-            })
-            .collect();
-        let signatures: Vec<_> = signatures.into_iter().flatten().collect();
+        let statements = attestations.iter().flat_map(|attestation| {
+            let of_target = usize::from(attestation.data.target.epoch != epochs[0]);
+            xmss::attestation_statements(&state, &committees[of_target], attestation)
+        });
+        // In the order of the attestations and, within each, of its committees.
+        let mut merged = Vec::new();
+        let mut signed = Vec::new();
+        let mut signatures = Vec::new();
+        for (statement, part) in statements.zip(parts.into_iter().flatten()) {
+            match part {
+                Proved::Merged(proof) => merged.push((statement, proof)),
+                Proved::Signed(of_committee) => {
+                    signed.push(statement);
+                    signatures.push(of_committee);
+                }
+            }
+        }
+        let prove = || {
+            if merged.is_empty() {
+                bls.stark_prove_aggregates(&signed, &signatures)
+            } else {
+                bls.stark_merge_proofs(&merged, &signed, &signatures)
+            }
+        };
         match (!attestations.is_empty())
-            .then(|| bls.stark_prove_aggregates(&statements, &signatures))
+            .then(prove)
             .flatten()
             .and_then(|proof| AttestationProof::try_from(proof).ok())
         {
@@ -1118,8 +1439,8 @@ pub fn produce_block(
         randao_reveal,
         eth1_data: state.eth1_data,
         graffiti,
-        proposer_slashings: Default::default(),
-        attester_slashings: Default::default(),
+        proposer_slashings: proposer_slashings.clone().into(),
+        attester_slashings: attester_slashings.clone().into(),
         attestations: attestations.into(),
         deposits: Default::default(),
         voluntary_exits: Default::default(),
@@ -1231,6 +1552,7 @@ mod tests {
                 position: positions[0],
                 committee_len: len,
                 subnet: 0,
+                aggregator: None,
             },
             data(slot),
             [1; 96],
@@ -1274,6 +1596,130 @@ mod tests {
         assert!(!pool.covers(&vote(5, 0, 4, &[1]), 0));
         assert!(!pool.covers(&vote(5, 1, 4, &[2]), 1));
         assert_eq!(pool.aggregate(&data(5), 0).map(set_bits), Some(vec![0, 2]));
+    }
+
+    #[test]
+    fn should_stagger_aggregators_by_their_place_in_the_aggregation_committee() {
+        // 12-second slots: cutoffs at 4.8, 5.4, 6.0 and 6.6 s, broadcasts at 7.2 to 9.0 s.
+        let cutoffs: Vec<u64> = (0..4).map(aggregation_cutoff_bps).collect();
+        let dues: Vec<u64> = (0..4).map(aggregate_due_bps).collect();
+        assert_eq!(cutoffs, [4000, 4500, 5000, 5500]);
+        assert_eq!(dues, [6000, 6500, 7000, 7500]);
+    }
+
+    #[test]
+    fn should_broadcast_an_aggregate_unless_one_received_has_all_its_attesters() {
+        // The specification's table for an aggregate with attesters 0 and 1 of four.
+        let aggregate = vote(5, 0, 4, &[0, 1]);
+        let received = |aggregates: &[&[usize]]| {
+            let mut pool = Pool::default();
+            for positions in aggregates {
+                pool.insert_aggregate(&vote(5, 0, 4, positions), 0, &[]);
+            }
+            pool.has_superset(&aggregate, 0)
+        };
+        assert!(!received(&[]));
+        assert!(!received(&[&[0]]));
+        assert!(received(&[&[0, 1, 2]]));
+        assert!(received(&[&[0, 1]]));
+        // Neither has both, though together they do.
+        assert!(!received(&[&[0], &[1]]));
+        assert!(!received(&[&[2, 3]]));
+    }
+
+    #[test]
+    fn should_not_take_single_votes_for_a_received_aggregate() {
+        let mut pool = Pool::default();
+        pool.insert_vote(vote(5, 0, 4, &[0]), 0, XmssSignature::default());
+        pool.insert_vote(vote(5, 0, 4, &[1]), 1, XmssSignature::default());
+        assert!(!pool.has_superset(&vote(5, 0, 4, &[0, 1]), 0));
+    }
+
+    #[test]
+    fn should_aggregate_one_committees_votes_in_committee_order() {
+        let mut pool = Pool::default();
+        assert!(pool.committee_votes(&data(5), 0, 4).is_none());
+        pool.insert_vote(vote(5, 0, 4, &[2]), 2, XmssSignature::default());
+        pool.insert_vote(vote(5, 0, 4, &[0]), 0, XmssSignature::default());
+        pool.insert_vote(vote(5, 1, 4, &[3]), 3, XmssSignature::default());
+
+        let (aggregate, signatures) = pool
+            .committee_votes(&data(5), 0, 4)
+            .expect("votes are held");
+        assert_eq!(set_bits(&aggregate), [0, 2]);
+        assert_eq!(aggregate.aggregation_bits.len(), 4);
+        assert_eq!(aggregate.committee_bits.get(0), Some(true));
+        assert_eq!(aggregate.committee_bits.get(1), Some(false));
+        assert_eq!(signatures.len(), 2);
+        // Another committee's votes are another aggregate.
+        assert!(pool.committee_votes(&data(5), 2, 4).is_none());
+    }
+
+    #[test]
+    fn should_take_each_committee_from_whichever_of_aggregate_and_votes_has_more_voters() {
+        let mut pool = Pool::default();
+        // Committee 0: an aggregate of three against two votes heard.
+        pool.insert_vote(vote(5, 0, 4, &[0]), 0, XmssSignature::default());
+        pool.insert_vote(vote(5, 0, 4, &[1]), 1, XmssSignature::default());
+        pool.insert_aggregate(&vote(5, 0, 4, &[0]), 0, &[7]);
+        pool.insert_aggregate(&vote(5, 0, 4, &[1, 2, 3]), 0, &[8]);
+        // Committee 1: one vote in an aggregate against two heard.
+        pool.insert_aggregate(&vote(5, 1, 4, &[2]), 1, &[9]);
+        pool.insert_vote(vote(5, 1, 4, &[2]), 2, XmssSignature::default());
+        pool.insert_vote(vote(5, 1, 4, &[3]), 3, XmssSignature::default());
+        // Committee 2: an aggregate only.
+        pool.insert_aggregate(&vote(5, 2, 4, &[0, 1]), 2, &[10]);
+        // Committee 3: as many votes heard as the aggregate has.
+        pool.insert_aggregate(&vote(5, 3, 4, &[1]), 3, &[11]);
+        pool.insert_vote(vote(5, 3, 4, &[1]), 1, XmssSignature::default());
+
+        let parts = pool.on_chain_parts();
+        assert_eq!(parts.len(), 1);
+        let (attestation, proved) = &parts[0];
+        // The widest aggregate, not the union of the two; then the votes; then the
+        // aggregate nobody's votes stand beside.
+        assert_eq!(set_bits(attestation), [1, 2, 3, 6, 7, 8, 9, 13]);
+        assert_eq!(attestation.aggregation_bits.len(), 16);
+        assert_eq!(
+            proved,
+            &[
+                Proved::Merged(vec![8]),
+                Proved::Signed(vec![XmssSignature::default(); 2]),
+                Proved::Merged(vec![10]),
+                Proved::Signed(vec![XmssSignature::default()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_keep_a_node_on_its_long_lived_subnets_for_a_period() {
+        let mut node_id = [0u8; 32];
+        node_id[0] = 0b1011_0100;
+        // The last byte is the node's offset into the 256-epoch period.
+        node_id[31] = 6;
+
+        let before = subscribed_subnets(&node_id, 0, false);
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().all(|subnet| *subnet < 64));
+        assert_eq!(before[1], (before[0] + 1) % 64);
+        // Epoch 249 is the last of the node's first period: 249 + 6 < 256.
+        assert_eq!(subscribed_subnets(&node_id, 249, false), before);
+
+        // PQ: one subnet of sixteen, from four bits of the identifier.
+        let pq = subscribed_subnets(&node_id, 0, true);
+        assert_eq!(pq.len(), 1);
+        assert!(pq[0] < 16);
+        assert_eq!(subscribed_subnets(&node_id, 249, true), pq);
+
+        // The permutation of a period is one: two prefixes never share a subnet in it.
+        let subnets: std::collections::HashSet<u8> = (0..16u8)
+            .map(|prefix| {
+                let mut id = node_id;
+                id[0] = prefix << 4;
+                subscribed_subnets(&id, 250, true)[0]
+            })
+            .collect();
+        assert_eq!(subnets.len(), 16);
     }
 
     #[test]
