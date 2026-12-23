@@ -38,14 +38,15 @@ use std::collections::{HashMap, HashSet};
 
 use libssz_types::SszBitvector;
 use verity_types::beacon::{
-    AttesterSlashing, Epoch, ProposerPreferences, ProposerSlashing, SignedAggregateAndProof,
-    SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences, SingleAttestation, SyncAggregatorSelectionData,
-    SyncCommitteeContribution, SyncCommitteeMessage,
+    AggregateHeader, AttesterSlashing, BeaconState, Epoch, ProposerPreferences, ProposerSlashing,
+    SignedAggregateAndProof, SignedAggregateHeader, SignedContributionAndProof,
+    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+    SingleAttestation, SyncAggregatorSelectionData, SyncCommitteeContribution,
+    SyncCommitteeMessage, XmssSignature,
 };
 use verity_types::{Bytes32, Slot};
 
-use super::block::{process_attester_slashing, process_proposer_slashing};
+use super::block::{attesting_indices, process_attester_slashing, process_proposer_slashing};
 use super::block_hash::execution_block_hash;
 use super::fork_choice::{ExecutionEngine, UNKNOWN_BLOCK};
 use super::helpers::{self, Committees, MIN_SEED_LOOKAHEAD, SLOTS_PER_EPOCH, at};
@@ -54,7 +55,7 @@ use super::validator::{
     attestation_subnet, is_aggregator, is_sync_committee_aggregator, proposer_at, single_vote,
     sync_committee_at, verify_contribution,
 };
-use super::{Bls, ChainConfig, Invalid, Store, aggregation, ensure, process_slots, xmss};
+use super::{Bls, ChainConfig, Invalid, Store, aggregation, ensure, process_slots, woof, xmss};
 
 /// The message, or one that supersedes it, was already seen: nothing is wrong with it.
 pub const SEEN: Invalid = Invalid("already seen");
@@ -192,31 +193,17 @@ pub fn on_aggregate_and_proof(
 
     // [Modified in PQ:EIP8530] The aggregator is one of the committee's aggregation
     // committee and signs with leanXMSS, and a STARK proves the voters' signatures.
+    // [Modified in PQ:EIP8529] What it signs is the header: the proof's chunks, by root.
     if store.target_state(config, bls, data)?.is_pq() {
         let state = store.target_state(config, bls, data)?;
         let committees = Committees::new(config, state, data.target.epoch);
-        ensure!(
-            aggregation::aggregation_committee(state, data.slot, committee_index)?
-                .iter()
-                .any(|member| member.0 == aggregator),
-            "the validator is not one of the committee's aggregators"
-        );
-        let pubkey = helpers::validator(state, aggregator)?.pubkey;
-        ensure!(
-            xmss::verify(
-                bls,
-                state,
-                &pubkey,
-                &Signing::of(state).root(
-                    helpers::DOMAIN_AGGREGATE_AND_PROOF,
-                    data.target.epoch,
-                    message
-                ),
-                &signed.signature,
-                signed.xmss_signature.as_ref()
-            ),
-            "the aggregator's signature is invalid"
-        );
+        verify_aggregator(
+            bls,
+            state,
+            committee_index,
+            &woof::header(message),
+            signed.xmss_signature.as_ref(),
+        )?;
         let proof = message
             .proof
             .as_ref()
@@ -280,6 +267,78 @@ pub fn on_aggregate_and_proof(
     payload_vote_is_judged(store, data.index, &data.beacon_block_root)?;
     seen.aggregators.insert((data.target.epoch, aggregator));
     Ok(())
+}
+
+/// The aggregator of `header` is one of its committee's aggregators, and signed it.
+fn verify_aggregator(
+    bls: &impl Bls,
+    state: &BeaconState,
+    committee_index: u64,
+    header: &AggregateHeader,
+    signature: Option<&XmssSignature>,
+) -> Result<(), Invalid> {
+    let data = &header.aggregate.0.data;
+    let aggregator = header.aggregator_index.0;
+    ensure!(
+        aggregation::aggregation_committee(state, data.slot, committee_index)?
+            .iter()
+            .any(|member| member.0 == aggregator),
+        "the validator is not one of the committee's aggregators"
+    );
+    let pubkey = helpers::validator(state, aggregator)?.pubkey;
+    let root = Signing::of(state).root(
+        helpers::DOMAIN_AGGREGATE_AND_PROOF,
+        data.target.epoch,
+        header,
+    );
+    ensure!(
+        xmss::verify(bls, state, &pubkey, &root, &[0; 96], signature),
+        "the aggregator's signature is invalid"
+    );
+    Ok(())
+}
+
+/// What EIP-8529 checks of a `SignedAggregateHeader` before any chunk it arrived with is
+/// kept: the checks of the aggregate's gossip validation that need no proof. Nothing is
+/// recorded — the votes count once the proof is whole and
+/// [`on_aggregate_and_proof`] has verified it.
+///
+/// # Errors
+///
+/// [`SEEN`] for an aggregate the node need not fetch — one it holds a superset of, or
+/// from an aggregator it has an aggregate of — or the [`Invalid`] naming the check that
+/// failed.
+pub fn on_aggregate_header(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    store: &mut Store,
+    pool: &Pool,
+    seen: &Seen,
+    signed: &SignedAggregateHeader,
+) -> Result<(), Invalid> {
+    let header = &signed.message;
+    let aggregate = &header.aggregate.0;
+    let data = &aggregate.data;
+    let mut named = (0..helpers::MAX_COMMITTEES_PER_SLOT)
+        .filter(|index| aggregate.committee_bits.get(at(*index)) == Some(true));
+    let (Some(committee_index), None) = (named.next(), named.next()) else {
+        return Err(Invalid("the aggregate does not name exactly one committee"));
+    };
+    if pool.has_superset(aggregate, committee_index)
+        || seen
+            .aggregators
+            .contains(&(data.target.epoch, header.aggregator_index.0))
+    {
+        return Err(SEEN);
+    }
+    let state = store.target_state(config, bls, data)?;
+    ensure!(
+        state.is_pq(),
+        "an aggregate header before the fork that has them"
+    );
+    let committees = Committees::new(config, state, data.target.epoch);
+    attesting_indices(&committees, aggregate)?;
+    verify_aggregator(bls, state, committee_index, header, Some(&signed.signature))
 }
 
 /// `validate_beacon_attestation_gossip`, with `on_attestation` for the vote. The vote

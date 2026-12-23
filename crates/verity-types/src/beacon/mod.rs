@@ -40,6 +40,7 @@ pub mod operations;
 pub mod preset;
 pub mod state;
 pub mod vrf;
+pub mod woof;
 pub mod xmss;
 
 pub use block::{
@@ -85,6 +86,10 @@ pub use operations::{
 };
 pub use state::{BeaconState, BuilderPqRegistration, ValidatorPqRegistration};
 pub use vrf::{VrfProof, VrfRoot};
+pub use woof::{
+    AggregateHeader, AggregateId, AggregatePiece, ProofChunk, ProofChunkMetadata,
+    SignedAggregateHeader,
+};
 pub use xmss::{AttestationProof, XmssPubkey, XmssSignature};
 
 /// A BLS12-381 public key, compressed.

@@ -1,8 +1,9 @@
 ---
 title: leanXMSS on the beacon chain
-last_updated: 2026-12-22
+last_updated: 2026-12-23
 tags:
   - xmss
+  - waggle
   - vrf
   - stark
   - preregistration
@@ -20,8 +21,11 @@ tags:
 > Silver nodes over geth: as a follower Verity replayed the chain from genesis and agreed
 > with Silver on head and finality; as the validator of 64 of 192 it brought a chain
 > that had stopped finalizing back to finality and kept it there, every block it proposed
-> canonical ("On a devnet" below). There are no consensus-spec vectors for this fork at
-> the revision read; the Gloas and Heze vectors still pass.
+> canonical ("On a devnet" below). Since 2026-12-23 aggregates travel as that devnet's
+> other client sends them — in chunks over Waggle (EIP-8529, decision 8): Verity
+> received and verified Silver's that way, and Silver received and reconstructed
+> Verity's. There are no consensus-spec vectors for this fork at the
+> revision read; the Gloas and Heze vectors still pass.
 
 ## What is implemented, and from where
 
@@ -34,6 +38,13 @@ EIPs:
 | 8390 | The sync committee is removed: no sync aggregate in the body, no sync committees in the state, no sync topics, no `syncnets`. |
 | 8205 | Validators and builders preregister — bind a key and a VRF root to a deposit address before depositing. Three new execution request types (0x07–0x09) with the voluntary exit below. |
 | 8531 | A voluntary exit is an execution request, not a gossiped operation: `voluntary_exit` and `bls_to_execution_change` leave the body and the wire. |
+
+Beside that branch, and in no consensus-specs text yet, how an aggregate is broadcast:
+
+| Text | Revision | What changes |
+| ---- | -------- | ------------ |
+| EIP-8529 (WOOF) | `ethereum/EIPs` pull request 12792, commit `2d8a5963` | The `beacon_aggregate_and_proof` gossipsub topic is replaced by a Waggle topic of the same name. The aggregator signs an `AggregateHeader` — the aggregate with the root of a Merkle tree over 64 chunks of its proof where the proof was — and peers push, announce and request the chunks. |
+| Waggle | `libp2p/specs` pull request 732, commit `9328b68f` (tentative) | `/waggle/1.0`: a stream per peer and topic, and one message, `ObjectPieces`, whose fields the application defines. |
 
 **`pq` is not a name to build on.** It is the specification's placeholder until the fork
 has one, the way Heze and those after it are named. So nothing here is a `pq` module:
@@ -58,6 +69,10 @@ is left as it is; only the fork after it is read from this commit.
 | `verity_chain::beacon::preregistration` | the preregistration requests and their expiry |
 | `verity_crypto::xmss`, `::vrf` | sign, verify, prove and verify an aggregate, the VRF tree — over leanVM |
 | `verity_node::beacon::signer` | the seeds, the keys built from them, the leaf record |
+| `verity_types::beacon::woof` | EIP-8529's containers: the signed header, and what peers exchange about an aggregate |
+| `verity_chain::beacon::woof` | the chunks of a proof, their Merkle tree, the header an aggregate's signature is over |
+| `verity_p2p::beacon::waggle` | `/waggle/1.0`: the streams, the framing, `ObjectPieces` — nothing of what it says |
+| `verity_node::beacon::woof` | the task that tracks aggregates and decides every push, announcement, request and answer |
 
 Everything else is a branch on `state.is_pq()` beside the Gloas or Heze line it changes.
 
@@ -147,6 +162,7 @@ the chain task as gossip, so that it passes the validation a peer's would: that 
 `should_broadcast_aggregate` is decided (`Pool::has_superset`: one received aggregate with
 all its attesters, never several that have them between them), and what records it as
 seen. A proof not there by the next deadline is left; the next duty is not held for it.
+What it signs, and how the aggregate then leaves the node, is decision 8.
 
 ### 5. Keys are seeds, and a leaf is recorded before it signs
 
@@ -202,6 +218,51 @@ vectors run both.
 Proposer preferences are signed and checked under `compute_fork_version(proposal_epoch)`
 (`Signing::preferences_root`), not the state's fork: they are announced an epoch ahead,
 which across a fork is before the upgrade.
+
+### 8. Aggregates travel over Waggle, in chunks (EIP-8529)
+
+From this fork on the node is not on gossipsub's `beacon_aggregate_and_proof` — it neither
+joins it nor publishes on it — and is on the Waggle topic of the same name
+(`Wire::at`: `Joined::waggle`). Four places, each knowing only its own part:
+
+- **The signature is over the header.** `woof::header` derives the `AggregateHeader` of
+  an `AggregateAndProof` — same aggregator, same attestation, `proof_chunks_root` for the
+  proof — and that is what the duty task signs and what `gossip::on_aggregate_and_proof`
+  verifies, at the same leaf and under the same domain as before. An aggregate stays one
+  value in memory (`SignedAggregateAndProof`, proof whole): `woof::split` and
+  `woof::join` are the only conversions. Since the root is recomputed from the proof to
+  check the signature, a proof that was not chunked as the EIP chunks it fails there —
+  the EIP's check after reconstruction, with no code of its own.
+- **A header is validated before its proof exists** (`gossip::on_aggregate_header`): one
+  committee, the attestation fits the store, the bits are the committee's, the signer
+  is one of its aggregators, the signature. Nothing is recorded; the votes count when
+  the proof is whole and the aggregate has passed the validation it always passed. A
+  header whose attesters the pool already holds a superset of, or whose aggregator it
+  has an aggregate of, is answered `SEEN` and its chunks are not fetched.
+- **The transport carries and does not decide** (`verity_p2p::beacon::waggle`). It opens a
+  stream per peer and topic and writes the subscription; it writes this node's messages
+  for a peer on the stream *that peer* opened; it reads on both. Messages are length-
+  prefixed protobuf, `pieces` Snappy-compressed and held to the EIP's limits before it
+  is decompressed. Neither the direction nor the framing is in the draft; both are what
+  the devnet's other client does (below). Streams are `libp2p-stream` 0.4.0-alpha —
+  the release on the swarm libp2p 0.56 brings; Waggle has no behaviour upstream.
+- **One task tracks and decides** (`verity_node::beacon::woof`). Per aggregate: the
+  header, the chunks held, and per peer what it holds, what it was sent and what it was
+  told. Its own aggregate is pushed, each chunk to two subscribed peers spread over all
+  of them, the first chunk to a peer carrying the header. Every 50 ms it tells up to six
+  peers a `have` they have not been told, and requests again what timed out. A peer's
+  announcement of chunks the node lacks is answered with a request — one outstanding per
+  peer, never the same chunk from two, the rarest first — and a peer's request with the
+  chunk, once. State is dropped two slots after the aggregate's.
+
+What the task leaves out, on purpose and named in its module: no peer is penalized (a
+`REJECT` is an `IGNORE`, as on gossipsub here), and an `AggregateID` is not held to the
+aggregation committees before its header arrives — an unknown aggregate costs one
+request and one of at most 1,024 entries until then.
+
+**`XMSS_SIGNATURE_SIZE` is 2,264 here and 2,404 in the EIP's text.** The signature in a
+header is the one every other container of this fork carries in this repository (leanVM
+0.24), and it is the one Silver's headers carry: they verify.
 
 ## Verifying it
 
@@ -262,10 +323,10 @@ stopped. It is what found the two changes below.
 Facts found by running, none in the specification:
 
 - **Silver does not use gossipsub for aggregates.** It subscribes to no
-  `beacon_aggregate_and_proof` topic; its aggregates travel on a transport of its own
-  (EIP-8529, "WOOF"), which the pinned specification does not contain and Verity does not
-  speak. Single attestations on the subnets are what crosses between the two clients, in
-  both directions.
+  `beacon_aggregate_and_proof` topic; its aggregates travel over Waggle (EIP-8529,
+  "WOOF"), which the pinned specification does not contain and Verity did not speak
+  until 2026-12-23 (decision 8, and "Aggregates over Waggle" below). Until then single
+  attestations on the subnets were all that crossed between the two clients.
 - **Silver's QUIC port is not published to the host** by the package. A node outside
   the enclave's network reaches it through a UDP relay on that network, or runs inside it.
 - **Silver's debug API serves the finalized state only**, and the genesis state until
@@ -299,6 +360,37 @@ Facts found by running, none in the specification:
   votes each), and one epoch with few Verity proposals in its second half was justified
   an epoch late. Do not build on the host during a run that is meant to show finality,
   and give a follower no engine that a participant drives.
+
+### Aggregates over Waggle
+
+2026-12-23, the same enclave a day on (two Silver nodes left, slot 6,750 onward): a
+Verity follower without keys or engine, peered with both.
+
+- **Both Silver nodes subscribed at once**, and announced the aggregates they held.
+  Verity requested the chunks, got each with its inclusion proof and the first with the
+  header, and handed every completed aggregate to its gossip validation: 21 in the 23
+  slots watched (6,759 to 6,781), all 21 with a header signature, chunks and a STARK
+  that verified. Fifteen were accepted; six were refused past that point for voting a
+  payload present that a node without an engine has not judged — the follower's rule,
+  not the wire's. No stream was reset, and head and finality stayed Silver's.
+- **Silver writes on the stream its subscriber opened, and resets one its subscriber
+  writes on.** Verity first wrote its requests on the stream it had opened; both Silver
+  nodes reset that stream (`error 1`) at the first one, and nothing arrived again. It
+  now writes on the stream the peer opened. The discussion of libp2p/specs#732 lists
+  this client under the other reading; the image on this devnet does this.
+- **Messages are length-prefixed** with an unsigned varint, and an object ID is the 48
+  bytes of the EIP's `AggregateID`.
+- **Verity's aggregates arrive at Silver.** One of the two Verity validators on the
+  enclave (32 keys) was then restarted on this build, same keys and leaf record. Its
+  first four aggregates (slots 6,827, 6,830, 6,840 and 6,841; five or six voters) were
+  pushed, 128 messages each to the two peers, and both Silver nodes logged all 64 chunks
+  of each and `aggregate from segments … received=64 new=true` naming Verity as the
+  peer, with no error on the topic. Silver also requested chunks of them from Verity
+  one at a time and was served. Over the same fifteen slots Verity received eleven of
+  Silver's, proposed three blocks, and finality advanced (justified 211, finalized 209).
+  Whether a Silver proposer then *used* a Verity aggregate is not shown by this: Silver
+  includes the votes it heard on the subnets either way.
+- Between two Verity nodes the path is tested both ways (`beacon_two_nodes.rs`).
 
 ## Compared with the specification again
 
@@ -372,9 +464,14 @@ registration whose target is another validator has zero material and is taken as
 - **The full key.** `XMSS_KEY_LEAVES` is 2^32 and the VRF tree has a leaf for every slot
   of 2^32; keys and trees are built over the ranges the network's were (`--xmss-leaves`,
   `--vrf-slots`), which is what makes a public key and a VRF root match the registry's.
-- **An aggregate reaches only a peer on `beacon_aggregate_and_proof`.** Silver is not, so
-  on this devnet a committee whose aggregators are all Verity's still reaches no Silver
-  proposer.
+- **WOOF's peer rules that only penalize** — a chunk sent twice, a `have` that shrinks, a
+  request for a chunk the peer announced — are not checked, and an `AggregateID` is not
+  held to the aggregation committees before its header. Pushes do not prefer the peer
+  with the fewest pending messages.
+- **The Waggle draft is tentative.** Which end writes on a stream and how a message is
+  framed are not in it; a later revision, or a later Silver, may settle either the
+  other way (`verity_p2p::beacon::waggle`, "Which end writes").
+- **Kani**: the chunk arithmetic and the tracker's bit sets have no harness.
 - **Proving runs on the chain task**, inside `produce_block`. It is a few votes on a
   devnet; a real committee would need it off that task and ahead of the slot.
 - **Preregistration, the execution-layer exit and the builder flows have met no real

@@ -16,6 +16,9 @@
 //!   passed validation (`super`, "Relay follows validation"). One that cannot be delivered
 //!   — a full event queue — is reported ignored here. What this node *originates* goes out
 //!   through [`BeaconHandle::publish`].
+//! - **Waggle is carried, not run.** What a peer says on a Waggle channel leaves as an
+//!   event and what this node says is one [`BeaconHandle::waggle`] per peer: which piece
+//!   goes to whom is the caller's (`super::waggle`).
 //! - **Data-column requests are events too**, answered through [`BeaconHandle::respond`]:
 //!   the columns are the chain's to give.
 
@@ -36,6 +39,7 @@ use super::BeaconConfig;
 use super::behaviour::{Behaviour, BehaviourEvent};
 use super::messages::{MetaData, Protocol, Request, Response, Status};
 use super::topic::{GossipKind, GossipTopic};
+use super::waggle::{ObjectPieces, Waggle};
 use crate::config::MAX_PAYLOAD_SIZE;
 use crate::error::{BuildError, CommandError, PublishError, RequestError};
 use crate::service::{
@@ -126,6 +130,25 @@ pub enum BeaconEvent {
         /// The payload.
         payload: Vec<u8>,
     },
+    /// What a peer said about one object on a Waggle channel of this fork: undecoded and
+    /// unvalidated, `pieces` uncompressed.
+    Waggle {
+        /// The channel it arrived on.
+        kind: GossipKind,
+        /// The peer that sent it.
+        source: PeerId,
+        /// The message.
+        message: ObjectPieces,
+    },
+    /// A peer subscribed to a Waggle channel this node is on, or left it.
+    WaggleSubscription {
+        /// The channel.
+        kind: GossipKind,
+        /// The peer.
+        peer: PeerId,
+        /// Whether it is on the channel now.
+        subscribed: bool,
+    },
 }
 
 enum Command {
@@ -152,12 +175,18 @@ enum Command {
         payload: Vec<u8>,
         reply: oneshot::Sender<Result<(), PublishError>>,
     },
+    Waggle {
+        kind: GossipKind,
+        peer: PeerId,
+        message: ObjectPieces,
+    },
     Disconnect {
         peer: PeerId,
     },
     Rejoin {
         fork_digest: ForkDigest,
         topics: Vec<GossipKind>,
+        waggle: Vec<GossipKind>,
         metadata: MetaData,
     },
 }
@@ -249,24 +278,42 @@ impl BeaconHandle {
         response.await.map_err(|_| PublishError::ServiceStopped)?
     }
 
+    /// Says `message` to `peer` on a Waggle channel of this fork, in the order of the
+    /// calls. Nothing is sent to a peer that is not subscribed to the channel.
+    pub async fn waggle(
+        &self,
+        kind: GossipKind,
+        peer: PeerId,
+        message: ObjectPieces,
+    ) -> Result<(), CommandError> {
+        self.send(Command::Waggle {
+            kind,
+            peer,
+            message,
+        })
+        .await
+    }
+
     /// Closes every connection to `peer`.
     pub async fn disconnect(&self, peer: PeerId) -> Result<(), CommandError> {
         self.send(Command::Disconnect { peer }).await
     }
 
     /// Moves the node to `fork_digest`: leaves the channels it is on, joins `topics` on
-    /// the new digest, and answers `MetaData` requests with `metadata` from now on. What a
-    /// fork changes on the wire, and what a rotation of the subnets joined does. Channels
-    /// that stay — same kind, same digest — are not left.
+    /// the new digest — and `waggle` over Waggle — and answers `MetaData` requests with
+    /// `metadata` from now on. What a fork changes on the wire, and what a rotation of the
+    /// subnets joined does. Channels that stay — same kind, same digest — are not left.
     pub async fn rejoin(
         &self,
         fork_digest: ForkDigest,
         topics: Vec<GossipKind>,
+        waggle: Vec<GossipKind>,
         metadata: MetaData,
     ) -> Result<(), CommandError> {
         self.send(Command::Rejoin {
             fork_digest,
             topics,
+            waggle,
             metadata,
         })
         .await
@@ -319,6 +366,14 @@ pub async fn spawn(
     let (event_tx, control_tx, event_rx) = event_channels(config.event_buffer);
     let (ready_tx, ready_rx) = oneshot::channel();
     let counters = Arc::new(NetworkCounters::default());
+    let waggle = Waggle::new(
+        swarm.behaviour().waggle.new_control(),
+        config.waggle,
+        config.fork_digest,
+        event_tx.clone(),
+        control_tx.clone(),
+    )
+    .map_err(|e| BuildError::Behaviour(e.to_string()))?;
 
     let service = Service {
         swarm,
@@ -329,6 +384,7 @@ pub async fn spawn(
         fork_digest: config.fork_digest,
         topics: config.topics,
         metadata: config.metadata,
+        waggle,
         counters: Arc::clone(&counters),
         ready: Some(ready_tx),
     };
@@ -393,6 +449,7 @@ struct Service {
     /// The channels joined, on `fork_digest`.
     topics: Vec<GossipKind>,
     metadata: MetaData,
+    waggle: Waggle,
     counters: Arc<NetworkCounters>,
     ready: Option<oneshot::Sender<Result<(), String>>>,
 }
@@ -412,6 +469,9 @@ impl Service {
                     },
                 },
                 event = self.swarm.select_next_some() => self.handle_swarm_event(event)?,
+                Some((peer, stream)) = self.waggle.incoming.next() => {
+                    self.waggle.accept(peer, stream);
+                },
                 _ = mesh_sample.tick() => {
                     let peers = self.swarm.behaviour().gossipsub.all_mesh_peers().count();
                     self.counters.mesh_peers.store(peers as u64, Ordering::Relaxed);
@@ -478,14 +538,24 @@ impl Service {
             } => {
                 let _ = reply.send(self.publish(kind, &payload));
             }
+            Command::Waggle {
+                kind,
+                peer,
+                message,
+            } => self.waggle.send(kind, peer, message),
             Command::Disconnect { peer } => {
                 let _ = self.swarm.disconnect_peer_id(peer);
             }
             Command::Rejoin {
                 fork_digest,
                 topics,
+                waggle,
                 metadata,
-            } => self.rejoin(fork_digest, topics, metadata),
+            } => {
+                self.rejoin(fork_digest, topics, metadata);
+                let peers: Vec<PeerId> = self.swarm.connected_peers().copied().collect();
+                self.waggle.rejoin(waggle, fork_digest, peers.into_iter());
+            }
         }
     }
 
@@ -582,6 +652,7 @@ impl Service {
                 num_established,
                 ..
             } if num_established.get() == 1 => {
+                self.waggle.open(peer_id);
                 self.emit_control(BeaconEvent::PeerConnected {
                     peer: peer_id,
                     direction: Direction::of(&endpoint),
@@ -594,6 +665,7 @@ impl Service {
                 cause,
                 ..
             } => {
+                self.waggle.close(&peer_id);
                 self.emit_control(BeaconEvent::PeerDisconnected {
                     peer: peer_id,
                     direction: Direction::of(&endpoint),

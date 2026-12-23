@@ -137,6 +137,11 @@ libp2p = { version = "0.56", default-features = false, features = [
     "yamux",
     "secp256k1",
 ] }
+# Raw streams on the swarm, for Waggle (`verity_p2p::beacon::waggle`): the protocol has no
+# behaviour upstream yet, and it needs nothing of one beyond opening and accepting streams.
+# From the rust-libp2p repository; 0.4.0-alpha is the release on libp2p-swarm 0.47, which
+# libp2p 0.56 brings — a later one would duplicate the swarm.
+libp2p-stream = "=0.4.0-alpha"
 
 # Decodes the ENR records lean-quickstart hands every node in `nodes.yaml`. The lean node runs
 # no discovery — the peer set is known at configuration time — so for it this is a reader for

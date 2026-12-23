@@ -41,6 +41,8 @@ pub struct Behaviour {
     pub columns_by_range: request_response::Behaviour<Codec>,
     /// Data-column sidecars by block root. Requested and served.
     pub columns_by_root: request_response::Behaviour<Codec>,
+    /// The streams Waggle runs on (`super::waggle`).
+    pub waggle: libp2p_stream::Behaviour,
 }
 
 impl Behaviour {
@@ -71,6 +73,7 @@ impl Behaviour {
             // Served: a node that advertises custody of a column answers for it.
             columns_by_range: build_reqresp(Protocol::ColumnsByRange, ProtocolSupport::Full),
             columns_by_root: build_reqresp(Protocol::ColumnsByRoot, ProtocolSupport::Full),
+            waggle: libp2p_stream::Behaviour::new(),
         })
     }
 }

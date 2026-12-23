@@ -30,6 +30,7 @@ test-utils = []
 async-trait.workspace = true
 futures.workspace = true
 libp2p.workspace = true
+libp2p-stream.workspace = true
 libssz.workspace = true
 libssz-derive.workspace = true
 libssz-merkle.workspace = true

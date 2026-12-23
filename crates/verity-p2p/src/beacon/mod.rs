@@ -37,6 +37,12 @@
 //! What the node originates is published ([`BeaconHandle::publish`]), on the subnets as
 //! well as the global topics.
 //!
+//! # Waggle
+//!
+//! From the fork that has leanXMSS on, aggregates are not on gossipsub: EIP-8529 moves
+//! `beacon_aggregate_and_proof` to a Waggle topic of the same name ([`waggle`]). This
+//! crate carries its messages and knows nothing of what they say.
+//!
 //! # What is not here yet
 //!
 //! Peer discovery lives beside this wire, not in it (the caller dials what it finds).
@@ -56,6 +62,7 @@ pub mod codec;
 pub mod messages;
 pub mod service;
 pub mod topic;
+pub mod waggle;
 
 use std::time::Duration;
 
@@ -70,6 +77,7 @@ pub use messages::{
 };
 pub use service::{BeaconEvent, BeaconEvents, BeaconHandle, StatusChannel, spawn};
 pub use topic::{GossipKind, GossipTopic};
+pub use waggle::ObjectPieces;
 
 /// Maximum number of blocks, or of payload envelopes, in one by-range request
 /// (`MAX_REQUEST_BLOCKS_DENEB`, `MAX_REQUEST_PAYLOADS`).
@@ -99,6 +107,8 @@ pub struct BeaconConfig {
     /// The gossip channels to join: [`GossipKind::ALL`], and whichever subnets the node
     /// serves.
     pub topics: Vec<GossipKind>,
+    /// The channels to join over Waggle instead of gossipsub (`waggle`).
+    pub waggle: Vec<GossipKind>,
     /// What the node answers a `MetaData` request with.
     pub metadata: MetaData,
     /// Capacity of the command channel into the network task.
@@ -117,6 +127,7 @@ impl BeaconConfig {
             fork_digest,
             peers: Vec::new(),
             topics: GossipKind::ALL.to_vec(),
+            waggle: Vec::new(),
             metadata: MetaData::default(),
             command_buffer: 64,
             event_buffer: 512,

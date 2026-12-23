@@ -343,13 +343,31 @@ The fork after Heze, on top of the Heze node and in the same modules. The design
   committee the widest received aggregate only when it has more voters than the votes
   heard, else those votes. The votes win a tie on purpose: a merged child proof costs
   seconds, and preferring aggregates made blocks 3–4 s late (one orphaned).
-  Do not drop the votes: Silver's aggregates do not come on gossipsub, and without them
-  a Verity block beside Silver carries nothing. **An aggregator does its duty** (`duties.rs`,
+  Do not drop the votes: an aggregate may not arrive, and without them a Verity block
+  carries only what did. **An aggregator does its duty** (`duties.rs`,
   `prove_and_vote`): cutoff and broadcast by its position in the aggregation committee,
-  the proof on a blocking thread, never on the chain task. Silver sends aggregates on a
-  transport of its own (EIP-8529), not on gossipsub's `beacon_aggregate_and_proof`, so on
-  a Silver devnet the broadcast finds no peer on the topic (`published=false`) — that is
-  not a fault.
+  the proof on a blocking thread, never on the chain task.
+- **Aggregates travel over Waggle, in chunks (EIP-8529 "WOOF", since 2026-12-23)**, not
+  on gossipsub's `beacon_aggregate_and_proof`, which this fork neither joins nor
+  publishes on. Read decision 8 of `docs/design/xmss.md` before touching it. What breaks
+  interop silently:
+  - **The aggregator signs the `AggregateHeader`** (`verity_chain::beacon::woof::header`:
+    the proof replaced by the root over its 64 chunks), same leaf, same domain. An
+    aggregate stays a `SignedAggregateAndProof` in memory; duty and gossip validation
+    both derive the header. Do not sign or verify the `AggregateAndProof` itself.
+  - **This node writes its messages for a peer on the stream that peer opened**, and
+    only the subscription on the one it opened. Silver resets a stream its subscriber
+    writes on (seen: every request lost). Neither that nor the framing (varint length,
+    then protobuf) is in the Waggle draft.
+  - **The specs are drafts pinned by commit**: EIP-8529 at `ethereum/EIPs` PR 12792
+    `2d8a5963`, Waggle at `libp2p/specs` PR 732 `9328b68f`. `XMSS_SIGNATURE_SIZE` stays
+    this repository's 2,264 where the EIP's text says 2,404.
+  - **`libp2p-stream` is pinned `=0.4.0-alpha`**: the release on libp2p 0.56's swarm. A
+    later one brings a second swarm.
+  - Seen on the devnet, both ways: Verity verifies Silver's aggregates, and Silver logs
+    Verity's whole (`aggregate from segments … received=64`). To check again:
+    `RUST_LOG=info,verity_node::beacon::woof=debug` prints `aggregate pushed` and
+    `aggregate received`, and Silver's own log has a `woof:` line per message.
 - **`proposer_slashing` and `attester_slashing` are validated by running the operation**
   on a copy of the head's state (`gossip::on_proposer_slashing`, `on_attester_slashing`),
   for every fork; valid ones go into this node's blocks.

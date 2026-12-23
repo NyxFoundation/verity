@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::time::timeout;
 use verity_p2p::beacon::{
     BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, BlocksByRangeRequest, Chunk,
-    GOODBYE_CLIENT_SHUTDOWN, MetaData, Request, Response, Status,
+    GOODBYE_CLIENT_SHUTDOWN, GossipKind, MetaData, ObjectPieces, Request, Response, Status,
 };
 use verity_p2p::{Direction, Multiaddr, identity};
 use verity_types::Slot;
@@ -22,11 +22,17 @@ const FORK_DIGEST: [u8; 4] = [0x25, 0x4f, 0xa0, 0xbf];
 const STAGE_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn node() -> (BeaconHandle, BeaconEvents, Multiaddr) {
-    let config = BeaconConfig::new(
+    node_on(Vec::new()).await
+}
+
+/// A node that joins `waggle` over Waggle.
+async fn node_on(waggle: Vec<GossipKind>) -> (BeaconHandle, BeaconEvents, Multiaddr) {
+    let mut config = BeaconConfig::new(
         identity::Keypair::generate_secp256k1(),
         vec!["/ip4/127.0.0.1/tcp/0".parse().expect("multiaddr")],
         FORK_DIGEST,
     );
+    config.waggle = waggle;
     let (handle, mut events, _task) = verity_p2p::beacon::spawn(config).await.expect("a node");
     let address = wait_for(&mut events, |event| match event {
         BeaconEvent::NewListenAddr(address) => Some(address),
@@ -174,4 +180,60 @@ async fn should_hold_the_beacon_handshake_over_tcp() {
     .await;
     assert_eq!(leaver, alice.local_peer_id());
     assert_eq!(reason, GOODBYE_CLIENT_SHUTDOWN);
+}
+
+/// Each node subscribes at the other by opening a stream, and what it says to the other
+/// travels on the stream the other opened — in both directions, in order.
+#[tokio::test]
+async fn should_carry_waggle_messages_between_two_subscribed_nodes() {
+    let kind = GossipKind::AggregateAndProof;
+    let (alice, mut alice_events, _) = node_on(vec![kind]).await;
+    let (bob, mut bob_events, bob_address) = node_on(vec![kind]).await;
+    alice.dial(bob_address).await.expect("a dial");
+
+    let subscribed = |event| match event {
+        BeaconEvent::WaggleSubscription {
+            peer,
+            subscribed: true,
+            ..
+        } => Some(peer),
+        _ => None,
+    };
+    assert_eq!(
+        wait_for(&mut alice_events, subscribed).await,
+        bob.local_peer_id()
+    );
+    assert_eq!(
+        wait_for(&mut bob_events, subscribed).await,
+        alice.local_peer_id()
+    );
+
+    let said = |object: u8, pieces: Option<Vec<u8>>| ObjectPieces {
+        object_id: vec![object; 48],
+        metadata: Some(vec![object; 16]),
+        pieces,
+    };
+    let heard = |event| match event {
+        BeaconEvent::Waggle {
+            source, message, ..
+        } => Some((source, message)),
+        _ => None,
+    };
+    for message in [said(1, None), said(2, Some(vec![7; 20_000]))] {
+        alice
+            .waggle(kind, bob.local_peer_id(), message.clone())
+            .await
+            .expect("a message");
+        assert_eq!(
+            wait_for(&mut bob_events, heard).await,
+            (alice.local_peer_id(), message)
+        );
+    }
+    bob.waggle(kind, alice.local_peer_id(), said(3, None))
+        .await
+        .expect("a message");
+    assert_eq!(
+        wait_for(&mut alice_events, heard).await,
+        (bob.local_peer_id(), said(3, None))
+    );
 }

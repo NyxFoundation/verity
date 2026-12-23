@@ -49,6 +49,7 @@ pub mod engine;
 pub mod enr;
 pub mod range;
 pub mod signer;
+pub mod woof;
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -85,6 +86,7 @@ use discovery::Discovery;
 use duties::Duties;
 use engine::EngineClient;
 use signer::Signer;
+use woof::WoofHandle;
 
 use crate::error::{ConfigError, NodeError};
 use crate::sync::checkpoint::CheckpointError;
@@ -442,6 +444,7 @@ impl BeaconNode {
         // Room for the same burst the chain task's queue is sized for.
         network.event_buffer = 2048;
         network.topics = joined.topics.clone();
+        network.waggle = joined.waggle.clone();
         network.metadata = joined.metadata.clone();
         let (handle, events, network_task) = verity_p2p::beacon::spawn(network)
             .await
@@ -482,6 +485,11 @@ impl BeaconNode {
             db,
         );
 
+        let woof = woof::spawn(
+            chain.clone(),
+            handle.clone(),
+            Clock::new(anchor.genesis_time, config.spec.clone()),
+        );
         let counters = Arc::new(BeaconCounters::default());
         let syncing = Arc::new(Mutex::new(()));
         let (listening_tx, listening) = watch::channel(Vec::new());
@@ -496,6 +504,7 @@ impl BeaconNode {
             record: fields,
             joined,
             chain: chain.clone(),
+            woof: woof.clone(),
             counters: Arc::clone(&counters),
             connected: HashSet::new(),
             discovery,
@@ -511,6 +520,7 @@ impl BeaconNode {
                     clock: Clock::new(anchor.genesis_time, config.spec.clone()),
                     chain: chain.clone(),
                     network: handle.clone(),
+                    woof,
                     engine,
                     signer,
                     fee_recipient: validator.fee_recipient,
@@ -633,6 +643,8 @@ struct Wire {
 struct Joined {
     fork_digest: ForkDigest,
     topics: Vec<GossipKind>,
+    /// The channels joined over Waggle instead.
+    waggle: Vec<GossipKind>,
     metadata: MetaData,
 }
 
@@ -659,8 +671,20 @@ impl Wire {
         };
 
         let mut topics = GossipKind::ALL.to_vec();
+        // [Modified in PQ:EIP8529] Aggregates are on a Waggle topic of the same name, and
+        // the gossipsub one is neither joined nor published on.
+        let waggle = if pq {
+            vec![GossipKind::AggregateAndProof]
+        } else {
+            Vec::new()
+        };
         if pq {
-            topics.retain(|kind| *kind != GossipKind::SyncContribution);
+            topics.retain(|kind| {
+                !matches!(
+                    kind,
+                    GossipKind::SyncContribution | GossipKind::AggregateAndProof
+                )
+            });
         }
         topics.extend(
             attestation_subnets
@@ -689,6 +713,7 @@ impl Wire {
         Joined {
             fork_digest: self.spec.fork_digest(self.genesis_validators_root, epoch),
             topics,
+            waggle,
             metadata,
         }
     }
@@ -739,6 +764,8 @@ struct PeerTask {
     /// The fork and the channels the node is on now.
     joined: Joined,
     chain: ChainHandle,
+    /// The task that exchanges aggregates over Waggle.
+    woof: WoofHandle,
     counters: Arc<BeaconCounters>,
     connected: HashSet<PeerId>,
     /// Where more peers come from.
@@ -834,6 +861,13 @@ impl PeerTask {
             } => {
                 tokio::spawn(self.conversation().on_gossip(kind, source, id, payload));
             }
+            // Aggregates are the one thing on Waggle.
+            BeaconEvent::Waggle {
+                source, message, ..
+            } => self.woof.message(source, message),
+            BeaconEvent::WaggleSubscription {
+                peer, subscribed, ..
+            } => self.woof.subscription(peer, subscribed),
         }
     }
 
@@ -882,7 +916,12 @@ impl PeerTask {
         let next = self.wire.at(epoch, self.joined.metadata.seq_number + 1);
         if self
             .handle
-            .rejoin(next.fork_digest, next.topics.clone(), next.metadata.clone())
+            .rejoin(
+                next.fork_digest,
+                next.topics.clone(),
+                next.waggle.clone(),
+                next.metadata.clone(),
+            )
             .await
             .is_err()
         {

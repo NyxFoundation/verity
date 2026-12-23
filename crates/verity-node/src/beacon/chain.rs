@@ -62,10 +62,10 @@ use verity_p2p::beacon::Status;
 use verity_types::beacon::{
     Attestation, AttestationData, BeaconBlock, BlsPubkey, BlsSignature, Cell, Checkpoint,
     DataColumnSidecar, ExecutionAddress, ForkDigest, KzgCommitment, KzgProof,
-    PayloadAttestationMessage, ProposerPreferences, SignedAggregateAndProof, SignedBeaconBlock,
-    SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences, SingleAttestation, SyncCommitteeContribution, SyncCommitteeMessage,
-    VrfProof, XmssPubkey, XmssSignature,
+    PayloadAttestationMessage, ProposerPreferences, SignedAggregateAndProof, SignedAggregateHeader,
+    SignedBeaconBlock, SignedContributionAndProof, SignedExecutionPayloadBid,
+    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SingleAttestation,
+    SyncCommitteeContribution, SyncCommitteeMessage, VrfProof, XmssPubkey, XmssSignature,
 };
 use verity_types::{Bytes32, Slot, ZERO_HASH};
 
@@ -269,6 +269,8 @@ pub type Validators = Arc<[u64]>;
 pub enum Gossip {
     /// `beacon_aggregate_and_proof`.
     Aggregate(SignedAggregateAndProof),
+    /// The header of an aggregate on its Waggle topic (EIP-8529), ahead of its proof.
+    AggregateHeader(SignedAggregateHeader),
     /// `beacon_attestation_{subnet}`.
     Attestation(SingleAttestation, u8),
     /// `sync_committee_{subnet}`.
@@ -374,6 +376,7 @@ impl After {
                 // A column moves nothing by itself; the payload it releases does
                 // (`apply_pending`).
                 Gossip::Column(..)
+                | Gossip::AggregateHeader(_)
                 | Gossip::SyncMessage(..)
                 | Gossip::Contribution(_)
                 | Gossip::Preferences(_)
@@ -1135,6 +1138,14 @@ impl ChainTask {
                 &mut self.store,
                 &mut self.pool,
                 &mut self.seen,
+                &signed,
+            ),
+            Gossip::AggregateHeader(signed) => gossip::on_aggregate_header(
+                &self.config,
+                bls,
+                &mut self.store,
+                &self.pool,
+                &self.seen,
                 &signed,
             ),
             Gossip::Attestation(single, subnet) => gossip::on_single_attestation(

@@ -41,6 +41,7 @@ use verity_chain::beacon::helpers::{
 use verity_chain::beacon::validator::{
     self, AGGREGATE_DUE_BPS, AggregateInputs, AttesterDuty, ProposalContext, SlotVotes,
 };
+use verity_chain::beacon::woof;
 use verity_crypto::kzg::Kzg;
 use verity_p2p::beacon::{BeaconHandle, GossipKind};
 use verity_types::beacon::{
@@ -56,6 +57,7 @@ use super::chain::{BlstVerifier, ChainHandle, Clock, Gossip, Validators};
 use super::config::epoch_of;
 use super::engine::EngineClient;
 use super::signer::Signer;
+use super::woof::WoofHandle;
 
 /// Gwei to wei: a bid's value is in the one, the engine's block value in the other.
 const WEI_PER_GWEI: u128 = 1_000_000_000;
@@ -99,6 +101,8 @@ pub struct Duties {
     pub chain: ChainHandle,
     /// Where signed products are published.
     pub network: BeaconHandle,
+    /// Where this node's aggregates are broadcast from PQ on.
+    pub woof: WoofHandle,
     /// The engine payloads are built by.
     pub engine: EngineClient,
     /// The keys, behind their slashing protection.
@@ -324,9 +328,13 @@ impl Duties {
             aggregate,
             selection_proof: [0; 96],
         };
-        let root = votes
-            .signing
-            .root(DOMAIN_AGGREGATE_AND_PROOF, epoch_of(slot), &message);
+        // [Modified in PQ:EIP8529] The aggregator signs the header — the aggregate with
+        // the root of its proof's chunks where the proof is — at the same leaf.
+        let root = votes.signing.root(
+            DOMAIN_AGGREGATE_AND_PROOF,
+            epoch_of(slot),
+            &woof::header(&message),
+        );
         let Some(signature) = self.signer.sign(duty.validator_index, &root) else {
             return;
         };
@@ -335,10 +343,9 @@ impl Duties {
             signature: signature.bls,
             message,
         };
-        let payload = signed.to_ssz();
         // Through gossip's own validation, as a peer's would go: it is what refuses an
         // aggregate a received one already covers, and what records this one as seen.
-        match self.chain.submit(Gossip::Aggregate(signed)).await {
+        match self.chain.submit(Gossip::Aggregate(signed.clone())).await {
             Ok(()) => {}
             Err(reason) if reason == SEEN => return,
             Err(reason) => {
@@ -346,18 +353,13 @@ impl Duties {
             }
         }
         build.broadcast = true;
-        // Nobody on the topic is not a fault of this node's: said once, below.
-        let published = self
-            .network
-            .publish(GossipKind::AggregateAndProof, payload)
-            .await
-            .is_ok();
+        // Over Waggle, in chunks (EIP-8529): the topic is not on gossipsub in this fork.
+        self.woof.broadcast(signed);
         tracing::info!(
             slot = slot.0,
             aggregator = duty.validator_index,
             committee = duty.committee_index,
             voters,
-            published,
             "aggregated"
         );
     }

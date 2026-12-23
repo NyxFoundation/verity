@@ -67,6 +67,7 @@ pub mod pq_registration;
 pub mod preregistration;
 pub mod validator;
 pub mod vrf;
+pub mod woof;
 pub mod xmss;
 
 use libssz_merkle::{HashTreeRoot, Sha2Hasher};
