@@ -5,10 +5,10 @@
 
 use libssz_types::{ProgressiveList, SszBitvector, SszList, SszVector};
 use verity_types::beacon::{
-    BeaconState, BuilderPendingPayment, Checkpoint, HistoricalSummary, PendingDeposit,
-    SyncCommittee, Validator,
+    AttestingSet, BeaconState, BlsPubkey, BuilderPendingPayment, Checkpoint, HistoricalSummary,
+    PendingDeposit, SyncCommittee, Validator, VrfRoot, xmss,
 };
-use verity_types::{Slot, ValidatorIndex, ZERO_HASH};
+use verity_types::{Bytes32, Slot, ValidatorIndex, ZERO_HASH};
 
 use super::helpers::{
     self, Committees, EFFECTIVE_BALANCE_INCREMENT, Edit, FAR_FUTURE_EPOCH, MIN_ACTIVATION_BALANCE,
@@ -61,9 +61,35 @@ pub fn process_epoch(
     process_randao_mixes_reset(state);
     process_historical_summaries_update(state)?;
     process_participation_flag_updates(state);
-    process_sync_committee_updates(bls, state)?;
+    // [Modified in Izar:EIP8390] `process_sync_committee_updates` is removed.
+    if !state.is_izar() {
+        process_sync_committee_updates(bls, state)?;
+    }
     process_proposer_lookahead(state)?;
+    // [New in Izar:EIP8558]
+    if state.is_izar() {
+        process_attesting_set_update(config, state)?;
+    }
     process_ptc_window(state)
+}
+
+/// Which validators `get_active_validator_indices(state, epoch)` holds, as a membership
+/// table: the active ones, and in Izar the attesting set of `epoch`.
+fn active_members(state: &BeaconState, epoch: u64) -> Vec<bool> {
+    if state.is_izar() {
+        let mut members = vec![false; state.validators.len()];
+        for index in helpers::active_indices(state, epoch) {
+            if let Some(member) = members.get_mut(at(index)) {
+                *member = true;
+            }
+        }
+        return members;
+    }
+    state
+        .validators
+        .iter()
+        .map(|validator| helpers::is_active(validator, epoch))
+        .collect()
 }
 
 /// Which validators `get_unslashed_participating_indices` holds, as a membership table.
@@ -79,16 +105,35 @@ fn unslashed_participating(state: &BeaconState, flag_index: u8, previous: bool) 
             &state.current_epoch_participation,
         )
     };
+    let active = active_members(state, epoch);
     state
         .validators
         .iter()
         .zip(participation.iter())
-        .map(|(validator, flags)| {
-            helpers::is_active(validator, epoch)
-                && !validator.slashed
-                && flags & (1 << flag_index) != 0
+        .zip(active)
+        .map(|((validator, flags), active)| {
+            active && !validator.slashed && flags & (1 << flag_index) != 0
         })
         .collect()
+}
+
+/// `get_core_target_balance` (`[New in Izar:EIP8558]`): the balance of the core of the
+/// previous or the current epoch that voted for the target.
+fn core_target_balance(state: &BeaconState, previous: bool) -> Result<u64, Invalid> {
+    let epoch = if previous {
+        helpers::previous_epoch(state)
+    } else {
+        helpers::current_epoch(state)
+    };
+    let participants = unslashed_participating(state, TIMELY_TARGET_FLAG_INDEX, previous);
+    let set = helpers::attesting_set(state, epoch)
+        .ok_or(Invalid("the state holds no attesting set of the epoch"))?;
+    let core = set
+        .core
+        .iter()
+        .map(|index| index.0)
+        .filter(|index| participants.get(at(*index)) == Some(&true));
+    Ok(helpers::total_balance(state, core))
 }
 
 /// `get_total_balance` over a membership table.
@@ -108,15 +153,32 @@ pub fn process_justification_and_finalization(state: &mut BeaconState) -> Result
         return Ok(());
     }
     let previous_epoch = helpers::previous_epoch(state);
-    let total_active_balance = helpers::total_active_balance(state);
-    let previous_target = balance_of(
-        state,
-        &unslashed_participating(state, TIMELY_TARGET_FLAG_INDEX, true),
-    );
-    let current_target = balance_of(
-        state,
-        &unslashed_participating(state, TIMELY_TARGET_FLAG_INDEX, false),
-    );
+    let (total_active_balance, previous_target, current_target) = if state.is_izar() {
+        // [Modified in Izar:EIP8558] Only target votes of the core count, against the
+        // stake of the current epoch's core.
+        let core = helpers::attesting_set(state, current_epoch)
+            .ok_or(Invalid("the state holds no attesting set of the epoch"))?
+            .core
+            .iter()
+            .map(|index| index.0);
+        (
+            helpers::total_balance(state, core),
+            core_target_balance(state, true)?,
+            core_target_balance(state, false)?,
+        )
+    } else {
+        (
+            helpers::total_active_balance(state),
+            balance_of(
+                state,
+                &unslashed_participating(state, TIMELY_TARGET_FLAG_INDEX, true),
+            ),
+            balance_of(
+                state,
+                &unslashed_participating(state, TIMELY_TARGET_FLAG_INDEX, false),
+            ),
+        )
+    };
 
     // `weigh_justification_and_finalization`.
     let old_previous_justified = state.previous_justified_checkpoint;
@@ -168,10 +230,17 @@ fn is_in_inactivity_leak(state: &BeaconState) -> bool {
         > helpers::MIN_EPOCHS_TO_INACTIVITY_PENALTY
 }
 
-/// `get_eligible_validator_indices`, as a predicate.
-fn is_eligible(validator: &Validator, previous_epoch: u64) -> bool {
-    helpers::is_active(validator, previous_epoch)
-        || (validator.slashed && previous_epoch + 1 < validator.withdrawable_epoch)
+/// `get_eligible_validator_indices`, as a membership table.
+fn eligible(state: &BeaconState) -> Vec<bool> {
+    let previous_epoch = helpers::previous_epoch(state);
+    state
+        .validators
+        .iter()
+        .zip(active_members(state, previous_epoch))
+        .map(|(validator, active)| {
+            active || (validator.slashed && previous_epoch + 1 < validator.withdrawable_epoch)
+        })
+        .collect()
 }
 
 /// `process_inactivity_updates`: one step of the transition, public so that the consensus-spec
@@ -180,14 +249,9 @@ pub fn process_inactivity_updates(config: &ChainConfig, state: &mut BeaconState)
     if helpers::current_epoch(state) == 0 {
         return;
     }
-    let previous_epoch = helpers::previous_epoch(state);
     let target = unslashed_participating(state, TIMELY_TARGET_FLAG_INDEX, true);
     let leaking = is_in_inactivity_leak(state);
-    let eligible: Vec<bool> = state
-        .validators
-        .iter()
-        .map(|validator| is_eligible(validator, previous_epoch))
-        .collect();
+    let eligible = eligible(state);
     state.inactivity_scores.edit(|scores| {
         for (index, score) in scores.iter_mut().enumerate() {
             if !eligible[index] {
@@ -243,23 +307,36 @@ pub fn rewards_and_penalties(
     state: &BeaconState,
 ) -> Result<Vec<Deltas>, Invalid> {
     let previous_epoch = helpers::previous_epoch(state);
-    let total_active_balance = helpers::total_active_balance(state);
+    // [Modified in Izar:EIP8558] Participation in the previous epoch is weighed against
+    // the stake of that epoch's attesting set.
+    let total_active_balance = if state.is_izar() {
+        helpers::total_balance(state, helpers::active_indices(state, previous_epoch))
+    } else {
+        helpers::total_active_balance(state)
+    };
     let active_increments = total_active_balance / EFFECTIVE_BALANCE_INCREMENT;
-    let per_increment = helpers::base_reward_per_increment(total_active_balance);
+    let per_increment = helpers::base_reward_per_increment(helpers::base_reward_balance(state));
     let leaking = is_in_inactivity_leak(state);
     let count = state.validators.len();
+    let eligible = eligible(state);
+    // [Modified in Izar:EIP8390]
+    let weights = if state.is_izar() {
+        helpers::PARTICIPATION_FLAG_WEIGHTS_IZAR
+    } else {
+        helpers::PARTICIPATION_FLAG_WEIGHTS
+    };
 
     // One (rewards, penalties) pair per flag, then the inactivity penalties, applied in
     // that order: a penalty saturates at zero, so the order is observable.
     let mut deltas: Vec<Deltas> = Vec::with_capacity(4);
-    for (flag_index, weight) in (0u8..).zip(helpers::PARTICIPATION_FLAG_WEIGHTS) {
+    for (flag_index, weight) in (0u8..).zip(weights) {
         let participating = unslashed_participating(state, flag_index, true);
         let participating_increments =
             balance_of(state, &participating) / EFFECTIVE_BALANCE_INCREMENT;
         let mut rewards = vec![0u64; count];
         let mut penalties = vec![0u64; count];
         for (index, validator) in state.validators.iter().enumerate() {
-            if !is_eligible(validator, previous_epoch) {
+            if !eligible[index] {
                 continue;
             }
             let base_reward =
@@ -278,6 +355,21 @@ pub fn rewards_and_penalties(
                 penalties[index] = base_reward * weight / WEIGHT_DENOMINATOR;
             }
         }
+        // [New in Izar:EIP8558] An unslashed orbit validator's rewards and penalties are
+        // multiplied by the number of candidates its orbit was drawn from, over the
+        // orbit's size.
+        if let Some(set) = helpers::attesting_set(state, previous_epoch) {
+            let (candidates, size) = (u128::from(set.orbit_candidate_count), set.orbit.len());
+            for index in set.orbit.iter().map(|index| at(index.0)) {
+                if index >= count || state.validators[index].slashed {
+                    continue;
+                }
+                for value in [&mut rewards[index], &mut penalties[index]] {
+                    *value = u64::try_from(u128::from(*value) * candidates / size as u128)
+                        .map_err(|_| Invalid("a reward overflowed"))?;
+                }
+            }
+        }
         deltas.push((rewards, penalties));
     }
 
@@ -286,7 +378,7 @@ pub fn rewards_and_penalties(
     let denominator = u128::from(config.inactivity_score_bias)
         * u128::from(helpers::INACTIVITY_PENALTY_QUOTIENT_BELLATRIX);
     for (index, validator) in state.validators.iter().enumerate() {
-        if is_eligible(validator, previous_epoch) && !target[index] {
+        if eligible[index] && !target[index] {
             let numerator = u128::from(validator.effective_balance)
                 * u128::from(state.inactivity_scores[index]);
             inactivity_penalties[index] = u64::try_from(numerator / denominator)
@@ -389,6 +481,46 @@ pub(crate) fn is_valid_deposit_signature(
     bls.verify(pubkey, &signing_root, signature)
 }
 
+/// `compute_deposit_pubkey` (`[New in Izar:EIP8530]`): the key a deposit naming `pubkey`
+/// with `withdrawal_credentials` is for, in the 48-byte form an Izar value holds one in.
+/// A legacy deposit's key is bound to its credentials.
+#[must_use]
+pub fn compute_deposit_pubkey(pubkey: &BlsPubkey, withdrawal_credentials: &Bytes32) -> BlsPubkey {
+    if !xmss::is_legacy_pubkey(pubkey) {
+        return *pubkey;
+    }
+    let digest = helpers::keccak256(&[
+        pubkey,
+        withdrawal_credentials,
+        &[helpers::LEGACY_DEPOSIT_PUBKEY_DOMAIN],
+    ]);
+    let mut key = [0u8; 40];
+    key[..32].copy_from_slice(&digest);
+    xmss::deposit_pubkey(&key)
+}
+
+/// `compute_deposit_vrf_root` (`[New in Izar:EIP8530]`).
+fn compute_deposit_vrf_root(deposit: &PendingDeposit) -> VrfRoot {
+    let mut root = [0u8; 40];
+    if xmss::is_legacy_pubkey(&deposit.pubkey) {
+        // `compute_legacy_vrf_root`.
+        let digest = helpers::keccak256(&[&deposit.pubkey, &[helpers::LEGACY_VRF_ROOT_DOMAIN]]);
+        root[..32].copy_from_slice(&digest);
+    } else {
+        root.copy_from_slice(&deposit.signature[..40]);
+    }
+    root
+}
+
+/// The key the registry holds the validator of `deposit` under.
+fn registry_pubkey(state: &BeaconState, deposit: &PendingDeposit) -> BlsPubkey {
+    if state.is_izar() {
+        compute_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials)
+    } else {
+        deposit.pubkey
+    }
+}
+
 /// `apply_pending_deposit`.
 fn apply_pending_deposit(
     config: &ChainConfig,
@@ -396,12 +528,57 @@ fn apply_pending_deposit(
     state: &mut BeaconState,
     deposit: &PendingDeposit,
 ) -> Result<(), Invalid> {
-    if let Some(index) = helpers::validator_index(state, &deposit.pubkey) {
+    let pubkey = registry_pubkey(state, deposit);
+    if let Some(index) = helpers::validator_index(state, &pubkey) {
         return helpers::increase_balance(state, index, deposit.amount);
     }
     // [New in Heze:EIP8365] No new validator with BLS withdrawal credentials: the deposit
     // is skipped, without a refund.
     if state.is_heze() && deposit.withdrawal_credentials[0] == helpers::BLS_WITHDRAWAL_PREFIX {
+        return Ok(());
+    }
+    if state.is_izar() {
+        // [Modified in Izar:EIP8530] A deposit carries no signature to verify.
+        // `get_validator_from_deposit` [Modified in Izar:EIP8148:EIP8530:EIP8561]: the
+        // credentials' second and third bytes ask for a sweep threshold.
+        let credentials = &deposit.withdrawal_credentials;
+        let requested = u64::from(u16::from_le_bytes([credentials[1], credentials[2]]))
+            * EFFECTIVE_BALANCE_INCREMENT;
+        let max_effective_balance = if (MIN_ACTIVATION_BALANCE
+            ..=helpers::MAX_EFFECTIVE_BALANCE_IZAR)
+            .contains(&requested)
+        {
+            requested
+        } else {
+            helpers::MAX_EFFECTIVE_BALANCE_IZAR
+        };
+        // The validator of a legacy deposit is exited at once, consuming no exit churn:
+        // it was never active.
+        let epoch = helpers::current_epoch(state);
+        let (exit_epoch, withdrawable_epoch) = if xmss::is_legacy_pubkey(&deposit.pubkey) {
+            (epoch, epoch + config.min_validator_withdrawability_delay)
+        } else {
+            (FAR_FUTURE_EPOCH, FAR_FUTURE_EPOCH)
+        };
+        state.validators.push(Validator {
+            pubkey,
+            withdrawal_credentials: [0; 32],
+            effective_balance: (deposit.amount - deposit.amount % EFFECTIVE_BALANCE_INCREMENT)
+                .min(max_effective_balance),
+            slashed: false,
+            activation_eligibility_epoch: FAR_FUTURE_EPOCH,
+            activation_epoch: FAR_FUTURE_EPOCH,
+            exit_epoch,
+            withdrawable_epoch,
+            version: 0,
+            vrf_root: compute_deposit_vrf_root(deposit),
+            execution_address: helpers::credential_address(credentials),
+            max_effective_balance,
+        });
+        state.balances.push(deposit.amount);
+        state.previous_epoch_participation.push(0);
+        state.current_epoch_participation.push(0);
+        state.inactivity_scores.push(0);
         return Ok(());
     }
     if !is_valid_deposit_signature(
@@ -425,9 +602,13 @@ fn apply_pending_deposit(
         activation_epoch: FAR_FUTURE_EPOCH,
         exit_epoch: FAR_FUTURE_EPOCH,
         withdrawable_epoch: FAR_FUTURE_EPOCH,
+        version: 0,
+        vrf_root: [0; 40],
+        execution_address: [0; 20],
+        max_effective_balance: 0,
     };
     validator.effective_balance = (deposit.amount - deposit.amount % EFFECTIVE_BALANCE_INCREMENT)
-        .min(helpers::max_effective_balance(&validator));
+        .min(helpers::max_effective_balance(false, &validator));
     state.validators.push(validator);
     state.balances.push(deposit.amount);
     state.previous_epoch_participation.push(0);
@@ -460,7 +641,7 @@ pub fn process_pending_deposits(
         {
             break;
         }
-        let (exited, withdrawn) = helpers::validator_index(state, &deposit.pubkey)
+        let (exited, withdrawn) = helpers::validator_index(state, &registry_pubkey(state, deposit))
             .and_then(|index| state.validators.get(at(index)))
             .map_or((false, false), |validator| {
                 (
@@ -553,13 +734,14 @@ pub fn process_effective_balance_updates(state: &mut BeaconState) {
     let downward = hysteresis_increment * helpers::HYSTERESIS_DOWNWARD_MULTIPLIER;
     let upward = hysteresis_increment * helpers::HYSTERESIS_UPWARD_MULTIPLIER;
     let balances = &state.balances;
+    let izar = state.is_izar();
     state.validators.edit(|validators| {
         for (validator, balance) in validators.iter_mut().zip(balances.iter()) {
             if balance + downward < validator.effective_balance
                 || validator.effective_balance + upward < *balance
             {
                 validator.effective_balance = (balance - balance % EFFECTIVE_BALANCE_INCREMENT)
-                    .min(helpers::max_effective_balance(validator));
+                    .min(helpers::max_effective_balance(izar, validator));
             }
         }
     });
@@ -660,7 +842,9 @@ pub fn process_ptc_window(state: &mut BeaconState) -> Result<(), Invalid> {
     let mut window = state.ptc_window.to_vec();
     window.drain(..at(SLOTS_PER_EPOCH));
     for slot in first_slot..first_slot + SLOTS_PER_EPOCH {
-        let ptc = helpers::compute_ptc(state, Slot(slot), &committees)?;
+        let mut ptc = helpers::compute_ptc(state, Slot(slot), &committees)?;
+        // An Izar committee is `PTC_SIZE_IZAR` long, held at the start of its row.
+        ptc.resize(at(helpers::PTC_SIZE), ValidatorIndex(0));
         window.push(SszVector::try_from(ptc).map_err(|_| Invalid("a PTC has the wrong size"))?);
     }
     ensure!(
@@ -669,6 +853,146 @@ pub fn process_ptc_window(state: &mut BeaconState) -> Result<(), Invalid> {
     );
     if let Ok(window) = SszVector::try_from(window) {
         state.ptc_window = window;
+    }
+    Ok(())
+}
+
+// --- The attesting set (Izar, EIP-8558) ----------------------------------------------------
+
+/// `get_core_rank`: lowest first. Ties in effective balance are broken by a per-epoch
+/// hash, so tied validators rotate through the core.
+fn core_rank(state: &BeaconState, seed: &Bytes32, index: u64) -> (u64, u64, u64) {
+    let hash = helpers::sha256(&[seed, &index.to_le_bytes()]);
+    let mut tie = [0u8; 8];
+    tie.copy_from_slice(&hash[..8]);
+    (
+        helpers::MAX_EFFECTIVE_BALANCE_IZAR
+            .saturating_sub(state.validators[at(index)].effective_balance),
+        u64::from_le_bytes(tie),
+        index,
+    )
+}
+
+/// `compute_core_indices_and_update_churn`: updates `state.core_entry_balance` and
+/// returns the core of `epoch`, in rank order.
+///
+/// Core validators stay while active. An entrant takes a free seat or displaces the
+/// lowest-ranked core validator, which costs twice that validator's effective balance on
+/// top of the entrant's own: a leaving validator moves the quorum twice as much as an
+/// entering one.
+fn compute_core_indices_and_update_churn(
+    config: &ChainConfig,
+    state: &mut BeaconState,
+    epoch: u64,
+) -> Result<Vec<u64>, Invalid> {
+    let previous_core: Vec<u64> = helpers::attesting_set(state, epoch - 1)
+        .ok_or(Invalid("the state holds no attesting set of the epoch"))?
+        .core
+        .iter()
+        .map(|index| index.0)
+        .collect();
+    for index in &previous_core {
+        helpers::validator(state, *index)?;
+    }
+    let mut in_core = vec![false; state.validators.len()];
+    let core: Vec<u64> = previous_core
+        .into_iter()
+        .filter(|index| helpers::is_active(&state.validators[at(*index)], epoch))
+        .collect();
+    for index in &core {
+        in_core[at(*index)] = true;
+    }
+    // During an inactivity leak no validator enters a non-empty core.
+    if is_in_inactivity_leak(state) && !core.is_empty() {
+        return Ok(core);
+    }
+    let seed = helpers::seed(state, epoch, helpers::DOMAIN_ORBIT);
+    let rank = |index: &u64| core_rank(state, &seed, *index);
+    let mut budget = state
+        .core_entry_balance
+        .unwrap_or_default()
+        .saturating_add(helpers::exit_churn_limit(config, state));
+    // The target core is the top of the core and the candidates that are not exiting.
+    let mut target: Vec<u64> = helpers::attesting_candidates(state, epoch)
+        .into_iter()
+        .filter(|index| {
+            !in_core[at(*index)] && state.validators[at(*index)].exit_epoch == FAR_FUTURE_EPOCH
+        })
+        .chain(core.iter().copied())
+        .collect();
+    target.sort_unstable_by_key(rank);
+    target.truncate(at(config.core_size));
+    let entrants: Vec<u64> = target
+        .into_iter()
+        .filter(|index| !in_core[at(*index)])
+        .collect();
+    let mut staying = core;
+    staying.sort_unstable_by_key(rank);
+    let mut admitted: Vec<u64> = Vec::new();
+    for index in &entrants {
+        let mut cost = state.validators[at(*index)].effective_balance;
+        let displaced = (staying.len() + admitted.len() >= at(config.core_size))
+            .then(|| staying.last().copied())
+            .flatten();
+        if let Some(displaced) = displaced {
+            cost = cost.saturating_add(2 * state.validators[at(displaced)].effective_balance);
+        } else if staying.len() + admitted.len() >= at(config.core_size) {
+            // Nobody is left to displace: the core is all entrants.
+            break;
+        }
+        if cost > budget {
+            break;
+        }
+        if displaced.is_some() {
+            staying.pop();
+        }
+        admitted.push(*index);
+        budget -= cost;
+    }
+    // The leftover budget is kept only while an entrant waits.
+    let waiting = admitted.len() < entrants.len();
+    staying.extend(admitted);
+    staying.sort_unstable_by_key(rank);
+    state.core_entry_balance = Some(if waiting { budget } else { 0 });
+    Ok(staying)
+}
+
+/// `process_attesting_set_update`: fixes the attesting set of the epoch after next. One
+/// step of the transition, public so that the consensus-spec vectors can run it alone.
+pub fn process_attesting_set_update(
+    config: &ChainConfig,
+    state: &mut BeaconState,
+) -> Result<(), Invalid> {
+    let epoch = helpers::current_epoch(state) + helpers::MIN_SEED_LOOKAHEAD + 1;
+    let core = compute_core_indices_and_update_churn(config, state, epoch)?;
+    let mut in_core = vec![false; state.validators.len()];
+    for index in &core {
+        in_core[at(*index)] = true;
+    }
+    let orbit_candidates: Vec<u64> = helpers::attesting_candidates(state, epoch)
+        .into_iter()
+        .filter(|index| !in_core[at(*index)])
+        .collect();
+    // `compute_orbit_indices`: drawn uniformly without replacement, in index order.
+    let seed = helpers::seed(state, epoch, helpers::DOMAIN_ORBIT);
+    let shuffled = helpers::shuffled_indices(orbit_candidates.len(), &seed);
+    let mut orbit: Vec<u64> = shuffled
+        .iter()
+        .take(at(config.orbit_size))
+        .map(|position| orbit_candidates[*position])
+        .collect();
+    orbit.sort_unstable();
+    let indices = |indices: Vec<u64>| -> Vec<ValidatorIndex> {
+        indices.into_iter().map(ValidatorIndex).collect()
+    };
+    let set = AttestingSet {
+        epoch,
+        core: indices(core).into(),
+        orbit: indices(orbit).into(),
+        orbit_candidate_count: orbit_candidates.len() as u64,
+    };
+    if let Some(sets) = &mut state.attesting_sets {
+        sets.edit(|sets| sets[at(epoch % helpers::ATTESTING_SET_EPOCHS)] = set);
     }
     Ok(())
 }

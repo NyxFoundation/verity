@@ -17,24 +17,26 @@ use libssz::{SszDecode, SszEncode};
 use libssz_merkle::HashTreeRoot;
 use verity_types::beacon::{
     AggregateAndProof, AggregationBits, Attestation, AttestationData, Attestations,
-    AttesterSlashing, AttesterSlashings, AttestingIndices, BeaconBlock, BeaconBlockBody,
-    BeaconBlockHeader, BeaconState, BlobKzgCommitments, BlsToExecutionChange,
-    BlsToExecutionChanges, Builder, BuilderDepositRequest, BuilderDepositRequests,
-    BuilderExitRequest, BuilderExitRequests, BuilderPendingPayment, BuilderPendingWithdrawal,
-    BuilderPqRegistration, BuilderPqRegistrationRequest, BuilderPqRegistrationRequests, Checkpoint,
-    ConsolidationRequest, ConsolidationRequests, ContributionAndProof, DataColumn,
-    DataColumnSidecar, Deposit, DepositData, DepositRequest, Deposits, Eth1Data, ExecutionPayload,
-    ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests, Fork, ForkData,
-    HistoricalSummary, IndexedAttestation, IndexedPayloadAttestation, KzgProofs,
-    PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage, PayloadAttestations,
-    PendingConsolidation, PendingDeposit, PendingPartialWithdrawal, ProposerPreferences,
-    ProposerSlashing, ProposerSlashings, SignedAggregateAndProof, SignedBeaconBlock,
+    AttesterSlashing, AttesterSlashings, AttestingIndices, AttestingSet, AttestingSetIndices,
+    BeaconBlock, BeaconBlockBody, BeaconBlockHeader, BeaconState, BlobKzgCommitments,
+    BlsToExecutionChange, BlsToExecutionChanges, Builder, BuilderDepositRequest,
+    BuilderDepositRequests, BuilderExitRequest, BuilderExitRequests, BuilderPendingPayment,
+    BuilderPendingWithdrawal, BuilderPqRegistration, BuilderPqRegistrationRequest,
+    BuilderPqRegistrationRequests, Checkpoint, ConsolidationRequest, ConsolidationRequests,
+    ContributionAndProof, DataColumn, DataColumnSidecar, Deposit, DepositData, DepositRequest,
+    Deposits, Eth1Data, ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope,
+    ExecutionRequests, Fork, ForkData, HistoricalSummary, IndexedAttestation,
+    IndexedPayloadAttestation, Izar, KzgProofs, Limited, PayloadAttestation,
+    PayloadAttestationData, PayloadAttestationMessage, PayloadAttestations, PendingConsolidation,
+    PendingDeposit, PendingPartialWithdrawal, ProposerPreferences, ProposerSlashing,
+    ProposerSlashings, SetSweepThresholdRequest, SignedAggregateAndProof, SignedBeaconBlock,
     SignedBeaconBlockHeader, SignedBlsToExecutionChange, SignedContributionAndProof,
     SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SignedVoluntaryExit, SingleAttestation, SyncAggregate, SyncAggregatorSelectionData,
-    SyncCommittee, SyncCommitteeContribution, SyncCommitteeMessage, Transactions, Validator,
-    ValidatorPqRegistration, ValidatorPqRegistrationRequest, ValidatorPqRegistrationRequests,
-    VoluntaryExit, VoluntaryExits, Withdrawal, WithdrawalRequest, WithdrawalRequests, Withdrawals,
+    SignedVoluntaryExit, SingleAttestation, SweepThresholdRequests, SyncAggregate,
+    SyncAggregatorSelectionData, SyncCommittee, SyncCommitteeContribution, SyncCommitteeMessage,
+    Transactions, Validator, ValidatorPqRegistration, ValidatorPqRegistrationRequest,
+    ValidatorPqRegistrationRequests, VoluntaryExit, VoluntaryExitRequest, VoluntaryExitRequests,
+    VoluntaryExits, Withdrawal, WithdrawalRequest, WithdrawalRequests, Withdrawals,
 };
 
 /// Containers the vectors hold and `verity_types::beacon` does not, each for a reason:
@@ -72,16 +74,32 @@ const NOT_TRANSCRIBED: &[&str] = &[
     "SigningData",
 ];
 
-fn container<T: SszDecode + SszEncode + HashTreeRoot>(name: &str) {
-    // What one fork has and the other does not is not there to run.
-    let absent = if beacon_spec::is_heze() {
-        GLOAS_ONLY
+/// The containers the fork under test does not hold, or holds in another Rust type.
+fn absent() -> Vec<&'static str> {
+    let lists: &[&[&str]] = if beacon_spec::is_izar() {
+        &[
+            GLOAS_ONLY,
+            HEZE_REGISTRATIONS,
+            BEFORE_IZAR,
+            RESHAPED_IN_IZAR,
+        ]
+    } else if beacon_spec::is_heze() {
+        &[GLOAS_ONLY]
     } else {
-        HEZE_ONLY
+        &[HEZE_ONLY]
     };
-    if absent.contains(&name) {
-        return;
-    }
+    lists.iter().flat_map(|list| list.iter().copied()).collect()
+}
+
+fn container<T: SszDecode + SszEncode + HashTreeRoot>(name: &str) {
+    // What one fork has and another does not is not there to run. An `izar:` name is a
+    // container in the Rust type that is its Izar form, and is run for Izar only.
+    let name = match name.strip_prefix("izar:") {
+        Some(name) if beacon_spec::is_izar() => name,
+        Some(_) => return,
+        None if absent().contains(&name) => return,
+        None => name,
+    };
     run("ssz_static", name, |case| {
         let bytes = beacon_spec::bytes(case, "serialized").expect("serialized");
         // The `ssz_limit` suite: a list one past the `LIMIT` its type declares must not
@@ -135,7 +153,60 @@ const HEZE_ONLY: &[&str] = &[
     "ValidatorPQRegistrationRequests",
 ];
 
+/// The registrations Heze keeps in its state, which Izar's state no longer has.
+const HEZE_REGISTRATIONS: &[&str] = &["BuilderPQRegistration", "ValidatorPQRegistration"];
+/// What Izar removes: aggregates and sync committees (EIP-8530, EIP-8390), the payload
+/// attestations a block carried, and the voluntary exit and credential change operations
+/// (EIP-8531).
+const BEFORE_IZAR: &[&str] = &[
+    "AggregateAndProof",
+    "BLSToExecutionChange",
+    "BLSToExecutionChanges",
+    "ContributionAndProof",
+    "IndexedPayloadAttestation",
+    "LightClientBootstrap",
+    "LightClientFinalityUpdate",
+    "LightClientHeader",
+    "LightClientOptimisticUpdate",
+    "LightClientUpdate",
+    "PayloadAttestation",
+    "PayloadAttestations",
+    "SignedAggregateAndProof",
+    "SignedBLSToExecutionChange",
+    "SignedContributionAndProof",
+    "SignedVoluntaryExit",
+    "SyncAggregate",
+    "SyncAggregatorSelectionData",
+    "SyncCommittee",
+    "SyncCommitteeContribution",
+    "SyncCommitteeMessage",
+    "VoluntaryExit",
+    "VoluntaryExits",
+];
+/// The containers whose Izar form is a Rust type of its own (`izar:` below): a fixed-size
+/// shape Izar changes, or a list it bounds differently.
+const RESHAPED_IN_IZAR: &[&str] = &[
+    "Attestations",
+    "AttesterSlashings",
+    "Builder",
+    "ProposerSlashing",
+    "ProposerSlashings",
+    "Validator",
+];
+
 containers! {
+    should_match_the_spec_for_izar_attestations: Limited<libssz_types::ProgressiveList<Attestation>, 16> = "izar:Attestations",
+    should_match_the_spec_for_izar_attester_slashings: Limited<libssz_types::ProgressiveList<AttesterSlashing>, 64> = "izar:AttesterSlashings",
+    should_match_the_spec_for_izar_builder: Izar<Builder> = "izar:Builder",
+    should_match_the_spec_for_izar_proposer_slashing: Izar<ProposerSlashing> = "izar:ProposerSlashing",
+    should_match_the_spec_for_izar_proposer_slashings: Limited<libssz_types::ProgressiveList<Izar<ProposerSlashing>>, 16> = "izar:ProposerSlashings",
+    should_match_the_spec_for_izar_validator: Izar<Validator> = "izar:Validator",
+    should_match_the_spec_for_attesting_set: AttestingSet = "izar:AttestingSet",
+    should_match_the_spec_for_attesting_set_indices: AttestingSetIndices = "izar:AttestingSetIndices",
+    should_match_the_spec_for_set_sweep_threshold_request: SetSweepThresholdRequest = "izar:SetSweepThresholdRequest",
+    should_match_the_spec_for_sweep_threshold_requests: SweepThresholdRequests = "izar:SweepThresholdRequests",
+    should_match_the_spec_for_voluntary_exit_request: VoluntaryExitRequest = "izar:VoluntaryExitRequest",
+    should_match_the_spec_for_voluntary_exit_requests: VoluntaryExitRequests = "izar:VoluntaryExitRequests",
     should_match_the_spec_for_builder_pq_registration: BuilderPqRegistration = "BuilderPQRegistration",
     should_match_the_spec_for_builder_pq_registration_request: BuilderPqRegistrationRequest = "BuilderPQRegistrationRequest",
     should_match_the_spec_for_builder_pq_registration_requests: BuilderPqRegistrationRequests = "BuilderPQRegistrationRequests",
@@ -225,16 +296,15 @@ fn should_account_for_every_container_the_vectors_hold() {
     let Some(vectors) = beacon_spec::vectors() else {
         return;
     };
-    let absent = if beacon_spec::is_heze() {
-        GLOAS_ONLY
-    } else {
-        HEZE_ONLY
-    };
+    let absent = absent();
     let mut accounted: Vec<&str> = NAMED
         .iter()
         .chain(NOT_TRANSCRIBED)
         .copied()
-        .filter(|name| !absent.contains(name))
+        .filter_map(|name| match name.strip_prefix("izar:") {
+            Some(name) => beacon_spec::is_izar().then_some(name),
+            None => (!absent.contains(&name)).then_some(name),
+        })
         .collect();
     accounted.sort_unstable();
     assert_eq!(beacon_spec::handlers(&vectors, "ssz_static"), accounted);

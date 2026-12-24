@@ -21,6 +21,8 @@ publish = false
 [dependencies]
 backend.workspace = true
 blst.workspace = true
+lean_vrf.workspace = true
+lean_xmss.workspace = true
 leansig.workspace = true
 leansig_wrapper.workspace = true
 libssz.workspace = true

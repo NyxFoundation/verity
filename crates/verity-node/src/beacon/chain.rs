@@ -64,6 +64,7 @@ use verity_types::beacon::{
     PayloadAttestationMessage, ProposerPreferences, SignedAggregateAndProof, SignedBeaconBlock,
     SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
     SignedProposerPreferences, SingleAttestation, SyncCommitteeContribution, SyncCommitteeMessage,
+    VrfProof, XmssPubkey, XmssSignature,
 };
 use verity_types::{Bytes32, Slot, ZERO_HASH};
 
@@ -105,6 +106,15 @@ pub type BeaconDb = BeaconRepository<RocksBackend>;
 pub struct BlstVerifier;
 
 impl Bls for BlstVerifier {
+    fn xmss_verify(
+        &self,
+        pubkey: &XmssPubkey,
+        message: &[u8; 40],
+        signature: &XmssSignature,
+    ) -> bool {
+        verity_crypto::xmss::verify(pubkey, message, signature.as_bytes())
+    }
+
     fn verify(&self, pubkey: &BlsPubkey, message: &[u8; 32], signature: &BlsSignature) -> bool {
         verity_crypto::bls::verify(pubkey, message, signature)
     }
@@ -550,6 +560,7 @@ impl ChainHandle {
         &self,
         context: ProposalContext,
         randao_reveal: BlsSignature,
+        vrf_reveal: Option<VrfProof>,
         graffiti: Bytes32,
         bid: SignedExecutionPayloadBid,
     ) -> Result<BeaconBlock, Invalid> {
@@ -557,6 +568,7 @@ impl ChainHandle {
             context,
             inputs: BlockInputs {
                 randao_reveal,
+                vrf_reveal,
                 graffiti,
                 bid,
             },
@@ -924,6 +936,7 @@ impl ChainTask {
                         member,
                         &message.data,
                         &message.signature,
+                        message.xmss_signature.as_ref(),
                     )
                 };
                 if result.is_ok() {
@@ -1517,6 +1530,8 @@ mod tests {
 
     fn requests() -> ExecutionRequests {
         ExecutionRequests {
+            sweep_thresholds: None,
+            voluntary_exits: None,
             validator_pq_registrations: None,
             builder_pq_registrations: None,
             deposits: ProgressiveList::new(),
@@ -1530,12 +1545,14 @@ mod tests {
     /// A block at `slot` on `parent` whose payload is `hash` and builds on `built_on`.
     fn block(slot: u64, parent: u8, hash: u8, built_on: u8) -> Arc<SignedBeaconBlock> {
         Arc::new(SignedBeaconBlock {
+            xmss_signature: None,
             message: BeaconBlock {
                 slot: Slot(slot),
                 proposer_index: ValidatorIndex(0),
                 parent_root: [parent; 32],
                 state_root: [0; 32],
                 body: BeaconBlockBody {
+                    vrf_reveal: None,
                     randao_reveal: [0; 96],
                     eth1_data: Eth1Data::default(),
                     graffiti: [0; 32],
@@ -1550,6 +1567,7 @@ mod tests {
                     },
                     bls_to_execution_changes: Default::default(),
                     signed_execution_payload_bid: SignedExecutionPayloadBid {
+                        xmss_signature: None,
                         message: ExecutionPayloadBid {
                             parent_block_hash: [built_on; 32],
                             parent_block_root: [parent; 32],
@@ -1577,6 +1595,7 @@ mod tests {
     /// The envelope of `root`'s payload, whose hash is `hash`.
     fn envelope(root: u8, hash: u8) -> Arc<SignedExecutionPayloadEnvelope> {
         Arc::new(SignedExecutionPayloadEnvelope {
+            xmss_signature: None,
             message: ExecutionPayloadEnvelope {
                 payload: ExecutionPayload {
                     parent_hash: [0; 32],

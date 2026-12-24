@@ -421,7 +421,9 @@ impl Service {
                     Protocol::Status => behaviour.status.send_request(&peer, request),
                     Protocol::Goodbye => behaviour.goodbye.send_request(&peer, request),
                     Protocol::Ping => behaviour.ping.send_request(&peer, request),
-                    Protocol::MetaData => behaviour.metadata.send_request(&peer, request),
+                    Protocol::MetaData | Protocol::MetaDataV4 => {
+                        behaviour.metadata.send_request(&peer, request)
+                    }
                     Protocol::BlocksByRange => {
                         behaviour.blocks_by_range.send_request(&peer, request)
                     }

@@ -165,6 +165,26 @@ crate = "zk-alloc"
 expression = "Apache-2.0"
 license-files = []
 
+# The beacon chain's leanXMSS and VRF tree come from a later leanVM revision (`Cargo.toml`,
+# `lean_xmss`), whose repository is dual-licensed — LICENSE-MIT and LICENSE-APACHE at its
+# root — and whose workspace members again declare nothing. Same reasoning as above, the
+# repository's own terms.
+
+[[licenses.clarify]]
+crate = "keccak256"
+expression = "MIT OR Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "lean_vrf"
+expression = "MIT OR Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "lean_xmss"
+expression = "MIT OR Apache-2.0"
+license-files = []
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

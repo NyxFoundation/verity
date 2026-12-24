@@ -4,8 +4,10 @@
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::{SszBitvector, SszList};
 
+use super::layout::{izar_form, layout, signed};
 use super::misc::Epoch;
 use super::preset::PTC_SIZE;
+use super::xmss::{XmssPubkey, XmssSignature};
 use super::{BlsPubkey, BlsSignature, BuilderIndex, ExecutionAddress, Gwei};
 use crate::primitives::{Bytes32, Slot, ValidatorIndex};
 
@@ -19,6 +21,21 @@ pub struct Builder {
     pub deposit_epoch: Epoch,
     pub withdrawable_epoch: Epoch,
 }
+
+// [Modified in Izar:EIP8530] `pubkey: XMSSPubkey`. An Izar state lists its builders as
+// `Izar<Builder>`.
+layout! {
+    IzarBuilder of Builder {
+        pubkey: XmssPubkey,
+        version: u8,
+        execution_address: ExecutionAddress,
+        balance: Gwei,
+        deposit_epoch: Epoch,
+        withdrawable_epoch: Epoch,
+    }
+    absent {}
+}
+izar_form!(Builder: IzarBuilder);
 
 /// A payment owed by a builder, queued for the withdrawal sweep.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
@@ -71,13 +88,24 @@ pub struct PayloadAttestation {
     pub signature: BlsSignature,
 }
 
-/// One member's vote — the `payload_attestation_message` gossip payload.
-#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+/// One member's vote — the `payload_attestation_message` gossip payload. Signed with BLS,
+/// or from Izar on with leanXMSS.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PayloadAttestationMessage {
     pub validator_index: ValidatorIndex,
     pub data: PayloadAttestationData,
     pub signature: BlsSignature,
+    pub xmss_signature: Option<XmssSignature>,
 }
+
+signed!(
+    PayloadAttestationMessage {
+        validator_index: ValidatorIndex,
+        data: PayloadAttestationData,
+    },
+    GloasPayloadAttestationMessage,
+    IzarPayloadAttestationMessage
+);
 
 /// A payload attestation with its participants named by index.
 #[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]

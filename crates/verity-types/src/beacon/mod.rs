@@ -39,6 +39,8 @@ pub mod misc;
 pub mod operations;
 pub mod preset;
 pub mod state;
+pub mod vrf;
+pub mod xmss;
 
 pub use block::{
     Attestations, AttesterSlashings, BeaconBlock, BeaconBlockBody, BlsToExecutionChanges, Deposits,
@@ -57,17 +59,20 @@ pub use execution::{
     BlobKzgCommitments, BuilderDepositRequests, BuilderExitRequests, BuilderPqRegistrationRequest,
     BuilderPqRegistrationRequests, ConsolidationRequest, ConsolidationRequests, DepositRequest,
     ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, Transactions,
-    ValidatorPqRegistrationRequest, ValidatorPqRegistrationRequests, Withdrawal, WithdrawalRequest,
-    WithdrawalRequests, Withdrawals,
+    SetSweepThresholdRequest, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    SweepThresholdRequests, Transactions, ValidatorPqRegistrationRequest,
+    ValidatorPqRegistrationRequests, VoluntaryExitRequest, VoluntaryExitRequests, Withdrawal,
+    WithdrawalRequest, WithdrawalRequests, Withdrawals,
 };
 pub use fork::{BlobParameters, ForkData, compute_fork_data_root, compute_fork_digest};
+pub use layout::Izar;
 pub use limit::Limited;
 pub use misc::{
-    BeaconBlockHeader, Checkpoint, ContributionAndProof, Epoch, Eth1Data, Fork, HistoricalSummary,
-    PendingConsolidation, PendingDeposit, PendingPartialWithdrawal, SignedBeaconBlockHeader,
-    SignedContributionAndProof, SyncAggregate, SyncAggregatorSelectionData, SyncCommittee,
-    SyncCommitteeContribution, SyncCommitteeMessage, Validator,
+    AttestingSet, AttestingSetIndices, AttestingSets, BeaconBlockHeader, Checkpoint,
+    ContributionAndProof, Epoch, Eth1Data, Fork, HistoricalSummary, PendingConsolidation,
+    PendingDeposit, PendingPartialWithdrawal, SignedBeaconBlockHeader, SignedContributionAndProof,
+    SyncAggregate, SyncAggregatorSelectionData, SyncCommittee, SyncCommitteeContribution,
+    SyncCommitteeMessage, Validator,
 };
 pub use operations::{
     AggregateAndProof, AggregationBits, Attestation, AttestationData, AttesterSlashing,
@@ -76,6 +81,8 @@ pub use operations::{
     SingleAttestation, VoluntaryExit,
 };
 pub use state::{BeaconState, BuilderPqRegistration, ValidatorPqRegistration};
+pub use vrf::{VrfProof, VrfRoot};
+pub use xmss::{XmssPubkey, XmssSignature, XmssSignatures};
 
 /// A BLS12-381 public key, compressed.
 pub type BlsPubkey = [u8; 48];

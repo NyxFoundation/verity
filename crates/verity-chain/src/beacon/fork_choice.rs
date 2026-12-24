@@ -41,7 +41,7 @@ use std::collections::{HashMap, HashSet};
 use verity_types::beacon::{
     Attestation, AttestationData, AttesterSlashing, BeaconState, Checkpoint,
     ExecutionPayloadEnvelope, ExecutionRequests, PayloadAttestationData, SignedBeaconBlock,
-    SignedExecutionPayloadEnvelope,
+    SignedExecutionPayloadEnvelope, XmssSignature,
 };
 use verity_types::{Bytes32, Slot, ZERO_HASH};
 
@@ -50,7 +50,7 @@ use super::block::{
     verify_execution_payload_envelope,
 };
 use super::epoch::process_justification_and_finalization;
-use super::helpers::{self, Committees, PTC_SIZE, SLOTS_PER_EPOCH, at};
+use super::helpers::{self, Committees, SLOTS_PER_EPOCH, at};
 use super::{Bls, ChainConfig, Invalid, ensure, process_slots, state_transition};
 
 /// `on_block`: the parent is not in the store. A node that sees this fetches the gap.
@@ -68,8 +68,9 @@ pub const PAYLOAD_INVALID: Invalid = Invalid("the execution engine rejected the 
 const PROPOSER_SCORE_BOOST: u64 = 40;
 /// `REORG_HEAD_WEIGHT_THRESHOLD`, likewise.
 const REORG_HEAD_WEIGHT_THRESHOLD: u64 = 20;
-/// `PAYLOAD_TIMELY_THRESHOLD` and `DATA_AVAILABILITY_TIMELY_THRESHOLD`: half the PTC.
-const PTC_THRESHOLD: usize = 256;
+/// `PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR`, and the data availability one: more than this
+/// fraction of the PTC decides.
+const PTC_THRESHOLD_DENOMINATOR: usize = 2;
 /// `ATTESTATION_DUE_BPS_GLOAS`, in basis points of a slot.
 pub const ATTESTATION_DUE_BPS: u64 = 2500;
 /// `PAYLOAD_DUE_BPS`.
@@ -124,6 +125,19 @@ pub enum PayloadStatus {
     Pending = 2,
 }
 
+/// `get_fork_choice_indices` (`[New in Izar:EIP8558]`): the core whose latest messages
+/// fork choice counts, `None` before Izar. Read from the justified block's state, as the
+/// weights are: the core of the justified epoch when that state already holds it, else of
+/// the state's own.
+fn fork_choice_indices(state: &BeaconState, justified_epoch: u64) -> Option<HashSet<u64>> {
+    if !state.is_izar() {
+        return None;
+    }
+    let set = helpers::attesting_set(state, justified_epoch)
+        .or_else(|| helpers::attesting_set(state, helpers::current_epoch(state)))?;
+    Some(set.core.iter().map(|index| index.0).collect())
+}
+
 /// `ForkChoiceNode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Node {
@@ -148,7 +162,8 @@ enum Payload {
     Trusted,
     /// Verified, with the requests the next block must repeat when it builds on it.
     Verified {
-        requests: ExecutionRequests,
+        /// Boxed: Izar's two lists made the requests the bulk of an entry.
+        requests: Box<ExecutionRequests>,
         /// The envelope arrived before `PAYLOAD_DUE_BPS` of its own slot.
         timely: bool,
         /// The engine did not judge it.
@@ -254,7 +269,7 @@ impl Store {
             payload: Payload::Trusted,
             timeliness: [true, true],
             unrealized_justified: checkpoint,
-            ptc_votes: vec![None; at(PTC_SIZE)],
+            ptc_votes: vec![None; helpers::ptc_size(&anchor_state)],
             state: anchor_state,
         };
         Self {
@@ -678,11 +693,11 @@ impl Store {
                 proposer_index: block.proposer_index.0,
                 block_hash: bid.block_hash,
                 parent_block_hash: bid.parent_block_hash,
+                ptc_votes: vec![None; helpers::ptc_size(&state)],
                 state,
                 payload: Payload::Unseen,
                 timeliness,
                 unrealized_justified,
-                ptc_votes: vec![None; at(PTC_SIZE)],
             },
         );
         self.notify_ptc_messages(signed_block, root);
@@ -776,6 +791,7 @@ impl Store {
         validator_index: u64,
         data: &PayloadAttestationData,
         signature: &[u8; 96],
+        xmss_signature: Option<&XmssSignature>,
     ) -> Result<(), Invalid> {
         let entry = self
             .blocks
@@ -797,7 +813,15 @@ impl Store {
             helpers::epoch_at(data.slot),
         );
         ensure!(
-            bls.verify(&pubkey, &helpers::signing_root(data, domain), signature),
+            helpers::is_valid_signature(
+                bls,
+                &entry.state,
+                &pubkey,
+                data,
+                domain,
+                signature,
+                xmss_signature,
+            ),
             "the payload attestation's signature is invalid"
         );
         self.record_ptc_vote(validator_index, data)
@@ -831,7 +855,8 @@ impl Store {
                     state,
                     &indices,
                     &attestation.data,
-                    &attestation.signature
+                    &attestation.signature,
+                    attestation.xmss_signatures.as_ref(),
                 ),
                 "a slashing's attestation is not valid"
             );
@@ -1015,7 +1040,14 @@ impl Store {
         let committees = Committees::new(state, data.target.epoch);
         let attesters = attesting_indices(&committees, attestation)?;
         ensure!(
-            is_valid_indexed_attestation(bls, state, &attesters, data, &attestation.signature),
+            is_valid_indexed_attestation(
+                bls,
+                state,
+                &attesters,
+                data,
+                &attestation.signature,
+                attestation.xmss_signatures.as_ref(),
+            ),
             "the attestation's signature is invalid"
         );
         let message = LatestMessage {
@@ -1082,7 +1114,7 @@ impl Store {
             PayloadVerdict::Invalid => return Err(PAYLOAD_INVALID),
         };
         entry.payload = Payload::Verified {
-            requests: envelope.execution_requests.clone(),
+            requests: Box::new(envelope.execution_requests.clone()),
             timely,
             optimistic,
         };
@@ -1182,7 +1214,13 @@ impl Store {
     /// `payload_timeliness` (`data_availability == false`) and `payload_data_availability`
     /// (`true`): whether more than half the PTC voted `expected`. A payload not verified
     /// here is neither timely nor available, whatever the PTC says.
-    fn ptc_view(&self, root: &Bytes32, data_availability: bool, expected: bool) -> bool {
+    fn ptc_view(
+        &self,
+        root: &Bytes32,
+        data_availability: bool,
+        expected: bool,
+        margin: bool,
+    ) -> bool {
         let Some(entry) = self.blocks.get(root) else {
             return !expected;
         };
@@ -1201,7 +1239,20 @@ impl Store {
                 }) == expected
             })
             .count();
-        matching > PTC_THRESHOLD
+        if matching <= entry.ptc_votes.len() / PTC_THRESHOLD_DENOMINATOR {
+            return false;
+        }
+        // [New in Izar:EIP8558] `has_payload_vote_margin`: blocks no longer carry PTC
+        // votes, so a member can equivocate; the view overrules a proposer only when
+        // the votes in favour exceed those against by more than the proposer boost's
+        // share of the committee.
+        if !(margin && entry.state.is_izar()) {
+            return true;
+        }
+        let against = entry.ptc_votes.iter().flatten().count() - matching;
+        matching > against
+            && (matching - against) as u64
+                > entry.ptc_votes.len() as u64 * PROPOSER_SCORE_BOOST / 100
     }
 
     /// `should_build_on_full`: whether the proposer of `slot` builds on `head` with its
@@ -1212,8 +1263,8 @@ impl Store {
             return head.payload_status == PayloadStatus::Full;
         }
         head.payload_status == PayloadStatus::Full
-            && !self.ptc_view(&head.root, false, false)
-            && !self.ptc_view(&head.root, true, false)
+            && !self.ptc_view(&head.root, false, false, false)
+            && !self.ptc_view(&head.root, true, false, false)
     }
 
     /// `should_extend_payload`.
@@ -1221,7 +1272,7 @@ impl Store {
         if !self.is_payload_verified(root) {
             return false;
         }
-        if self.ptc_view(root, false, true) && self.ptc_view(root, true, true) {
+        if self.ptc_view(root, false, true, true) && self.ptc_view(root, true, true, true) {
             return true;
         }
         let Some(boosted) = self.blocks.get(&self.proposer_boost_root) else {
@@ -1295,6 +1346,10 @@ impl Store {
             weight += (0..committees.per_slot)
                 .flat_map(|index| committees.committee(parent.slot, index))
                 .filter(|index| self.equivocating.contains(index))
+                .filter(|index| {
+                    fork_choice_indices(&justified.state, self.justified.epoch)
+                        .is_none_or(|core| core.contains(index))
+                })
                 .filter_map(|index| justified.state.validators.get(at(*index)))
                 .map(|validator| validator.effective_balance)
                 .sum::<u64>();
@@ -1416,8 +1471,15 @@ impl Store {
             let state = &justified.state;
             let epoch = helpers::current_epoch(state);
             let mut total = 0u64;
+            // [Modified in Izar:EIP8558] `get_fork_choice_indices`: fork choice counts the
+            // latest messages of the core only.
+            let core = fork_choice_indices(state, self.justified.epoch);
             for (index, validator) in state.validators.iter().enumerate() {
-                if !helpers::is_active(validator, epoch) {
+                let votes = match &core {
+                    Some(core) => core.contains(&(index as u64)),
+                    None => helpers::is_active(validator, epoch),
+                };
+                if !votes {
                     continue;
                 }
                 // `calculate_committee_fraction` and `get_attestation_score` both leave
@@ -1500,6 +1562,10 @@ pub(crate) mod tests {
             aggregate_pubkey: [0u8; 48],
         };
         let validator = Validator {
+            version: 0,
+            vrf_root: [0u8; 40],
+            execution_address: [0u8; 20],
+            max_effective_balance: 0,
             pubkey: [0u8; 48],
             withdrawal_credentials: [0u8; 32],
             effective_balance: 32_000_000_000,
@@ -1510,6 +1576,8 @@ pub(crate) mod tests {
             withdrawable_epoch: u64::MAX,
         };
         BeaconState {
+            attesting_sets: None,
+            core_entry_balance: None,
             validator_pq_registrations: None,
             builder_pq_registrations: None,
             genesis_time: 0,
@@ -1597,7 +1665,7 @@ pub(crate) mod tests {
                 state,
                 payload: if payload {
                     Payload::Verified {
-                        requests: requests(),
+                        requests: Box::new(requests()),
                         timely: true,
                         optimistic: false,
                     }
@@ -1606,13 +1674,15 @@ pub(crate) mod tests {
                 },
                 timeliness: [false, false],
                 unrealized_justified: Checkpoint::default(),
-                ptc_votes: vec![None; at(PTC_SIZE)],
+                ptc_votes: vec![None; at(helpers::PTC_SIZE)],
             },
         );
     }
 
     fn requests() -> ExecutionRequests {
         ExecutionRequests {
+            sweep_thresholds: None,
+            voluntary_exits: None,
             validator_pq_registrations: None,
             builder_pq_registrations: None,
             deposits: ProgressiveList::new(),
@@ -1759,12 +1829,14 @@ pub(crate) mod tests {
         let mut bid = state(0).latest_execution_payload_bid;
         bid.parent_block_hash = parent_hash;
         SignedBeaconBlock {
+            xmss_signature: None,
             message: BeaconBlock {
                 slot: Slot(slot),
                 proposer_index: ValidatorIndex(0),
                 parent_root: parent,
                 state_root: [0u8; 32],
                 body: BeaconBlockBody {
+                    vrf_reveal: None,
                     randao_reveal: [0u8; 96],
                     eth1_data: Eth1Data::default(),
                     graffiti: [0u8; 32],
@@ -1779,6 +1851,7 @@ pub(crate) mod tests {
                     },
                     bls_to_execution_changes: Default::default(),
                     signed_execution_payload_bid: SignedExecutionPayloadBid {
+                        xmss_signature: None,
                         message: bid,
                         signature: [0u8; 96],
                     },
@@ -1794,6 +1867,14 @@ pub(crate) mod tests {
     struct NoBls;
 
     impl Bls for NoBls {
+        fn xmss_verify(
+            &self,
+            _: &verity_types::beacon::XmssPubkey,
+            _: &[u8; 40],
+            _: &verity_types::beacon::XmssSignature,
+        ) -> bool {
+            false
+        }
         fn verify(&self, _: &[u8; 48], _: &[u8; 32], _: &[u8; 96]) -> bool {
             false
         }
@@ -1877,8 +1958,11 @@ pub(crate) mod tests {
         ));
 
         let votes = |present: bool, available: bool| {
-            let mut votes = vec![None; at(PTC_SIZE)];
-            for vote in votes.iter_mut().take(PTC_THRESHOLD + 1) {
+            let mut votes = vec![None; at(helpers::PTC_SIZE)];
+            for vote in votes
+                .iter_mut()
+                .take(at(helpers::PTC_SIZE) / PTC_THRESHOLD_DENOMINATOR + 1)
+            {
                 *vote = Some((present, available));
             }
             votes

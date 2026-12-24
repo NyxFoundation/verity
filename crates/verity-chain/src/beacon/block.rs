@@ -11,13 +11,14 @@ use verity_types::beacon::{
     BeaconBlockHeader, BeaconState, Builder, BuilderDepositRequest, BuilderExitRequest,
     BuilderPendingPayment, BuilderPendingWithdrawal, ConsolidationRequest, DepositRequest,
     ExecutionRequests, IndexedAttestation, PayloadAttestation, PendingConsolidation,
-    PendingDeposit, PendingPartialWithdrawal, ProposerSlashing, SignedBlsToExecutionChange,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedVoluntaryExit, SyncAggregate,
-    Withdrawal, WithdrawalRequest,
+    PendingDeposit, PendingPartialWithdrawal, ProposerSlashing, SetSweepThresholdRequest,
+    SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    SignedVoluntaryExit, SyncAggregate, VoluntaryExitRequest, Withdrawal, WithdrawalRequest,
+    XmssSignature, XmssSignatures, xmss,
 };
 use verity_types::{Slot, ValidatorIndex, ZERO_HASH};
 
-use super::epoch::is_valid_deposit_signature;
+use super::epoch::{compute_deposit_pubkey, is_valid_deposit_signature};
 use super::helpers::{
     self, BUILDER_INDEX_FLAG, BUILDER_INDEX_SELF_BUILD, Committees, EFFECTIVE_BALANCE_INCREMENT,
     Edit, FAR_FUTURE_EPOCH, MAX_WITHDRAWALS_PER_PAYLOAD, MIN_ACTIVATION_BALANCE, PROPOSER_WEIGHT,
@@ -39,7 +40,7 @@ pub fn process_block(
     // A block is of the fork its slot is in. The containers tell the two apart by
     // themselves, so this is also what keeps a Gloas-shaped body out of a Heze state.
     ensure!(
-        block.body.is_heze() == state.is_heze(),
+        block.body.is_heze() == state.is_heze() && block.body.is_izar() == state.is_izar(),
         "the block is not of its slot's fork"
     );
     let parent_slot = state.latest_block_header.slot;
@@ -53,6 +54,10 @@ pub fn process_block(
         process_eth1_data(state, &block.body)?;
     }
     process_operations(config, bls, state, &block.body, parent_slot)?;
+    // [Modified in Izar:EIP8390] `process_sync_aggregate` is removed.
+    if state.is_izar() {
+        return Ok(());
+    }
     process_sync_aggregate(bls, state, &block.body.sync_aggregate)
 }
 
@@ -70,8 +75,12 @@ pub fn process_parent_execution_payload(
     let requests = &block.body.parent_execution_requests;
     if bid.parent_block_hash != state.latest_execution_payload_bid.block_hash {
         // The parent was EMPTY: no execution requests are expected.
+        let mut empty = ExecutionRequests::empty(requests.is_heze());
+        if requests.is_izar() {
+            empty = empty.into_izar();
+        }
         ensure!(
-            *requests == ExecutionRequests::empty(requests.is_heze()),
+            *requests == empty,
             "execution requests accompany an empty parent payload"
         );
         return Ok(());
@@ -79,16 +88,25 @@ pub fn process_parent_execution_payload(
     // [New in Heze:EIP8483] A full parent from before the fork: its bid committed to
     // the Gloas container, which holds no registration request.
     let parent_bid = &state.latest_execution_payload_bid;
-    let requests_root =
-        if requests.is_heze() && helpers::epoch_at(parent_bid.slot) < config.heze_fork_epoch {
-            ensure!(
-                *requests == requests.as_gloas().into_heze(),
-                "registration requests accompany a parent payload from before Heze"
-            );
-            helpers::root(&requests.as_gloas())
-        } else {
-            helpers::root(requests)
-        };
+    let requests_root = if requests.is_izar()
+        && helpers::epoch_at(parent_bid.slot) < config.izar_fork_epoch
+    {
+        // [Modified in Izar:EIP8530] A full parent from before Izar: its bid committed
+        // to the Heze container (`compute_pre_fork_execution_requests_root`).
+        ensure!(
+            *requests == requests.as_heze().into_izar(),
+            "exit or sweep threshold requests accompany a parent payload from before Izar"
+        );
+        helpers::root(&requests.as_heze())
+    } else if requests.is_heze() && helpers::epoch_at(parent_bid.slot) < config.heze_fork_epoch {
+        ensure!(
+            *requests == requests.as_gloas().into_heze(),
+            "registration requests accompany a parent payload from before Heze"
+        );
+        helpers::root(&requests.as_gloas())
+    } else {
+        helpers::root(requests)
+    };
     // The parent was FULL: the requests must be the ones its bid committed to.
     ensure!(
         requests_root == parent_bid.execution_requests_root,
@@ -138,12 +156,23 @@ fn apply_parent_execution_payload(
     for request in &requests.builder_exits {
         process_builder_exit_request(config, state, request)?;
     }
-    // [New in Heze:EIP8483]
-    for request in requests.validator_pq_registrations.iter().flatten() {
-        process_validator_pq_registration_request(state, request);
+    // [New in Heze:EIP8483] [Modified in Izar:EIP8530] The registration requests are
+    // kept in the container and no longer processed.
+    if !state.is_izar() {
+        for request in requests.validator_pq_registrations.iter().flatten() {
+            process_validator_pq_registration_request(state, request);
+        }
+        for request in requests.builder_pq_registrations.iter().flatten() {
+            process_builder_pq_registration_request(state, request);
+        }
     }
-    for request in requests.builder_pq_registrations.iter().flatten() {
-        process_builder_pq_registration_request(state, request);
+    // [New in Izar:EIP8531]
+    for request in requests.voluntary_exits.iter().flatten() {
+        process_voluntary_exit_request(config, state, request)?;
+    }
+    // [New in Izar:EIP8148]
+    for request in requests.sweep_thresholds.iter().flatten() {
+        process_set_sweep_threshold_request(state, request);
     }
 
     let _ = state
@@ -155,6 +184,11 @@ fn apply_parent_execution_payload(
 
 /// `process_deposit_request` (Fulu form).
 pub fn process_deposit_request(state: &mut BeaconState, request: &DepositRequest) {
+    // [New in Izar:EIP8530] A request naming a BLS public key is ignored, and its amount
+    // is not credited.
+    if state.is_izar() && xmss::is_legacy_pubkey(&request.pubkey) {
+        return;
+    }
     state.pending_deposits.push(PendingDeposit {
         pubkey: request.pubkey,
         withdrawal_credentials: request.withdrawal_credentials,
@@ -175,6 +209,30 @@ fn settle_builder_payment(state: &mut BeaconState, payment_index: usize) {
         .edit(|payments| payments[payment_index] = BuilderPendingPayment::default());
 }
 
+/// Whether `address` is where `validator` withdraws to: its execution withdrawal
+/// credential, and in Izar its execution address (`[Modified in Izar]`).
+fn is_withdrawal_address(
+    izar: bool,
+    validator: &verity_types::beacon::Validator,
+    address: &[u8; 20],
+) -> bool {
+    if izar {
+        validator.execution_address == *address
+    } else {
+        helpers::has_execution_credential(validator)
+            && helpers::credential_address(&validator.withdrawal_credentials) == *address
+    }
+}
+
+/// The address `validator`'s withdrawals are paid to.
+fn withdrawal_address(izar: bool, validator: &verity_types::beacon::Validator) -> [u8; 20] {
+    if izar {
+        validator.execution_address
+    } else {
+        helpers::credential_address(&validator.withdrawal_credentials)
+    }
+}
+
 /// `process_withdrawal_request`: one step of the transition, public so that the consensus-spec
 /// vectors can run it alone.
 pub fn process_withdrawal_request(
@@ -182,6 +240,11 @@ pub fn process_withdrawal_request(
     state: &mut BeaconState,
     request: &WithdrawalRequest,
 ) -> Result<(), Invalid> {
+    // [New in Izar:EIP8530]
+    let izar = state.is_izar();
+    if izar && xmss::is_legacy_pubkey(&request.validator_pubkey) {
+        return Ok(());
+    }
     let amount = request.amount;
     let is_full_exit = amount == 0;
     if state.pending_partial_withdrawals.len() == helpers::PENDING_PARTIAL_WITHDRAWALS_LIMIT
@@ -194,8 +257,7 @@ pub fn process_withdrawal_request(
     };
     let validator = helpers::validator(state, index)?;
     let current_epoch = helpers::current_epoch(state);
-    if !(helpers::has_execution_credential(validator)
-        && helpers::credential_address(&validator.withdrawal_credentials) == request.source_address)
+    if !is_withdrawal_address(izar, validator, &request.source_address)
         || !helpers::is_active(validator, current_epoch)
         || validator.exit_epoch != FAR_FUTURE_EPOCH
         || current_epoch < validator.activation_epoch + config.shard_committee_period
@@ -212,7 +274,8 @@ pub fn process_withdrawal_request(
     }
 
     let balance = state.balances[at(index)];
-    if helpers::has_compounding_credential(validator)
+    // [Modified in Izar] No credential to be a compounding one.
+    if (izar || helpers::has_compounding_credential(validator))
         && validator.effective_balance >= MIN_ACTIVATION_BALANCE
         && balance > MIN_ACTIVATION_BALANCE + pending
     {
@@ -237,6 +300,16 @@ pub fn process_consolidation_request(
     request: &ConsolidationRequest,
 ) -> Result<(), Invalid> {
     let current_epoch = helpers::current_epoch(state);
+    // [New in Izar:EIP8530] A legacy key names no validator, and with no withdrawal
+    // credentials a request whose source and target are equal switches nothing.
+    let izar = state.is_izar();
+    if izar
+        && (xmss::is_legacy_pubkey(&request.source_pubkey)
+            || xmss::is_legacy_pubkey(&request.target_pubkey)
+            || request.source_pubkey == request.target_pubkey)
+    {
+        return Ok(());
+    }
     let source_index = helpers::validator_index(state, &request.source_pubkey);
 
     // `is_valid_switch_to_compounding_request`.
@@ -272,9 +345,15 @@ pub fn process_consolidation_request(
     };
     let source = helpers::validator(state, source_index)?;
     let target = helpers::validator(state, target_index)?;
-    if !(helpers::has_execution_credential(source)
-        && helpers::credential_address(&source.withdrawal_credentials) == request.source_address)
-        || !helpers::has_compounding_credential(target)
+    // [New in Izar] A consolidation that would leave its target more than an increment
+    // above its maximum effective balance is ignored: the sweep would withdraw the excess
+    // at once.
+    let overfills = izar
+        && state.balances[at(source_index)].saturating_add(state.balances[at(target_index)])
+            > target.max_effective_balance + EFFECTIVE_BALANCE_INCREMENT;
+    if !is_withdrawal_address(izar, source, &request.source_address)
+        || !(izar || helpers::has_compounding_credential(target))
+        || overfills
         || !helpers::is_active(source, current_epoch)
         || !helpers::is_active(target, current_epoch)
         || source.exit_epoch != FAR_FUTURE_EPOCH
@@ -322,7 +401,21 @@ pub fn process_builder_deposit_request(
         return Ok(());
     }
     let current_epoch = helpers::current_epoch(state);
-    if let Some(index) = builder_index(state, &request.pubkey) {
+    // [New in Izar:EIP8530]
+    let izar = state.is_izar();
+    let legacy = izar && xmss::is_legacy_pubkey(&request.pubkey);
+    let pubkey = if izar {
+        compute_deposit_pubkey(&request.pubkey, &request.withdrawal_credentials)
+    } else {
+        request.pubkey
+    };
+    let address = helpers::credential_address(&request.withdrawal_credentials);
+    if let Some(index) = builder_index(state, &pubkey) {
+        // [New in Izar:EIP8530] A legacy deposit tops up only a builder with its own
+        // address.
+        if legacy && state.builders[index].execution_address != address {
+            return Ok(());
+        }
         return state.builders.edit(|builders| {
             let builder = &mut builders[index];
             // An exited and swept builder that is topped up waits out the delay again.
@@ -337,25 +430,34 @@ pub fn process_builder_deposit_request(
             Ok(())
         });
     }
-    if !is_valid_deposit_signature(
-        config,
-        bls,
-        helpers::DOMAIN_BUILDER_DEPOSIT,
-        &request.pubkey,
-        &request.withdrawal_credentials,
-        request.amount,
-        &request.signature,
-    ) {
+    // [Modified in Izar:EIP8530] A deposit carries no signature to verify.
+    if !izar
+        && !is_valid_deposit_signature(
+            config,
+            bls,
+            helpers::DOMAIN_BUILDER_DEPOSIT,
+            &request.pubkey,
+            &request.withdrawal_credentials,
+            request.amount,
+            &request.signature,
+        )
+    {
         return Ok(());
     }
     // `add_builder_to_registry`: reuse the first exited and swept slot, else append.
     let builder = Builder {
-        pubkey: request.pubkey,
+        pubkey,
         version: helpers::PAYLOAD_BUILDER_VERSION,
-        execution_address: helpers::credential_address(&request.withdrawal_credentials),
+        execution_address: address,
         balance: request.amount,
         deposit_epoch: current_epoch,
-        withdrawable_epoch: FAR_FUTURE_EPOCH,
+        // [New in Izar:EIP8530] The builder of a legacy deposit is exited at once
+        // (`initiate_builder_exit`).
+        withdrawable_epoch: if legacy {
+            current_epoch + config.min_builder_withdrawability_delay
+        } else {
+            FAR_FUTURE_EPOCH
+        },
     };
     state.builders.edit(|builders| {
         let reusable = builders.iter().position(|existing| {
@@ -376,6 +478,10 @@ pub fn process_builder_exit_request(
     state: &mut BeaconState,
     request: &BuilderExitRequest,
 ) -> Result<(), Invalid> {
+    // [New in Izar:EIP8530]
+    if state.is_izar() && xmss::is_legacy_pubkey(&request.pubkey) {
+        return Ok(());
+    }
     let Some(index) = builder_index(state, &request.pubkey) else {
         return Ok(());
     };
@@ -394,6 +500,58 @@ pub fn process_builder_exit_request(
     // [New in Heze:EIP8483]
     remove_builder_pq_registration(state, &request.pubkey);
     Ok(())
+}
+
+/// `process_voluntary_exit_request` (`[New in Izar:EIP8531]`): initiates the exit of the
+/// validator with the request's key, if it can exit. One step of the transition, public
+/// so that the consensus-spec vectors can run it alone.
+pub fn process_voluntary_exit_request(
+    config: &ChainConfig,
+    state: &mut BeaconState,
+    request: &VoluntaryExitRequest,
+) -> Result<(), Invalid> {
+    let Some(index) = helpers::validator_index(state, &xmss::deposit_pubkey(&request.pubkey))
+    else {
+        return Ok(());
+    };
+    let validator = helpers::validator(state, index)?;
+    let current_epoch = helpers::current_epoch(state);
+    if !helpers::is_active(validator, current_epoch)
+        || validator.exit_epoch != FAR_FUTURE_EPOCH
+        || current_epoch < validator.activation_epoch + config.shard_committee_period
+        || helpers::pending_balance_to_withdraw(state, index) != 0
+    {
+        return Ok(());
+    }
+    helpers::initiate_validator_exit(config, state, index)
+}
+
+/// `process_set_sweep_threshold_request` (`[New in Izar:EIP8148]`). A threshold below the
+/// validator's balance is refused: it would withdraw at once what the partial withdrawal
+/// queue exists to delay. Public so that the consensus-spec vectors can run it alone.
+pub fn process_set_sweep_threshold_request(
+    state: &mut BeaconState,
+    request: &SetSweepThresholdRequest,
+) {
+    let Some(index) =
+        helpers::validator_index(state, &xmss::deposit_pubkey(&request.validator_pubkey))
+    else {
+        return;
+    };
+    let validator = &state.validators[at(index)];
+    let threshold = request.threshold;
+    if validator.execution_address != request.source_address
+        || validator.exit_epoch != FAR_FUTURE_EPOCH
+        || validator.max_effective_balance == threshold
+        || threshold < state.balances[at(index)]
+        || !threshold.is_multiple_of(EFFECTIVE_BALANCE_INCREMENT)
+        || !(MIN_ACTIVATION_BALANCE..=helpers::MAX_EFFECTIVE_BALANCE_IZAR).contains(&threshold)
+    {
+        return;
+    }
+    state
+        .validators
+        .edit(|validators| validators[at(index)].max_effective_balance = threshold);
 }
 
 // --- Header, randao, eth1 ------------------------------------------------------------------
@@ -431,13 +589,57 @@ pub fn process_block_header(state: &mut BeaconState, block: &BeaconBlock) -> Res
     Ok(())
 }
 
-fn process_randao(
+/// `is_valid_vrf_proof` (`[New in Izar:EIP8530]`): whether `proof` reveals the secret the
+/// leaf at index `slot` of the tree under `vrf_root` commits to.
+#[must_use]
+pub fn is_valid_vrf_proof(
+    vrf_root: &verity_types::beacon::VrfRoot,
+    slot: Slot,
+    proof: &verity_types::beacon::VrfProof,
+) -> bool {
+    // `compute_vrf_leaf`.
+    let mut value =
+        helpers::shake256(&[helpers::VRF_LEAF_DOMAIN, &proof[0], &slot.0.to_le_bytes()]);
+    for (height, sibling) in proof.iter().skip(1).enumerate() {
+        value = if (slot.0 >> height) & 1 == 1 {
+            helpers::shake256(&[sibling, &value])
+        } else {
+            helpers::shake256(&[&value, sibling])
+        };
+    }
+    value == *vrf_root
+}
+
+/// `process_randao`: one step of the transition, public so that the consensus-spec
+/// vectors can run it alone.
+pub fn process_randao(
     bls: &impl Bls,
     state: &mut BeaconState,
     body: &BeaconBlockBody,
 ) -> Result<(), Invalid> {
     let epoch = helpers::current_epoch(state);
     let proposer = helpers::validator(state, helpers::beacon_proposer_index(state))?;
+    if state.is_izar() {
+        // [Modified in Izar:EIP8530] The reveal is the proposer's VRF proof for the slot,
+        // and the secret it reveals is mixed in.
+        let reveal = body
+            .vrf_reveal
+            .as_ref()
+            .ok_or(Invalid("the RANDAO reveal is invalid"))?;
+        ensure!(
+            is_valid_vrf_proof(&proposer.vrf_root, state.slot, reveal),
+            "the RANDAO reveal is invalid"
+        );
+        let mix = helpers::sha256(&[
+            &helpers::randao_mix(state, epoch),
+            &reveal[0],
+            &[helpers::DOMAIN_RANDAO, 0, 0, 0],
+        ]);
+        state.randao_mixes.edit(|mixes| {
+            mixes[at(epoch % helpers::EPOCHS_PER_HISTORICAL_VECTOR)] = mix;
+        });
+        return Ok(());
+    }
     let domain = helpers::domain(state, helpers::DOMAIN_RANDAO, epoch);
     ensure!(
         bls.verify(
@@ -497,6 +699,7 @@ fn withdrawn(withdrawals: &[Withdrawal], validator_index: u64) -> u64 {
 /// the validators sweep.
 fn expected_withdrawals(state: &BeaconState) -> Result<ExpectedWithdrawals, Invalid> {
     let epoch = helpers::current_epoch(state);
+    let izar = state.is_izar();
     let mut index = state.next_withdrawal_index;
     let mut withdrawals: Vec<Withdrawal> = Vec::new();
     let reserved_limit = MAX_WITHDRAWALS_PER_PAYLOAD - 1;
@@ -545,7 +748,7 @@ fn expected_withdrawals(state: &BeaconState) -> Result<ExpectedWithdrawals, Inva
             push(
                 &mut withdrawals,
                 validator_index,
-                helpers::credential_address(&validator.withdrawal_credentials),
+                withdrawal_address(izar, validator),
                 (balance - MIN_ACTIVATION_BALANCE).min(withdrawal.amount),
             );
         }
@@ -591,14 +794,18 @@ fn expected_withdrawals(state: &BeaconState) -> Result<ExpectedWithdrawals, Inva
         let balance = state.balances[at(validator_index)]
             .checked_sub(withdrawn(&withdrawals, validator_index))
             .ok_or(Invalid("withdrawals exceed a validator's balance"))?;
-        let address = helpers::credential_address(&validator.withdrawal_credentials);
-        let max_effective_balance = helpers::max_effective_balance(validator);
-        if helpers::has_execution_credential(validator)
-            && validator.withdrawable_epoch <= epoch
-            && balance > 0
-        {
+        let address = withdrawal_address(izar, validator);
+        let max_effective_balance = helpers::max_effective_balance(izar, validator);
+        // [Modified in Izar] A validator without an execution address is never
+        // withdrawable, as one with BLS withdrawal credentials was not.
+        let has_address = if izar {
+            address != [0; 20]
+        } else {
+            helpers::has_execution_credential(validator)
+        };
+        if has_address && validator.withdrawable_epoch <= epoch && balance > 0 {
             push(&mut withdrawals, validator_index, address, balance);
-        } else if helpers::has_execution_credential(validator)
+        } else if has_address
             && validator.effective_balance == max_effective_balance
             && balance > max_effective_balance
         {
@@ -714,10 +921,13 @@ pub fn process_execution_payload_bid(
 
     if builder_index == BUILDER_INDEX_SELF_BUILD {
         ensure!(amount == 0, "a self-built bid carries a value");
-        ensure!(
-            signed_bid.signature == helpers::G2_POINT_AT_INFINITY,
-            "a self-built bid carries a signature"
-        );
+        // [Modified in Izar:EIP8530] `XMSSSignature()` where the point at infinity was.
+        let unsigned = if state.is_izar() {
+            signed_bid.xmss_signature == Some(XmssSignature::default())
+        } else {
+            signed_bid.signature == helpers::G2_POINT_AT_INFINITY && !signed_bid.is_izar()
+        };
+        ensure!(unsigned, "a self-built bid carries a signature");
     } else {
         ensure!(
             helpers::is_active_builder(state, builder_index)?,
@@ -741,10 +951,14 @@ pub fn process_execution_payload_bid(
             helpers::current_epoch(state),
         );
         ensure!(
-            bls.verify(
+            helpers::is_valid_signature(
+                bls,
+                state,
                 &builder.pubkey,
-                &helpers::signing_root(bid, domain),
-                &signed_bid.signature
+                bid,
+                domain,
+                &signed_bid.signature,
+                signed_bid.xmss_signature.as_ref(),
             ),
             "the bid's signature is invalid"
         );
@@ -808,6 +1022,13 @@ fn process_operations(
     // of its list's type (`verity_types::beacon::limit`): a body that arrived was held
     // to it when it was decoded.
 
+    // [New in Izar:EIP8558]
+    if state.is_izar() {
+        ensure!(
+            has_valid_signature_counts(body),
+            "the block carries too many attestation signatures"
+        );
+    }
     for slashing in &body.proposer_slashings {
         process_proposer_slashing(config, bls, state, slashing)?;
     }
@@ -820,6 +1041,29 @@ fn process_operations(
     for attestation in &body.attestations {
         process_attestation(bls, state, attestation, parent_slot, &mut committees)?;
     }
+    // [New in Izar:EIP8558] The orbit's signatures are bounded, so that after missed
+    // slots the rest of a block is left to the core, whose votes justify.
+    if state.is_izar() {
+        let mut orbit_signatures = 0;
+        for attestation in &body.attestations {
+            let epoch = attestation.data.target.epoch;
+            let attesters =
+                attesting_indices(committees_of(&mut committees, state, epoch), attestation)?;
+            let set = helpers::attesting_set(state, epoch)
+                .ok_or(Invalid("the state holds no attesting set of the epoch"))?;
+            // The orbit is sorted by validator index.
+            orbit_signatures += attesters
+                .iter()
+                .filter(|index| set.orbit.binary_search(&ValidatorIndex(**index)).is_ok())
+                .count();
+        }
+        ensure!(
+            orbit_signatures <= helpers::MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
+            "the block carries too many signatures of the orbit"
+        );
+    }
+    // [Modified in Izar:EIP8530:EIP8531] An Izar body holds no voluntary exit, credential
+    // change or payload attestation: the three lists below are empty in one.
     for exit in &body.voluntary_exits {
         process_voluntary_exit(config, bls, state, exit)?;
     }
@@ -830,6 +1074,37 @@ fn process_operations(
         process_payload_attestation(bls, state, attestation)?;
     }
     Ok(())
+}
+
+/// `get_attester_slashing_signature_count` (`[New in Izar:EIP8558]`).
+fn attester_slashing_signature_count(body: &BeaconBlockBody) -> usize {
+    body.attester_slashings
+        .iter()
+        .map(|slashing| {
+            slashing.attestation_1.attesting_indices.len()
+                + slashing.attestation_2.attesting_indices.len()
+        })
+        .sum()
+}
+
+/// `has_valid_signature_counts` (`[New in Izar:EIP8558]`): whether `body` carries no more
+/// attestation signatures, and no more attester slashing signatures, than a block can.
+/// Block processing and the `beacon_block` topic both ask.
+#[must_use]
+pub fn has_valid_signature_counts(body: &BeaconBlockBody) -> bool {
+    let slashings = attester_slashing_signature_count(body);
+    let attestations: usize = body
+        .attestations
+        .iter()
+        .map(|attestation| {
+            let bits = &attestation.aggregation_bits;
+            (0..bits.len())
+                .filter(|position| bits.get(*position) == Some(true))
+                .count()
+        })
+        .sum();
+    attestations + slashings <= helpers::MAX_ATTESTATION_SIGNATURES_PER_BLOCK
+        && slashings <= helpers::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK
 }
 
 /// `process_proposer_slashing`: one step of the transition, public so that the consensus-spec
@@ -860,10 +1135,14 @@ pub fn process_proposer_slashing(
             helpers::epoch_at(signed.message.slot),
         );
         ensure!(
-            bls.verify(
+            helpers::is_valid_signature(
+                bls,
+                state,
                 &proposer.pubkey,
-                &helpers::signing_root(&signed.message, domain),
-                &signed.signature
+                &signed.message,
+                domain,
+                &signed.signature,
+                signed.xmss_signature.as_ref(),
             ),
             "a proposer slashing's header signature is invalid"
         );
@@ -871,13 +1150,15 @@ pub fn process_proposer_slashing(
     helpers::slash_validator(config, state, header_1.proposer_index.0)
 }
 
-/// `is_valid_indexed_attestation`.
+/// `is_valid_indexed_attestation`. In Izar `xmss_signatures` holds one signature for each
+/// index, in the same order (`[Modified in Izar:EIP8530:EIP8558]`).
 pub(super) fn is_valid_indexed_attestation(
     bls: &impl Bls,
     state: &BeaconState,
     indices: &[u64],
     data: &AttestationData,
     signature: &[u8; 96],
+    xmss_signatures: Option<&XmssSignatures>,
 ) -> bool {
     if indices.is_empty()
         || indices.len() as u64
@@ -899,7 +1180,22 @@ pub(super) fn is_valid_indexed_attestation(
         return false;
     };
     let domain = helpers::domain(state, helpers::DOMAIN_BEACON_ATTESTER, data.target.epoch);
-    bls.fast_aggregate_verify(&pubkeys, &helpers::signing_root(data, domain), signature)
+    match (state.is_izar(), xmss_signatures) {
+        (true, Some(signatures)) => {
+            let signing_root = helpers::xmss_signing_root(data, domain);
+            signatures.len() == pubkeys.len()
+                && pubkeys
+                    .iter()
+                    .zip(signatures.iter())
+                    .all(|(pubkey, signature)| {
+                        bls.xmss_verify(&xmss::xmss_pubkey(pubkey), &signing_root, signature)
+                    })
+        }
+        (false, None) => {
+            bls.fast_aggregate_verify(&pubkeys, &helpers::signing_root(data, domain), signature)
+        }
+        _ => false,
+    }
 }
 
 fn indexed(attestation: &IndexedAttestation) -> Vec<u64> {
@@ -934,13 +1230,15 @@ pub fn process_attester_slashing(
             state,
             &indices_1,
             data_1,
-            &slashing.attestation_1.signature
+            &slashing.attestation_1.signature,
+            slashing.attestation_1.xmss_signatures.as_ref(),
         ) && is_valid_indexed_attestation(
             bls,
             state,
             &indices_2,
             data_2,
-            &slashing.attestation_2.signature
+            &slashing.attestation_2.signature,
+            slashing.attestation_2.xmss_signatures.as_ref(),
         ),
         "an attester slashing's attestation is invalid"
     );
@@ -963,7 +1261,7 @@ pub fn process_attester_slashing(
 }
 
 /// The committees of `epoch`, computed on first use.
-fn committees_of<'a>(
+pub(super) fn committees_of<'a>(
     cache: &'a mut Vec<Committees>,
     state: &BeaconState,
     epoch: u64,
@@ -1095,7 +1393,14 @@ pub fn process_attestation(
     ];
 
     ensure!(
-        is_valid_indexed_attestation(bls, state, &attesters, data, &attestation.signature),
+        is_valid_indexed_attestation(
+            bls,
+            state,
+            &attesters,
+            data,
+            &attestation.signature,
+            attestation.xmss_signatures.as_ref(),
+        ),
         "the attestation's signature is invalid"
     );
 
@@ -1105,7 +1410,16 @@ pub fn process_attestation(
         at(data.slot.0 % SLOTS_PER_EPOCH)
     };
     let mut payment = state.builder_pending_payments[payment_index];
-    let per_increment = helpers::base_reward_per_increment(helpers::total_active_balance(state));
+    let per_increment = helpers::base_reward_per_increment(helpers::base_reward_balance(state));
+    // [Modified in Izar:EIP8390:EIP8558] The Izar weights, and `get_attester_base_reward`:
+    // an orbit validator's base reward is multiplied as its flag rewards are.
+    let weights = if state.is_izar() {
+        helpers::PARTICIPATION_FLAG_WEIGHTS_IZAR
+    } else {
+        helpers::PARTICIPATION_FLAG_WEIGHTS
+    };
+    let orbit = helpers::attesting_set(state, data.target.epoch)
+        .map(|set| (set.orbit.to_vec(), set.orbit_candidate_count));
     let mut proposer_reward_numerator = 0u64;
     let mut participation = if is_current {
         core::mem::take(&mut state.current_epoch_participation)
@@ -1115,11 +1429,16 @@ pub fn process_attestation(
     .into_inner();
     for index in &attesters {
         let effective_balance = state.validators[at(*index)].effective_balance;
-        let base_reward = effective_balance / EFFECTIVE_BALANCE_INCREMENT * per_increment;
+        let mut base_reward = effective_balance / EFFECTIVE_BALANCE_INCREMENT * per_increment;
+        if let Some((orbit, candidates)) = &orbit
+            && orbit.binary_search(&ValidatorIndex(*index)).is_ok()
+        {
+            base_reward = base_reward * candidates / orbit.len() as u64;
+        }
         let entry = &mut participation[at(*index)];
         let had_no_participation = *entry == 0;
         let mut will_set_new_flag = false;
-        for (flag_index, weight) in helpers::PARTICIPATION_FLAG_WEIGHTS.iter().enumerate() {
+        for (flag_index, weight) in weights.iter().enumerate() {
             if flags[flag_index] && *entry & (1 << flag_index) == 0 {
                 *entry |= 1 << flag_index;
                 proposer_reward_numerator += base_reward * weight;
@@ -1381,10 +1700,14 @@ pub fn verify_execution_payload_envelope(
         helpers::current_epoch(state),
     );
     ensure!(
-        bls.verify(
+        helpers::is_valid_signature(
+            bls,
+            state,
             &pubkey,
-            &helpers::signing_root(envelope, domain),
-            &signed_envelope.signature
+            envelope,
+            domain,
+            &signed_envelope.signature,
+            signed_envelope.xmss_signature.as_ref(),
         ),
         "the envelope's signature is invalid"
     );
@@ -1405,7 +1728,8 @@ pub fn verify_execution_payload_envelope(
     // The envelope is of its slot's fork: its requests are the container that fork has.
     // A client with one type per fork cannot decode the other's; this is that refusal.
     ensure!(
-        envelope.execution_requests.is_heze() == state.is_heze(),
+        envelope.execution_requests.is_heze() == state.is_heze()
+            && envelope.execution_requests.is_izar() == state.is_izar(),
         "the envelope is not of its slot's fork"
     );
     let bid = &state.latest_execution_payload_bid;

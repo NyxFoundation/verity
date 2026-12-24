@@ -299,7 +299,62 @@ is `docs/design/heze.md`. Facts that are easy to get wrong:
 - **No real block has carried a registration request.** The handlers have the vectors
   and unit tests only.
 - **Lodestar closes a TCP connection dialled from the host at once** (before any
-  request); its blocks arrive through Lighthouse. Not a Heze matter, and not diagnosed.
+  request); its blocks arrive through Lighthouse. Not a Heze matter: it refuses yamux on
+  a TCP connection it did not dial (diagnosed 2026-12-24, see **Izar** below).
+
+## Izar (2026-12-24, branch `orb-devnet-1`)
+
+The fork after Heze — leanXMSS signatures, a VRF RANDAO reveal, attesting sets, no sync
+committee — on top of the Heze node and in the same modules. The design record is
+`docs/design/izar.md`. Facts that are easy to get wrong:
+
+- **Izar is consensus-specs v1.7.2; Gloas and Heze stay at v1.7.0.** Two pins:
+  `consensus-spec-tests.sha256` (v1.7.0) and `consensus-spec-tests-izar.sha256` (v1.7.2).
+  Run all three forks: `VERITY_CONSENSUS_SPEC_FORK=izar` with the v1.7.2 tree, `heze` and
+  unset with the v1.7.0 tree. Not in CI.
+- **`upgrade_to_izar` is not transcribed** — the devnet starts in Izar. `process_slots`
+  refuses to cross `IZAR_FORK_EPOCH` with an earlier state, and the Izar `fork` and
+  `transition` vectors are not replayed.
+- **`pq` is the specification's placeholder for the fork's name — owner instruction: no
+  `pq` module or file.** What the fork adds is placed by feature (`xmss`, `vrf`).
+- **Same one-type rule as Heze.** `is_izar()` is a state holding `attesting_sets`, requests
+  holding `voluntary_exits`. A signed container carries both `signature` (BLS) and
+  `xmss_signature: Option<_>`, `Some` exactly in Izar. A pubkey stays 48 bytes in memory
+  — eight zero bytes then the 40-byte `XMSSPubkey`; the Izar layout writes the 40.
+  `ProposerSlashing` is fixed-size and cannot say its fork, so its Izar form is
+  `Izar<ProposerSlashing>`.
+- **leanXMSS and the VRF tree are leanVM's `lean_xmss` and `lean_vrf` crates, pinned by
+  `rev` at `bindings-v0.25.0`** — the release the devnet names; do not move ahead of it.
+  They are not the `lean-pq` binding and bring no prover, and this is a second revision
+  of the leanVM repository beside the aggregation one — different packages, so nothing
+  splits. The lockfile gained `keccak256`, `lean_vrf`, `lean_xmss` and nothing else.
+- **A pruned key is a different key.** The public key and the VRF root depend on the
+  leaf and slot ranges, so `--xmss-leaves` and `--vrf-slots` are network parameters; a
+  key whose VRF root is not the state's is refused at startup. `verity_crypto::{xmss,vrf}`
+  hold known answers from `eth2-val-tools pq-keys`.
+- **A leaf signs once.** The slashing-protection record's fifth field is the next unused
+  leaf, written and synced before the signature exists. Taking keys over from another
+  signer needs `--xmss-first-leaf`. A key file line is `xmss_seed vrf_seed`, from
+  `eth2-val-tools pq-seeds` (ERC-8517); Verity derives nothing from a mnemonic.
+- **Votes are not aggregated.** `beacon_attestation_0` is the only attestation topic;
+  the pool keeps each `SingleAttestation` (`Pool::insert_single`) and a proposer groups
+  them (`Pool::block_attestations`). There is no aggregate topic, no sync-committee
+  topic, no `syncnets`, and `MetaData` is version 4 (version 3 is still answered).
+- **The fork digest is the last fork's whose epoch has come** (`NetworkSpec::fork_version`):
+  on a network that starts in Izar three forks share epoch 0.
+- **Lodestar is dialled over QUIC.** It refuses `/yamux/1.0.0` on a TCP connection it
+  did not dial and closes it; `discovery::dialable` takes a record's `quic` port when it
+  has one. From the host only TCP is published, so run Verity on the enclave's docker
+  network (`docker build -t <tag> .`, `--network kt-<enclave>`).
+- **The devnet generation for this revision is `orb-devnet-1`**
+  (`ethpandaops/lodestar:orb-devnet-1` over `ethpandaops/geth:hegota-devnet-1`). Run on
+  2026-12-24 beside Lodestar, as a follower from genesis and as the validator of 32 of
+  160: head and finality agreed, every proposed block looked up was canonical. The
+  genesis tooling had to be built locally — steps in the design record.
+- **Never read Lodestar's source — owner instruction.** What it does is learned by
+  running it.
+- **Untested against real blocks**: slashings, deposits, request types 0x07 and 0x08,
+  blobs and builders in Izar, a second client beside Lodestar.
 
 ## Devnet interop (2026-09-11)
 

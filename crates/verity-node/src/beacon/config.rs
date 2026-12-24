@@ -28,6 +28,10 @@ pub struct NetworkSpec {
     /// The epoch of the first fork after Gloas (`HEZE_FORK_EPOCH`), or `u64::MAX` when
     /// none is scheduled.
     pub next_fork_epoch: Epoch,
+    /// `IZAR_FORK_VERSION`, when the file names one: the fork after that.
+    pub izar_fork_version: Option<Version>,
+    /// `IZAR_FORK_EPOCH`, or `u64::MAX` when none is scheduled.
+    pub izar_fork_epoch: Epoch,
     /// `BLOB_SCHEDULE`, in file order.
     pub blob_schedule: Vec<BlobParameters>,
     /// What applies before the first schedule entry: `ELECTRA_FORK_EPOCH` and
@@ -199,11 +203,38 @@ impl NetworkSpec {
             ));
         }
 
+        let izar_fork_version = match &raw.izar_fork_version {
+            Some(version) => Some(version.version("IZAR_FORK_VERSION")?),
+            None => None,
+        };
+        let izar_fork_epoch = match &raw.izar_fork_epoch {
+            Some(epoch) => epoch.uint("IZAR_FORK_EPOCH")?,
+            None => u64::MAX,
+        };
+        if let Some(version) = izar_fork_version {
+            chain.izar_fork_version = version;
+            chain.izar_fork_epoch = izar_fork_epoch;
+        } else if izar_fork_epoch != u64::MAX {
+            return Err(malformed(
+                "IZAR_FORK_EPOCH is set and IZAR_FORK_VERSION is not",
+            ));
+        }
+        for (key, value, field) in [
+            ("CORE_SIZE", &raw.core_size, &mut chain.core_size),
+            ("ORBIT_SIZE", &raw.orbit_size, &mut chain.orbit_size),
+        ] {
+            if let Some(value) = value {
+                *field = value.uint(key)?;
+            }
+        }
+
         Ok(Self {
             gloas_fork_version: raw.gloas_fork_version.version("GLOAS_FORK_VERSION")?,
             gloas_fork_epoch,
             next_fork_version,
             next_fork_epoch,
+            izar_fork_version,
+            izar_fork_epoch,
             blob_schedule,
             electra_blob_parameters: BlobParameters {
                 epoch: raw.electra_fork_epoch.uint("ELECTRA_FORK_EPOCH")?,
@@ -226,19 +257,38 @@ impl NetworkSpec {
             .unwrap_or(self.electra_blob_parameters)
     }
 
-    /// Whether the fork after Gloas is in force at `epoch`.
-    #[must_use]
-    pub const fn is_next_fork_past(&self, epoch: Epoch) -> bool {
-        self.next_fork_version.is_some() && epoch >= self.next_fork_epoch
+    /// The forks after Gloas this network schedules, in their order, each with its epoch.
+    fn later_forks(&self) -> impl Iterator<Item = (Version, Epoch)> {
+        [
+            (self.next_fork_version, self.next_fork_epoch),
+            (self.izar_fork_version, self.izar_fork_epoch),
+        ]
+        .into_iter()
+        .filter_map(|(version, epoch)| Some((version?, epoch)))
+        .filter(|(_, epoch)| *epoch != u64::MAX)
     }
 
-    /// `compute_fork_version`: Gloas, or the fork after it from its epoch on.
+    /// Whether Izar is in force at `epoch`: one attestation subnet, no sync committee,
+    /// and leanXMSS signatures on the wire.
+    #[must_use]
+    pub fn is_izar(&self, epoch: Epoch) -> bool {
+        self.izar_fork_version.is_some() && epoch >= self.izar_fork_epoch
+    }
+
+    /// The first fork scheduled after `epoch`, and its epoch.
+    #[must_use]
+    pub fn next_fork(&self, epoch: Epoch) -> Option<(Version, Epoch)> {
+        self.later_forks().find(|(_, scheduled)| *scheduled > epoch)
+    }
+
+    /// `compute_fork_version`: Gloas, or the last fork after it whose epoch has come —
+    /// several may share one, on a network that starts past them.
     #[must_use]
     pub fn fork_version(&self, epoch: Epoch) -> Version {
-        match self.next_fork_version {
-            Some(version) if epoch >= self.next_fork_epoch => version,
-            _ => self.gloas_fork_version,
-        }
+        self.later_forks()
+            .filter(|(_, scheduled)| *scheduled <= epoch)
+            .last()
+            .map_or(self.gloas_fork_version, |(version, _)| version)
     }
 
     /// Every digest this network has from Gloas on, each with the epoch it starts at: one
@@ -251,8 +301,7 @@ impl NetworkSpec {
             .map(|entry| entry.epoch)
             .filter(|epoch| *epoch > self.gloas_fork_epoch)
             .chain([self.gloas_fork_epoch])
-            .chain(self.next_fork_version.map(|_| self.next_fork_epoch))
-            .filter(|epoch| *epoch != u64::MAX)
+            .chain(self.later_forks().map(|(_, epoch)| epoch))
             .collect();
         epochs.sort_unstable();
         epochs.dedup();
@@ -278,27 +327,21 @@ impl NetworkSpec {
     /// (`specs/fulu/p2p-interface.md`, "Next fork digest").
     #[must_use]
     pub fn next_fork_digest(&self, genesis_validators_root: Bytes32, epoch: Epoch) -> ForkDigest {
+        let next_fork = self.next_fork(epoch);
         let next_schedule = self
             .blob_schedule
             .iter()
             .map(|entry| entry.epoch)
             .filter(|scheduled| {
-                *scheduled > epoch
-                    && (*scheduled < self.next_fork_epoch || self.is_next_fork_past(epoch))
+                *scheduled > epoch && next_fork.is_none_or(|(_, fork)| *scheduled < fork)
             })
             .min();
-        match (next_schedule, self.next_fork_version) {
+        match (next_schedule, next_fork) {
             (Some(scheduled), _) => self.fork_digest(genesis_validators_root, scheduled),
-            (None, Some(version))
-                if self.next_fork_epoch != u64::MAX && !self.is_next_fork_past(epoch) =>
-            {
-                compute_fork_digest(
-                    version,
-                    genesis_validators_root,
-                    self.blob_parameters(self.next_fork_epoch),
-                )
+            (None, Some((version, fork))) => {
+                compute_fork_digest(version, genesis_validators_root, self.blob_parameters(fork))
             }
-            (None, _) => [0; 4],
+            (None, None) => [0; 4],
         }
     }
 
@@ -377,6 +420,14 @@ struct RawConfig {
     heze_fork_epoch: Option<Scalar>,
     #[serde(rename = "ELECTRA_FORK_EPOCH")]
     electra_fork_epoch: Scalar,
+    #[serde(rename = "IZAR_FORK_VERSION")]
+    izar_fork_version: Option<Scalar>,
+    #[serde(rename = "IZAR_FORK_EPOCH")]
+    izar_fork_epoch: Option<Scalar>,
+    #[serde(rename = "CORE_SIZE")]
+    core_size: Option<Scalar>,
+    #[serde(rename = "ORBIT_SIZE")]
+    orbit_size: Option<Scalar>,
     #[serde(rename = "MAX_BLOBS_PER_BLOCK_ELECTRA")]
     max_blobs_per_block_electra: Scalar,
     #[serde(rename = "SLOT_DURATION_MS")]
@@ -474,6 +525,25 @@ BLOB_SCHEDULE:
 ";
 
     #[test]
+    fn should_be_on_the_last_fork_when_several_start_at_genesis() {
+        let text = format!(
+            "{}IZAR_FORK_VERSION: 0xa0000038\nIZAR_FORK_EPOCH: 0\nCORE_SIZE: 64\nORBIT_SIZE: 8\n",
+            DEVNET.replace("18446744073709551615", "0")
+        );
+        let spec = NetworkSpec::parse(&text).expect("a devnet config");
+        assert!(spec.is_izar(0));
+        assert_eq!(spec.fork_version(0), [0xa0, 0x00, 0x00, 0x38]);
+        assert_eq!(spec.next_fork(0), None);
+        assert_eq!(spec.chain.izar_fork_epoch, 0);
+        assert_eq!((spec.chain.core_size, spec.chain.orbit_size), (64, 8));
+        // One digest from genesis on: the three forks share their epoch.
+        assert_eq!(
+            spec.fork_digests([7; 32]),
+            ForkDigests::of([(0, spec.fork_digest([7; 32], 0))])
+        );
+    }
+
+    #[test]
     fn should_move_to_the_next_fork_at_its_epoch() {
         let spec = NetworkSpec::parse(&DEVNET.replace("18446744073709551615", "4"))
             .expect("a devnet config");
@@ -481,8 +551,8 @@ BLOB_SCHEDULE:
         assert_eq!(spec.chain.heze_fork_version, [0x90, 0x00, 0x00, 0x38]);
         assert_eq!(spec.fork_version(3), [0x80, 0x00, 0x00, 0x38]);
         assert_eq!(spec.fork_version(4), [0x90, 0x00, 0x00, 0x38]);
-        assert!(!spec.is_next_fork_past(3));
-        assert!(spec.is_next_fork_past(4));
+        assert_eq!(spec.next_fork(3), Some(([0x90, 0x00, 0x00, 0x38], 4)));
+        assert_eq!(spec.next_fork(4), None);
 
         let root = [7; 32];
         let (before, after) = (spec.fork_digest(root, 3), spec.fork_digest(root, 4));

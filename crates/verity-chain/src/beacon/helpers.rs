@@ -7,13 +7,14 @@
 use libssz_merkle::{HashTreeRoot, Sha2Hasher};
 use libssz_types::{ProgressiveList, SszVector};
 use sha2::{Digest, Sha256};
+use sha3::digest::{ExtendableOutput, XofReader};
 use verity_types::beacon::{
-    BeaconState, BuilderPendingPayment, Epoch, PendingDeposit, Validator, Version,
-    compute_fork_data_root,
+    AttestingSet, BeaconState, BlsPubkey, BlsSignature, BuilderPendingPayment, Epoch,
+    PendingDeposit, Validator, Version, XmssSignature, compute_fork_data_root, xmss,
 };
 use verity_types::{Bytes32, Slot, ValidatorIndex};
 
-use super::{ChainConfig, Invalid, ensure};
+use super::{Bls, ChainConfig, Invalid, ensure};
 
 // --- Presets (mainnet) and constants -------------------------------------------------------
 
@@ -33,12 +34,18 @@ pub const MAX_VALIDATORS_PER_COMMITTEE: u64 = 2048;
 pub const SHUFFLE_ROUND_COUNT: u8 = 90;
 pub const SYNC_COMMITTEE_SIZE: u64 = 512;
 pub const PTC_SIZE: u64 = 512;
+/// `[New in Izar]`
+pub const PTC_SIZE_IZAR: u64 = 32;
+/// `[New in Izar:EIP8558]`
+pub const ATTESTING_SET_EPOCHS: u64 = 3;
 
 pub const FAR_FUTURE_EPOCH: Epoch = u64::MAX;
 pub const EFFECTIVE_BALANCE_INCREMENT: u64 = 1_000_000_000;
 pub const MIN_DEPOSIT_AMOUNT: u64 = 1_000_000_000;
 pub const MIN_ACTIVATION_BALANCE: u64 = 32_000_000_000;
 pub const MAX_EFFECTIVE_BALANCE_ELECTRA: u64 = 2_048_000_000_000;
+/// `[New in Izar:EIP8561]`
+pub const MAX_EFFECTIVE_BALANCE_IZAR: u64 = 8_192_000_000_000;
 pub const BASE_REWARD_FACTOR: u64 = 64;
 pub const HYSTERESIS_QUOTIENT: u64 = 4;
 pub const HYSTERESIS_DOWNWARD_MULTIPLIER: u64 = 1;
@@ -54,10 +61,11 @@ pub const MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP: usize = 8;
 pub const MAX_PENDING_DEPOSITS_PER_EPOCH: usize = 16;
 /// The limits the containers declare, which the transition also counts against.
 pub use verity_types::beacon::preset::{
-    MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_BLS_TO_EXECUTION_CHANGES,
-    MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD, MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,
-    MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD, MAX_PAYLOAD_ATTESTATIONS, MAX_PROPOSER_SLASHINGS,
-    MAX_VOLUNTARY_EXITS, MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD, MAX_WITHDRAWALS_PER_PAYLOAD,
+    MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTATIONS_IZAR, MAX_ATTESTER_SLASHINGS_ELECTRA,
+    MAX_BLS_TO_EXECUTION_CHANGES, MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
+    MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD, MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD,
+    MAX_PAYLOAD_ATTESTATIONS, MAX_PROPOSER_SLASHINGS, MAX_VOLUNTARY_EXITS,
+    MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD, MAX_WITHDRAWALS_PER_PAYLOAD,
 };
 pub const PENDING_PARTIAL_WITHDRAWALS_LIMIT: usize = 1 << 27;
 pub const PENDING_CONSOLIDATIONS_LIMIT: usize = 1 << 18;
@@ -66,6 +74,12 @@ pub const TIMELY_SOURCE_FLAG_INDEX: u8 = 0;
 pub const TIMELY_TARGET_FLAG_INDEX: u8 = 1;
 pub const TIMELY_HEAD_FLAG_INDEX: u8 = 2;
 pub const PARTICIPATION_FLAG_WEIGHTS: [u64; 3] = [14, 26, 14];
+/// `[New in Izar:EIP8390]` The sync committees' weight moves to the source and head flags.
+pub const PARTICIPATION_FLAG_WEIGHTS_IZAR: [u64; 3] = [15, 26, 15];
+/// `[New in Izar:EIP8558]` What a block's attestations and attester slashings may carry.
+pub const MAX_ATTESTATION_SIGNATURES_PER_BLOCK: usize = 1024;
+pub const MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: usize = 128;
+pub const MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: usize = 128;
 pub const SYNC_REWARD_WEIGHT: u64 = 2;
 pub const PROPOSER_WEIGHT: u64 = 8;
 pub const WEIGHT_DENOMINATOR: u64 = 64;
@@ -85,6 +99,14 @@ pub const DOMAIN_BEACON_BUILDER: u8 = 0x0B;
 pub const DOMAIN_PTC_ATTESTER: u8 = 0x0C;
 pub const DOMAIN_PROPOSER_PREFERENCES: u8 = 0x0D;
 pub const DOMAIN_BUILDER_DEPOSIT: u8 = 0x0E;
+/// `[New in Izar:EIP8558]`
+pub const DOMAIN_ORBIT: u8 = 0x12;
+
+/// `[New in Izar:EIP8530]`
+pub const VRF_LEAF_DOMAIN: &[u8] = b"VRF_LEAF";
+pub const LEGACY_XMSS_PUBKEY_DOMAIN: u8 = 0x00;
+pub const LEGACY_VRF_ROOT_DOMAIN: u8 = 0x01;
+pub const LEGACY_DEPOSIT_PUBKEY_DOMAIN: u8 = 0x02;
 
 pub const BLS_WITHDRAWAL_PREFIX: u8 = 0x00;
 pub const ETH1_ADDRESS_WITHDRAWAL_PREFIX: u8 = 0x01;
@@ -141,6 +163,29 @@ pub fn sha256(parts: &[&[u8]]) -> Bytes32 {
     let mut hasher = Sha256::new();
     for part in parts {
         hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
+/// `shake256`: the first 40 bytes of SHAKE256 over the concatenation of `parts`
+/// (`[New in Izar:EIP8530]`).
+#[must_use]
+pub fn shake256(parts: &[&[u8]]) -> [u8; 40] {
+    let mut hasher = sha3::Shake256::default();
+    for part in parts {
+        sha3::digest::Update::update(&mut hasher, part);
+    }
+    let mut output = [0u8; 40];
+    hasher.finalize_xof().read(&mut output);
+    output
+}
+
+/// `keccak256` over the concatenation of `parts`.
+#[must_use]
+pub fn keccak256(parts: &[&[u8]]) -> Bytes32 {
+    let mut hasher = sha3::Keccak256::default();
+    for part in parts {
+        Digest::update(&mut hasher, part);
     }
     hasher.finalize().into()
 }
@@ -219,6 +264,38 @@ pub fn signing_root(object: &impl HashTreeRoot, domain: Bytes32) -> Bytes32 {
     sha256(&[&root(object), &domain])
 }
 
+/// `compute_signing_root` in Izar: the same root, padded with zero bytes to the 40 that
+/// leanXMSS signs (`[Modified in Izar:EIP8530]`).
+#[must_use]
+pub fn xmss_signing_root(object: &impl HashTreeRoot, domain: Bytes32) -> [u8; 40] {
+    let mut padded = [0u8; 40];
+    padded[..32].copy_from_slice(&signing_root(object, domain));
+    padded
+}
+
+/// Whether `pubkey` signed `object` under `domain`, by the scheme of `state`'s fork: a
+/// leanXMSS signature in Izar (`xmss_verify`, `[Modified in Izar:EIP8530]`), a BLS one
+/// before. A signature of the other fork's scheme is invalid.
+pub fn is_valid_signature(
+    bls: &impl Bls,
+    state: &BeaconState,
+    pubkey: &BlsPubkey,
+    object: &impl HashTreeRoot,
+    domain: Bytes32,
+    signature: &BlsSignature,
+    xmss_signature: Option<&XmssSignature>,
+) -> bool {
+    match (state.is_izar(), xmss_signature) {
+        (true, Some(signature)) => bls.xmss_verify(
+            &xmss::xmss_pubkey(pubkey),
+            &xmss_signing_root(object, domain),
+            signature,
+        ),
+        (false, None) => bls.verify(pubkey, &signing_root(object, domain), signature),
+        _ => false,
+    }
+}
+
 // --- Validators ----------------------------------------------------------------------------
 
 /// `state.validators[index]`, an out-of-range index being an invalid input.
@@ -271,10 +348,13 @@ pub const fn has_execution_credential(validator: &Validator) -> bool {
     has_eth1_credential(validator) || has_compounding_credential(validator)
 }
 
-/// `get_max_effective_balance`.
+/// `get_max_effective_balance`; in Izar the validator's own sweep threshold
+/// (`[Modified in Izar]`, EIP-8148). `izar` is whether the validator's state is an Izar one.
 #[must_use]
-pub const fn max_effective_balance(validator: &Validator) -> u64 {
-    if has_compounding_credential(validator) {
+pub const fn max_effective_balance(izar: bool, validator: &Validator) -> u64 {
+    if izar {
+        validator.max_effective_balance
+    } else if has_compounding_credential(validator) {
         MAX_EFFECTIVE_BALANCE_ELECTRA
     } else {
         MIN_ACTIVATION_BALANCE
@@ -289,9 +369,63 @@ pub fn credential_address(credentials: &Bytes32) -> [u8; 20] {
     address
 }
 
-/// `get_active_validator_indices`.
+/// `get_attesting_set` (`[New in Izar:EIP8558]`). `None` for an epoch the state holds no
+/// set of, where the specification asserts.
+#[must_use]
+pub fn attesting_set(state: &BeaconState, epoch: Epoch) -> Option<&AttestingSet> {
+    let set = &state.attesting_sets.as_ref()?[at(epoch % ATTESTING_SET_EPOCHS)];
+    (set.epoch == epoch).then_some(set)
+}
+
+/// `get_attesting_candidates` (`[New in Izar:EIP8558]`).
+#[must_use]
+pub fn attesting_candidates(state: &BeaconState, epoch: Epoch) -> Vec<u64> {
+    (0u64..)
+        .zip(state.validators.iter())
+        .filter(|(_, validator)| is_active(validator, epoch) && !validator.slashed)
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// `get_total_active_stake` (`[New in Izar:EIP8558]`): every active validator's, those
+/// outside the attesting set included.
+#[must_use]
+pub fn total_active_stake(state: &BeaconState) -> u64 {
+    let epoch = current_epoch(state);
+    let sum: u64 = state
+        .validators
+        .iter()
+        .filter(|validator| is_active(validator, epoch))
+        .map(|validator| validator.effective_balance)
+        .sum();
+    sum.max(EFFECTIVE_BALANCE_INCREMENT)
+}
+
+/// The balance `get_base_reward_per_increment` is computed from: the total active
+/// balance, and in Izar the total active stake (`[Modified in Izar:EIP8558]`).
+#[must_use]
+pub fn base_reward_balance(state: &BeaconState) -> u64 {
+    if state.is_izar() {
+        total_active_stake(state)
+    } else {
+        total_active_balance(state)
+    }
+}
+
+/// `get_active_validator_indices`. In Izar the attesting set of `epoch`, core and orbit
+/// (`[Modified in Izar:EIP8558]`).
 #[must_use]
 pub fn active_indices(state: &BeaconState, epoch: Epoch) -> Vec<u64> {
+    if state.is_izar() {
+        let mut indices: Vec<u64> = attesting_set(state, epoch)
+            .map(|set| set.core.iter().chain(set.orbit.iter()))
+            .into_iter()
+            .flatten()
+            .map(|index| index.0)
+            .collect();
+        indices.sort_unstable();
+        return indices;
+    }
     (0u64..)
         .zip(state.validators.iter())
         .filter(|(_, validator)| is_active(validator, epoch))
@@ -476,6 +610,12 @@ pub fn balance_weighted_selection(
     // zero random value, so the specification's loop ends there too, only slowly — and
     // the consensus-spec vectors hold such a state (`slashings_with_random_state`).
     let permutation = shuffle_indices.then(|| shuffled_indices(total, seed));
+    // [Modified in Izar:EIP8561]
+    let max_effective_balance = if state.is_izar() {
+        MAX_EFFECTIVE_BALANCE_IZAR
+    } else {
+        MAX_EFFECTIVE_BALANCE_ELECTRA
+    };
 
     let mut selected = Vec::with_capacity(size);
     let mut random_bytes = [0u8; 32];
@@ -494,7 +634,7 @@ pub fn balance_weighted_selection(
             random_bytes[offset],
             random_bytes[offset + 1],
         ]));
-        if weight >= MAX_EFFECTIVE_BALANCE_ELECTRA * random_value {
+        if weight >= max_effective_balance * random_value {
             selected.push(indices[next_index]);
         }
         i += 1;
@@ -504,10 +644,16 @@ pub fn balance_weighted_selection(
 
 /// `get_beacon_proposer_indices`: the proposers of every slot of `epoch`.
 pub fn beacon_proposer_indices(state: &BeaconState, epoch: Epoch) -> Result<Vec<u64>, Invalid> {
-    let indices: Vec<u64> = active_indices(state, epoch)
-        .into_iter()
-        .filter(|index| !state.validators[at(*index)].slashed)
-        .collect();
+    // [Modified in Izar:EIP8558] Proposers are drawn from every attesting candidate, not
+    // only from the attesting set.
+    let indices: Vec<u64> = if state.is_izar() {
+        attesting_candidates(state, epoch)
+    } else {
+        active_indices(state, epoch)
+            .into_iter()
+            .filter(|index| !state.validators[at(*index)].slashed)
+            .collect()
+    };
     let epoch_seed = seed(state, epoch, DOMAIN_BEACON_PROPOSER);
     let first_slot = start_slot(epoch).0;
     (0..SLOTS_PER_EPOCH)
@@ -525,6 +671,18 @@ pub fn beacon_proposer_index(state: &BeaconState) -> u64 {
     state.proposer_lookahead[at(state.slot.0 % SLOTS_PER_EPOCH)].0
 }
 
+/// The size of a payload timeliness committee: `PTC_SIZE`, and `PTC_SIZE_IZAR` in Izar
+/// (`[Modified in Izar]`). An Izar state's window holds its committees in the first
+/// entries of each row.
+#[must_use]
+pub fn ptc_size(state: &BeaconState) -> usize {
+    at(if state.is_izar() {
+        PTC_SIZE_IZAR
+    } else {
+        PTC_SIZE
+    })
+}
+
 /// `compute_ptc`, given the committees of the slot's epoch.
 pub fn compute_ptc(
     state: &BeaconState,
@@ -536,7 +694,7 @@ pub fn compute_ptc(
     let indices: Vec<u64> = (0..committees.per_slot)
         .flat_map(|index| committees.committee(slot, index).iter().copied())
         .collect();
-    let selected = balance_weighted_selection(state, &indices, &ptc_seed, at(PTC_SIZE), false)?;
+    let selected = balance_weighted_selection(state, &indices, &ptc_seed, ptc_size(state), false)?;
     Ok(selected.into_iter().map(ValidatorIndex).collect())
 }
 
@@ -557,7 +715,7 @@ pub fn ptc(state: &BeaconState, slot: Slot) -> Result<&[ValidatorIndex], Invalid
         );
         (epoch - state_epoch + 1) * SLOTS_PER_EPOCH + slot.0 % SLOTS_PER_EPOCH
     };
-    Ok(&state.ptc_window[at(index)])
+    Ok(&state.ptc_window[at(index)][..ptc_size(state)])
 }
 
 // --- Churn and exits -----------------------------------------------------------------------

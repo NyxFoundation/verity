@@ -297,6 +297,7 @@ impl World {
                 member,
                 &message.data,
                 &message.signature,
+                message.xmss_signature.as_ref(),
             )?;
             self.seen.first_ptc_vote(slot, member);
             Ok(())
@@ -472,6 +473,13 @@ const KNOWN_DIFFERENCES: &[(&str, &[&str])] = &[
             "gossip_execution_payload_bid__valid_on_head_parent_uses_parent_randao",
         ],
     ),
+    // The case's anchor is a block the vectors made up at the slot of an advanced state,
+    // and the vote is for it. The store is started from the state alone, whose own header
+    // names the block before the empty slots: the harness's limit. (Izar's vectors only.)
+    (
+        "the anchor block is not the one the anchor state names",
+        &["gossip_beacon_attestation__valid_two_epochs_after_head_state"],
+    ),
     // These blocks pass `validate_beacon_block_gossip` and then fail `process_block`:
     // the vectors fill them with operations that are well-formed and wrong. The
     // specification forwards such a block before it is processed; Verity forwards a
@@ -486,7 +494,9 @@ const KNOWN_DIFFERENCES: &[(&str, &[&str])] = &[
             "gossip_beacon_block__valid_max_bls_to_execution_changes",
             "gossip_beacon_block__valid_max_parent_builder_deposit_requests",
             "gossip_beacon_block__valid_max_parent_builder_exit_requests",
+            "gossip_beacon_block__valid_max_parent_builder_pq_registration_requests",
             "gossip_beacon_block__valid_max_parent_consolidation_requests",
+            "gossip_beacon_block__valid_max_parent_validator_pq_registration_requests",
             "gossip_beacon_block__valid_max_parent_withdrawal_requests",
             "gossip_beacon_block__valid_max_payload_attestations",
             "gossip_beacon_block__valid_max_proposer_slashings",
@@ -514,6 +524,9 @@ fn topic(handler: &str) {
     let Some(root) = beacon_spec::vectors() else {
         return;
     };
+    if beacon_spec::is_izar() && REMOVED_IN_IZAR.contains(&handler) {
+        return;
+    }
     let failed = beacon_spec::failures(&root, "networking", handler, replay);
     let held = beacon_spec::cases(&root, "networking", handler);
     let prefix = format!("{handler}__");
@@ -553,6 +566,16 @@ const NOT_VALIDATED: &[&str] = &[
     "gossip_voluntary_exit",
 ];
 
+/// The topics Izar removes, and its vectors with them: aggregates (leanXMSS signatures do
+/// not aggregate), the sync committee's, and two operations a block no longer carries.
+const REMOVED_IN_IZAR: &[&str] = &[
+    "gossip_beacon_aggregate_and_proof",
+    "gossip_bls_to_execution_change",
+    "gossip_sync_committee_contribution_and_proof",
+    "gossip_sync_committee_message",
+    "gossip_voluntary_exit",
+];
+
 /// One test per topic; `TOPICS` is the list of them.
 macro_rules! topics {
     ($($test:ident = $name:literal,)*) => {
@@ -589,6 +612,7 @@ fn should_account_for_every_handler_the_vectors_hold() {
         .chain(NOT_VALIDATED)
         .copied()
         .chain(["compute_columns_for_custody_group", "get_custody_groups"])
+        .filter(|handler| !(beacon_spec::is_izar() && REMOVED_IN_IZAR.contains(handler)))
         .collect();
     accounted.sort_unstable();
     assert_eq!(beacon_spec::handlers(&vectors, "networking"), accounted);

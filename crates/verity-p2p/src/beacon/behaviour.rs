@@ -55,7 +55,13 @@ impl Behaviour {
             status: build_reqresp(Protocol::Status, ProtocolSupport::Full),
             goodbye: build_reqresp(Protocol::Goodbye, ProtocolSupport::Full),
             ping: build_reqresp(Protocol::Ping, ProtocolSupport::Full),
-            metadata: build_reqresp(Protocol::MetaData, ProtocolSupport::Full),
+            // Both versions on one behaviour: a request goes out as the first the peer
+            // speaks, and version 4 is the only one an Izar node has.
+            metadata: request_response::Behaviour::with_codec(
+                Codec,
+                [Protocol::MetaDataV4, Protocol::MetaData].map(|p| (p, ProtocolSupport::Full)),
+                request_response::Config::default().with_request_timeout(RESP_TIMEOUT),
+            ),
             // Served as far as the caller holds them: a peer that missed a block on gossip
             // asks for it by root, and one that is behind asks by range.
             blocks_by_range: build_reqresp(Protocol::BlocksByRange, ProtocolSupport::Full),

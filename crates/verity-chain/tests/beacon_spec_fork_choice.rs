@@ -166,6 +166,7 @@ fn replay(case: &Path) -> Result<(), String> {
                 message.validator_index.0,
                 &message.data,
                 &message.signature,
+                message.xmss_signature.as_ref(),
             );
             expect(step, "payload attestation", outcome)
         } else if let Some(name) = file("attester_slashing") {
@@ -215,10 +216,26 @@ handlers! {
     should_match_the_spec_for_payload_timeliness = "payload_timeliness",
 }
 
+/// The handler only the Izar vectors have: the margin a PTC view needs to overrule a
+/// proposer (`has_payload_vote_margin`, EIP-8558).
+const IZAR_HANDLER: &str = "payload_boost";
+
+#[test]
+fn should_match_the_spec_for_payload_boost() {
+    if beacon_spec::is_izar() {
+        run("fork_choice", IZAR_HANDLER, replay);
+    }
+}
+
 #[test]
 fn should_name_every_handler_the_vectors_hold() {
     let Some(vectors) = beacon_spec::vectors() else {
         return;
     };
-    assert_eq!(beacon_spec::handlers(&vectors, "fork_choice"), HANDLERS);
+    let mut handlers = HANDLERS.to_vec();
+    if beacon_spec::is_izar() {
+        handlers.push(IZAR_HANDLER);
+        handlers.sort_unstable();
+    }
+    assert_eq!(beacon_spec::handlers(&vectors, "fork_choice"), handlers);
 }

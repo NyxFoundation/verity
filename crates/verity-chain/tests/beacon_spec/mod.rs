@@ -19,7 +19,9 @@ use libssz::SszDecode;
 use libssz_merkle::{HashTreeRoot, Sha2Hasher};
 use serde_norway::Value;
 use verity_chain::beacon::{Bls, ChainConfig};
-use verity_types::beacon::{BeaconState, BlobParameters, BlsPubkey, BlsSignature};
+use verity_types::beacon::{
+    BeaconState, BlobParameters, BlsPubkey, BlsSignature, XmssPubkey, XmssSignature,
+};
 
 /// The fork whose vectors are run: `VERITY_CONSENSUS_SPEC_FORK`, `gloas` when unset. The
 /// containers and the transition tell a Heze value from a Gloas one by themselves, so the
@@ -31,6 +33,11 @@ pub fn fork() -> String {
 /// Whether the Heze vectors are the ones run.
 pub fn is_heze() -> bool {
     fork() == "heze"
+}
+
+/// Whether the Izar vectors are the ones run.
+pub fn is_izar() -> bool {
+    fork() == "izar"
 }
 
 /// `tests/mainnet/<fork>` under the directory `VERITY_CONSENSUS_SPEC_TESTS` names.
@@ -174,7 +181,8 @@ pub fn config(case: &Path) -> ChainConfig {
     }
     let mut config = ChainConfig {
         gloas_fork_epoch: 0,
-        heze_fork_epoch: if is_heze() { 0 } else { u64::MAX },
+        heze_fork_epoch: if is_heze() || is_izar() { 0 } else { u64::MAX },
+        izar_fork_epoch: if is_izar() { 0 } else { u64::MAX },
         ..ChainConfig::default()
     };
     let version = |key: &str| -> Option<[u8; 4]> { unhex(raw.get(key)?).try_into().ok() };
@@ -187,9 +195,15 @@ pub fn config(case: &Path) -> ChainConfig {
     if let Some(found) = version("HEZE_FORK_VERSION") {
         config.heze_fork_version = found;
     }
+    if let Some(found) = version("IZAR_FORK_VERSION") {
+        config.izar_fork_version = found;
+    }
     for (key, field) in [
         ("GLOAS_FORK_EPOCH", &mut config.gloas_fork_epoch),
         ("HEZE_FORK_EPOCH", &mut config.heze_fork_epoch),
+        ("IZAR_FORK_EPOCH", &mut config.izar_fork_epoch),
+        ("CORE_SIZE", &mut config.core_size),
+        ("ORBIT_SIZE", &mut config.orbit_size),
         ("SLOT_DURATION_MS", &mut config.slot_duration_ms),
         ("SHARD_COMMITTEE_PERIOD", &mut config.shard_committee_period),
         (
@@ -265,6 +279,15 @@ impl Blst {
 }
 
 impl Bls for Blst {
+    fn xmss_verify(
+        &self,
+        pubkey: &XmssPubkey,
+        message: &[u8; 40],
+        signature: &XmssSignature,
+    ) -> bool {
+        !self.verifies || verity_crypto::xmss::verify(pubkey, message, signature.as_bytes())
+    }
+
     fn verify(&self, pubkey: &BlsPubkey, message: &[u8; 32], signature: &BlsSignature) -> bool {
         !self.verifies || verity_crypto::bls::verify(pubkey, message, signature)
     }

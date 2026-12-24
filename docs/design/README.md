@@ -1,6 +1,6 @@
 ---
 title: Design Documents
-last_updated: 2026-12-20
+last_updated: 2026-12-24
 tags:
   - design
   - index
@@ -26,6 +26,7 @@ elaborates one axis of it.
 | [Key Management](key-management.md) | The crash-safe XMSS no-reuse guarantee, key material loading, and preparation scheduling |
 | [Gloas Interop](gloas-interop.md) | How Verity joins a Gloas beacon network in stages — wire-level interop, then following the chain to finality as a non-validating node — what each stage deliberately does not do, and how it is checked against Lighthouse |
 | [Heze](heze.md) | What the Heze fork adds to the Gloas node at consensus-specs v1.7.0 (EIP-8015, EIP-8365, EIP-8483), why one type serves both forks, and how the vectors are run for each |
+| [Izar](izar.md) | What the Izar fork adds to the Heze node at consensus-specs v1.7.2 — leanXMSS signatures, the VRF reveal, attesting sets — where each piece sits, what is deliberately not transcribed, and how it was run beside Lodestar |
 | [Verification Tooling](model-check.md) | Which verification technique applies to which zone, classified by assurance strength |
 
 Each document states its own status and the upstream revision it was read at. Where two

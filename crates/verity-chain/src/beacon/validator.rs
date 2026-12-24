@@ -36,16 +36,17 @@ use verity_types::beacon::{
     Attestation, AttestationData, BeaconBlock, BeaconBlockBody, BeaconState, Checkpoint, Epoch,
     ExecutionAddress, ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope,
     ExecutionRequests, Fork, KzgCommitment, PayloadAttestation, PayloadAttestationData,
-    PayloadAttestationMessage, ProposerPreferences, SignedExecutionPayloadBid, SyncAggregate,
-    SyncCommittee, SyncCommitteeContribution, Withdrawal,
+    PayloadAttestationMessage, ProposerPreferences, SignedExecutionPayloadBid, SingleAttestation,
+    SyncAggregate, SyncCommittee, SyncCommitteeContribution, VrfProof, Withdrawal, XmssSignature,
 };
 use verity_types::{Bytes32, Slot, ValidatorIndex, ZERO_HASH};
 
-use super::block::{payload_withdrawals, process_attestation, process_block};
+use super::block::{committees_of, payload_withdrawals, process_attestation, process_block};
 use super::fork_choice::{ExecutionHead, PayloadStatus};
 use super::helpers::{
     self, BUILDER_INDEX_SELF_BUILD, Committees, EPOCHS_PER_SYNC_COMMITTEE_PERIOD,
-    G2_POINT_AT_INFINITY, MAX_ATTESTATIONS_ELECTRA, SLOTS_PER_EPOCH, at,
+    G2_POINT_AT_INFINITY, MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ATTESTATIONS_ELECTRA,
+    MAX_ATTESTATIONS_IZAR, MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK, SLOTS_PER_EPOCH, at,
 };
 use super::{Bls, ChainConfig, Invalid, Store, ensure, process_slots};
 
@@ -136,6 +137,8 @@ pub struct SlotVotes {
     pub attesters: Vec<AttesterDuty>,
     /// Which of them are in the sync committee. They sign `attestation.beacon_block_root`.
     pub sync: Vec<SyncDuty>,
+    /// Whether the slot is an Izar one: no aggregation, and no sync committee.
+    pub izar: bool,
 }
 
 /// The sync committee that signs at `slot`: its messages are verified by the block of
@@ -165,9 +168,18 @@ fn state_in_epoch(
     Ok(Some(advanced))
 }
 
-/// `compute_subnet_for_attestation`. Below 64 by the modulus.
+/// `compute_subnet_for_attestation`. Below 64 by the modulus; in Izar there is one subnet
+/// (`ATTESTATION_SUBNET_COUNT_IZAR`, `[Modified in Izar:EIP8558]`).
 #[must_use]
-pub const fn attestation_subnet(committees_per_slot: u64, slot: Slot, committee_index: u64) -> u8 {
+pub const fn attestation_subnet(
+    izar: bool,
+    committees_per_slot: u64,
+    slot: Slot,
+    committee_index: u64,
+) -> u8 {
+    if izar {
+        return 0;
+    }
     ((committees_per_slot * (slot.0 % SLOTS_PER_EPOCH) + committee_index)
         % ATTESTATION_SUBNET_COUNT) as u8
 }
@@ -225,7 +237,12 @@ pub fn slot_votes(
                     committee_index,
                     position,
                     committee_len: committee.len(),
-                    subnet: attestation_subnet(committees.per_slot, slot, committee_index),
+                    subnet: attestation_subnet(
+                        state.is_izar(),
+                        committees.per_slot,
+                        slot,
+                        committee_index,
+                    ),
                 });
             }
         }
@@ -233,7 +250,9 @@ pub fn slot_votes(
 
     let committee = sync_committee_at(state, slot);
     let mut sync: Vec<SyncDuty> = Vec::new();
-    for validator_index in validators {
+    // [Modified in Izar:EIP8390] There is no sync committee.
+    let sync_members: &[u64] = if state.is_izar() { &[] } else { validators };
+    for validator_index in sync_members {
         let Some(validator) = state.validators.get(at(*validator_index)) else {
             continue;
         };
@@ -259,6 +278,7 @@ pub fn slot_votes(
         attestation,
         attesters,
         sync,
+        izar: state.is_izar(),
     })
 }
 
@@ -285,9 +305,15 @@ pub fn is_sync_committee_aggregator(selection_proof: &[u8; 96]) -> bool {
 }
 
 /// A one-voter aggregate from a duty and its signature: the form in which a validator's
-/// own vote enters the store and the pool.
+/// own vote enters the store and the pool. In Izar the signature is the leanXMSS one, and
+/// the vote is pooled as the `SingleAttestation` it came in ([`Pool::insert_single`]).
 #[must_use]
-pub fn single_vote(duty: &AttesterDuty, data: AttestationData, signature: [u8; 96]) -> Attestation {
+pub fn single_vote(
+    duty: &AttesterDuty,
+    data: AttestationData,
+    signature: [u8; 96],
+    xmss_signature: Option<&XmssSignature>,
+) -> Attestation {
     let mut aggregation_bits = ProgressiveBitlist::with_length(duty.committee_len);
     let _ = aggregation_bits.set(duty.position, true);
     let mut committee_bits = SszBitvector::new();
@@ -297,6 +323,7 @@ pub fn single_vote(duty: &AttesterDuty, data: AttestationData, signature: [u8; 9
         data,
         signature,
         committee_bits,
+        xmss_signatures: xmss_signature.map(|signature| vec![signature.clone()].into()),
     }
 }
 
@@ -360,6 +387,9 @@ pub fn ptc_vote(
 pub struct Pool {
     /// By what was attested, then by committee: the widest aggregate seen.
     attestations: HashMap<AttestationData, BTreeMap<u64, Attestation>>,
+    /// `[New in Izar:EIP8530]` By what was attested: the votes heard, one per attester.
+    /// leanXMSS signatures do not aggregate, so a block's attestation is made of them.
+    singles: HashMap<AttestationData, Vec<SingleAttestation>>,
     /// PTC messages by the block and slot they speak for, one per validator.
     payload_attestations: HashMap<(Bytes32, Slot), Vec<PayloadAttestationMessage>>,
     /// Sync contributions by the slot and block root signed, one per subcommittee.
@@ -410,6 +440,115 @@ impl Pool {
         } else if attestation.aggregation_bits.count_ones() > known.aggregation_bits.count_ones() {
             *known = attestation;
         }
+    }
+
+    /// Keeps a verified Izar vote, the first from its attester for that data.
+    pub fn insert_single(&mut self, single: SingleAttestation) {
+        let singles = self.singles.entry(single.data).or_default();
+        if !singles
+            .iter()
+            .any(|known| known.attester_index == single.attester_index)
+        {
+            singles.push(single);
+        }
+    }
+
+    /// `compute_block_attestations` over the votes held, for a block on `state` with no
+    /// attester slashing: one attestation per data, newest slot first and the most
+    /// attested first within a slot, of at most `MAX_ATTESTATIONS_IZAR` attestations and
+    /// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` signatures, of which
+    /// `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK` are the orbit's. An attestation is kept
+    /// when `includable` says the block still transitions with it.
+    fn block_attestations(
+        &self,
+        state: &BeaconState,
+        mut includable: impl FnMut(&Attestation) -> bool,
+    ) -> Vec<Attestation> {
+        let mut groups: Vec<(&AttestationData, &Vec<SingleAttestation>)> =
+            self.singles.iter().collect();
+        groups.sort_by_key(|(data, singles)| {
+            (
+                core::cmp::Reverse(data.slot),
+                core::cmp::Reverse(singles.len()),
+                data.beacon_block_root,
+            )
+        });
+        let mut cache = Vec::with_capacity(2);
+        let mut attestations = Vec::new();
+        let (mut signatures, mut orbit_signatures) = (0usize, 0usize);
+        for (data, singles) in groups {
+            if attestations.len() == MAX_ATTESTATIONS_IZAR {
+                break;
+            }
+            let Some(set) = helpers::attesting_set(state, data.target.epoch) else {
+                continue;
+            };
+            let committees = committees_of(&mut cache, state, data.target.epoch);
+            // `group_single_attestations`: the attesters still in their committee, within
+            // what the block has left.
+            let mut group: Vec<&SingleAttestation> = Vec::new();
+            let mut orbit = 0usize;
+            for single in singles {
+                if signatures + group.len() == MAX_ATTESTATION_SIGNATURES_PER_BLOCK {
+                    break;
+                }
+                let attester = single.attester_index;
+                if !committees
+                    .committee(data.slot, single.committee_index)
+                    .contains(&attester.0)
+                {
+                    continue;
+                }
+                // The orbit is sorted by validator index.
+                if set.orbit.binary_search(&attester).is_ok() {
+                    if orbit_signatures + orbit == MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK {
+                        continue;
+                    }
+                    orbit += 1;
+                }
+                group.push(single);
+            }
+            if group.is_empty() {
+                continue;
+            }
+            // `compute_attestation_from_group`: the committees' bits in committee order,
+            // the signatures in the order of their attesters' indices.
+            let mut aggregation_bits = ProgressiveBitlist::new();
+            let mut committee_bits = SszBitvector::new();
+            for committee_index in 0..committees.per_slot {
+                if !group
+                    .iter()
+                    .any(|single| single.committee_index == committee_index)
+                {
+                    continue;
+                }
+                let _ = committee_bits.set(at(committee_index), true);
+                for member in committees.committee(data.slot, committee_index) {
+                    aggregation_bits.push(group.iter().any(|single| {
+                        single.committee_index == committee_index
+                            && single.attester_index.0 == *member
+                    }));
+                }
+            }
+            group.sort_by_key(|single| single.attester_index);
+            let xmss_signatures: Vec<XmssSignature> = group
+                .iter()
+                .filter_map(|single| single.xmss_signature.clone())
+                .collect();
+            let attestation = Attestation {
+                aggregation_bits: aggregation_bits.into(),
+                data: *data,
+                signature: [0; 96],
+                committee_bits,
+                xmss_signatures: Some(xmss_signatures.into()),
+            };
+            if includable(&attestation) {
+                signatures += group.len();
+                orbit_signatures += orbit;
+                attestations.push(attestation);
+            }
+        }
+        attestations
     }
 
     /// Keeps a verified PTC message, the first from its validator for that block.
@@ -502,6 +641,8 @@ impl Pool {
     pub fn prune(&mut self, current_slot: Slot) {
         self.attestations
             .retain(|data, _| data.slot.0 + ATTESTATION_RETENTION >= current_slot.0);
+        self.singles
+            .retain(|data, _| data.slot.0 + ATTESTATION_RETENTION >= current_slot.0);
         self.payload_attestations
             .retain(|(_, slot), _| slot.0 + NEXT_BLOCK_RETENTION >= current_slot.0);
         self.contributions
@@ -528,6 +669,7 @@ impl Pool {
                     data: *data,
                     signature: bls.aggregate_signatures(&signatures)?,
                     committee_bits,
+                    xmss_signatures: None,
                 })
             })
             .collect();
@@ -699,6 +841,9 @@ pub struct ProposalContext {
     /// Whether the slot is a Heze one: which `ExecutionRequests` the payload's are read
     /// into.
     pub heze: bool,
+    /// Whether the slot is an Izar one: the same for its two request lists, and what the
+    /// proposer signs and reveals with.
+    pub izar: bool,
 }
 
 impl ProposalContext {
@@ -782,6 +927,7 @@ pub fn proposal_context(
         parent_gas_limit: parent_bid.gas_limit,
         signing: Signing::of(&state),
         heze: state.is_heze(),
+        izar: state.is_izar(),
     }))
 }
 
@@ -820,7 +966,8 @@ pub fn proposer_preferences(
 }
 
 /// The bid of a proposer that builds its own payload: no builder, no value, and the point
-/// at infinity for a signature.
+/// at infinity for a signature — in Izar the empty leanXMSS signature
+/// (`[Modified in Izar:EIP8530]`).
 #[must_use]
 pub fn self_build_bid(
     context: &ProposalContext,
@@ -843,9 +990,17 @@ pub fn self_build_bid(
         blob_kzg_commitments: blob_kzg_commitments.into(),
         execution_requests_root: helpers::root(execution_requests),
     };
+    if context.izar {
+        return SignedExecutionPayloadBid {
+            message,
+            signature: [0; 96],
+            xmss_signature: Some(XmssSignature::default()),
+        };
+    }
     SignedExecutionPayloadBid {
         message,
         signature: G2_POINT_AT_INFINITY,
+        xmss_signature: None,
     }
 }
 
@@ -855,6 +1010,9 @@ pub fn self_build_bid(
 pub struct BlockInputs {
     /// The proposer's signature over the epoch.
     pub randao_reveal: [u8; 96],
+    /// `[Modified in Izar:EIP8530]` The proposer's VRF proof for the slot, which is the
+    /// reveal there.
+    pub vrf_reveal: Option<VrfProof>,
     /// Thirty-two bytes of the proposer's choosing.
     pub graffiti: Bytes32,
     /// The bid for the payload: [`self_build_bid`]'s, or a builder's.
@@ -883,6 +1041,7 @@ pub fn produce_block(
 ) -> Result<BeaconBlock, Invalid> {
     let BlockInputs {
         randao_reveal,
+        vrf_reveal,
         graffiti,
         bid,
     } = inputs;
@@ -894,35 +1053,42 @@ pub fn produce_block(
     process_slots(config, bls, &mut state, context.slot)?;
 
     let parent_execution_requests = if context.build_on_full {
-        let requests = store
+        store
             .payload_requests(&context.parent_root)
             .cloned()
-            .ok_or(Invalid("the parent's payload left the store"))?;
-        // A full parent from before Heze holds the Gloas container; the first Heze
-        // block carries the same requests in the new one, with no registration request.
-        if state.is_heze() {
-            requests.into_heze()
-        } else {
-            requests
-        }
+            .ok_or(Invalid("the parent's payload left the store"))?
     } else {
-        ExecutionRequests::empty(state.is_heze())
+        ExecutionRequests::empty(false)
+    };
+    // A full parent from before a fork holds the earlier container; the first block
+    // after it carries the same requests in the new one, with none of the new kinds.
+    let parent_execution_requests = if state.is_izar() {
+        parent_execution_requests.into_izar()
+    } else if state.is_heze() {
+        parent_execution_requests.into_heze()
+    } else {
+        parent_execution_requests
     };
 
     let mut scratch = state.clone();
     let mut committees = Vec::with_capacity(2);
-    let attestations: Vec<Attestation> = pool
-        .on_chain_aggregates(bls)
-        .into_iter()
-        .filter(|attestation| {
-            process_attestation(bls, &mut scratch, attestation, parent_slot, &mut committees)
-                .is_ok()
-        })
-        .take(MAX_ATTESTATIONS_ELECTRA)
-        .collect();
+    let mut includable = |attestation: &Attestation| {
+        process_attestation(bls, &mut scratch, attestation, parent_slot, &mut committees).is_ok()
+    };
+    // [Modified in Izar:EIP8530:EIP8558] Made of the votes themselves, not of aggregates.
+    let attestations: Vec<Attestation> = if state.is_izar() {
+        pool.block_attestations(&state, includable)
+    } else {
+        pool.on_chain_aggregates(bls)
+            .into_iter()
+            .filter(|attestation| includable(attestation))
+            .take(MAX_ATTESTATIONS_ELECTRA)
+            .collect()
+    };
     drop(scratch);
     let previous_slot = Slot(context.slot.0 - 1);
-    let payload_attestations = if parent_slot == previous_slot {
+    // [Modified in Izar:EIP8530] A block carries no payload attestation.
+    let payload_attestations = if parent_slot == previous_slot && !state.is_izar() {
         pool.payload_attestations(bls, parent_state, context.parent_root, parent_slot)
     } else {
         Vec::new()
@@ -932,6 +1098,7 @@ pub fn produce_block(
                 payload_attestations: Vec<PayloadAttestation>,
                 sync_aggregate| BeaconBlockBody {
         randao_reveal,
+        vrf_reveal: vrf_reveal.clone(),
         eth1_data: state.eth1_data,
         graffiti,
         proposer_slashings: Default::default(),
@@ -1005,6 +1172,14 @@ mod tests {
     struct CountingBls;
 
     impl Bls for CountingBls {
+        fn xmss_verify(
+            &self,
+            _: &verity_types::beacon::XmssPubkey,
+            _: &[u8; 40],
+            _: &verity_types::beacon::XmssSignature,
+        ) -> bool {
+            true
+        }
         fn verify(&self, _: &[u8; 48], _: &[u8; 32], _: &[u8; 96]) -> bool {
             true
         }
@@ -1045,6 +1220,7 @@ mod tests {
             },
             data(slot),
             [1; 96],
+            None,
         );
         for position in positions {
             let _ = attestation.aggregation_bits.set(*position, true);
@@ -1126,6 +1302,7 @@ mod tests {
         let mut pool = Pool::default();
         pool.insert_attestation(&CountingBls, vote(5, 0, 2, &[0]));
         pool.insert_payload_attestation(PayloadAttestationMessage {
+            xmss_signature: None,
             validator_index: ValidatorIndex(3),
             data: PayloadAttestationData {
                 beacon_block_root: [1; 32],

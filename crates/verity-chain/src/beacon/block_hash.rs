@@ -183,6 +183,15 @@ fn requests_hash(requests: &ExecutionRequests) -> Bytes32 {
             || (true, Vec::new()),
             |list| (list.is_empty(), list.to_ssz()),
         ),
+        // [New in Izar:EIP8531:EIP8148] Types 0x07 and 0x08.
+        requests.voluntary_exits.as_ref().map_or_else(
+            || (true, Vec::new()),
+            |list| (list.is_empty(), list.to_ssz()),
+        ),
+        requests.sweep_thresholds.as_ref().map_or_else(
+            || (true, Vec::new()),
+            |list| (list.is_empty(), list.to_ssz()),
+        ),
     ];
     let mut hashes = Vec::new();
     for (request_type, (empty, ssz)) in (0u8..).zip(&lists) {
@@ -375,6 +384,8 @@ mod tests {
             slot_number: 123_456,
         };
         let requests = ExecutionRequests {
+            sweep_thresholds: None,
+            voluntary_exits: None,
             validator_pq_registrations: None,
             builder_pq_registrations: None,
             deposits: ProgressiveList::new(),

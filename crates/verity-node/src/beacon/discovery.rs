@@ -95,21 +95,29 @@ impl Discovery {
     }
 }
 
-/// The libp2p identity and TCP address of a record on `fork_digest`; `None` for a record
-/// on another fork, without `eth2`, without an IPv4 address and TCP port, or with a key
-/// that is not secp256k1.
+/// The libp2p identity and address of a record on `fork_digest`; `None` for a record on
+/// another fork, without `eth2`, without an IPv4 address and a port, or with a key that
+/// is not secp256k1.
+///
+/// The address is the QUIC one when the record has a `quic` port, and the TCP one
+/// otherwise. Lodestar refuses `/yamux/1.0.0` on a TCP connection it did not dial and
+/// closes it; over QUIC, which needs no multiplexer, it stays.
 fn dialable(record: &discv5::Enr, fork_digest: ForkDigest) -> Option<(PeerId, Multiaddr)> {
     // `ENRForkID`: the digest, then the next fork's version and epoch.
     let eth2 = record.get_decodable::<[u8; 16]>("eth2")?.ok()?;
     if eth2[..4] != fork_digest {
         return None;
     }
-    let (ip, port) = (record.ip4()?, record.tcp4()?);
+    let ip = record.ip4()?;
+    let transport = match record.get_decodable::<u16>("quic") {
+        Some(Ok(port)) => format!("udp/{port}/quic-v1"),
+        _ => format!("tcp/{}", record.tcp4()?),
+    };
     let public =
         identity::secp256k1::PublicKey::try_from_bytes(record.public_key().encode().as_ref())
             .ok()?;
     let peer = identity::PublicKey::from(public).to_peer_id();
-    let address = Multiaddr::from_str(&format!("/ip4/{ip}/tcp/{port}/p2p/{peer}")).ok()?;
+    let address = Multiaddr::from_str(&format!("/ip4/{ip}/{transport}/p2p/{peer}")).ok()?;
     Some((peer, address))
 }
 
@@ -127,6 +135,8 @@ mod tests {
             gloas_fork_epoch: 0,
             next_fork_version: None,
             next_fork_epoch: u64::MAX,
+            izar_fork_version: None,
+            izar_fork_epoch: u64::MAX,
             blob_schedule: Vec::new(),
             electra_blob_parameters: verity_types::beacon::BlobParameters {
                 epoch: 0,
@@ -148,17 +158,35 @@ mod tests {
             next_fork_digest: [0; 4],
             custody_group_count: 8,
             all_subnets: true,
+            izar: false,
         }
     }
 
     #[test]
-    fn should_dial_a_record_on_this_fork_at_its_tcp_address() {
+    fn should_dial_a_record_on_this_fork_at_its_quic_address() {
         let keypair = Keypair::generate_secp256k1();
         let address = Some(Ipv4Addr::new(10, 0, 0, 7));
         let (record, _) = local_record(&keypair, &fields(address, 9000), &spec()).expect("record");
 
         let (peer, dial) = dialable(&record, DIGEST).expect("dialable");
         assert_eq!(peer, keypair.public().to_peer_id());
+        assert_eq!(
+            dial.to_string(),
+            format!("/ip4/10.0.0.7/udp/9001/quic-v1/p2p/{peer}")
+        );
+
+        // A record without a QUIC port is dialled over TCP.
+        let eth2 = record
+            .get_decodable::<[u8; 16]>("eth2")
+            .expect("eth2")
+            .expect("sixteen bytes");
+        let tcp_only = discv5::Enr::builder()
+            .ip4(Ipv4Addr::new(10, 0, 0, 7))
+            .tcp4(9000)
+            .add_value("eth2", &eth2)
+            .build(&discv5::enr::CombinedKey::generate_secp256k1())
+            .expect("a record");
+        let (peer, dial) = dialable(&tcp_only, DIGEST).expect("dialable");
         assert_eq!(
             dial.to_string(),
             format!("/ip4/10.0.0.7/tcp/9000/p2p/{peer}")

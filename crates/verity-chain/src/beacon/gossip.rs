@@ -257,7 +257,13 @@ pub fn on_single_attestation(
         "the attestation names a committee that does not exist"
     );
     ensure!(
-        subnet == attestation_subnet(committees.per_slot, data.slot, single.committee_index),
+        subnet
+            == attestation_subnet(
+                state.is_izar(),
+                committees.per_slot,
+                data.slot,
+                single.committee_index
+            ),
         "the attestation is on the wrong subnet"
     );
     let committee = committees.committee(data.slot, single.committee_index);
@@ -272,9 +278,20 @@ pub fn on_single_attestation(
         committee_len: committee.len(),
         subnet,
     };
-    let attestation = single_vote(&duty, *data, single.signature);
+    let attestation = single_vote(
+        &duty,
+        *data,
+        single.signature,
+        single.xmss_signature.as_ref(),
+    );
     store.on_attestation(config, bls, &attestation)?;
-    pool.insert_attestation(bls, attestation);
+    // [Modified in Izar:EIP8530] A leanXMSS vote is pooled as it came: a block's
+    // attestation is made of the votes, each with its own signature.
+    if single.xmss_signature.is_some() {
+        pool.insert_single(single.clone());
+    } else {
+        pool.insert_attestation(bls, attestation);
+    }
     payload_vote_is_judged(store, data.index, &data.beacon_block_root)?;
     seen.attesters.insert(key);
     Ok(())
@@ -577,10 +594,14 @@ pub fn on_proposer_preferences(
     );
     let pubkey = helpers::validator(state, preferences.validator_index.0)?.pubkey;
     ensure!(
-        bls.verify(
+        helpers::is_valid_signature(
+            bls,
+            state,
             &pubkey,
-            &Signing::of(state).root(helpers::DOMAIN_PROPOSER_PREFERENCES, epoch, preferences),
-            &signed.signature
+            preferences,
+            helpers::domain(state, helpers::DOMAIN_PROPOSER_PREFERENCES, epoch),
+            &signed.signature,
+            signed.xmss_signature.as_ref(),
         ),
         "the preferences' signature is invalid"
     );
@@ -751,10 +772,14 @@ pub fn on_bid(
         helpers::current_epoch(&state),
     );
     ensure!(
-        bls.verify(
+        helpers::is_valid_signature(
+            bls,
+            &state,
             &builder.pubkey,
-            &helpers::signing_root(bid, domain),
-            &signed.signature
+            bid,
+            domain,
+            &signed.signature,
+            signed.xmss_signature.as_ref(),
         ),
         "the bid's signature is invalid"
     );

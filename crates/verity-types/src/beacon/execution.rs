@@ -4,9 +4,10 @@
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::{ProgressiveList, SszList};
 
-use super::layout::{forked, layout, offset_at};
+use super::layout::{forked, layout, offset_at, signed};
 use super::limit::Limited;
 use super::preset::{self, BYTES_PER_LOGS_BLOOM, MAX_EXTRA_DATA_BYTES};
+use super::xmss::{XmssPubkey, XmssSignature};
 use super::{
     BlsPubkey, BlsSignature, BuilderDepositRequest, BuilderExitRequest, BuilderIndex,
     ExecutionAddress, Gwei, KzgCommitment,
@@ -68,10 +69,27 @@ pub struct BuilderPqRegistrationRequest {
     pub pq_data: [u8; 40],
 }
 
+/// A validator's exit, delivered by the execution layer (Izar, EIP-8531): the system
+/// contract verified the validator's signature and emits the request without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct VoluntaryExitRequest {
+    pub pubkey: XmssPubkey,
+}
+
+/// A validator's request to set its sweep threshold (Izar, EIP-8148).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct SetSweepThresholdRequest {
+    pub source_address: ExecutionAddress,
+    pub validator_pubkey: XmssPubkey,
+    pub threshold: Gwei,
+}
+
 /// Everything the execution layer asks the beacon chain to do for one payload.
 ///
 /// Heze adds the two lists of registration requests: they are `Some` in a Heze value and
 /// `None` in a Gloas one, and that is what tells the two apart (see [`super::layout`]).
+/// Izar adds the voluntary exits and the sweep thresholds the same way, and keeps the
+/// registration lists, which it no longer processes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionRequests {
     pub deposits: ProgressiveList<DepositRequest>,
@@ -81,13 +99,45 @@ pub struct ExecutionRequests {
     pub builder_exits: BuilderExitRequests,
     pub validator_pq_registrations: Option<ValidatorPqRegistrationRequests>,
     pub builder_pq_registrations: Option<BuilderPqRegistrationRequests>,
+    pub voluntary_exits: Option<VoluntaryExitRequests>,
+    pub sweep_thresholds: Option<SweepThresholdRequests>,
 }
 
 impl ExecutionRequests {
-    /// Whether these are Heze requests.
+    /// Whether these are requests of Heze or a later fork.
     #[must_use]
     pub const fn is_heze(&self) -> bool {
         self.validator_pq_registrations.is_some()
+    }
+
+    /// Whether these are Izar requests.
+    #[must_use]
+    pub const fn is_izar(&self) -> bool {
+        self.voluntary_exits.is_some()
+    }
+
+    /// The same requests as the Heze container, which is what a bid from before Izar
+    /// committed to (`compute_pre_fork_execution_requests_root`).
+    #[must_use]
+    pub fn as_heze(&self) -> Self {
+        Self {
+            voluntary_exits: None,
+            sweep_thresholds: None,
+            ..self.clone()
+        }
+    }
+
+    /// The same requests as the Izar container, with no voluntary exit or sweep threshold
+    /// request when they had none: what a proposer makes of a parent's requests from
+    /// before the fork, and `ExecutionRequests.empty()` of Izar from `empty(true)`.
+    #[must_use]
+    pub fn into_izar(self) -> Self {
+        let heze = self.into_heze();
+        Self {
+            voluntary_exits: Some(heze.voluntary_exits.unwrap_or_default()),
+            sweep_thresholds: Some(heze.sweep_thresholds.unwrap_or_default()),
+            ..heze
+        }
     }
 
     /// `ExecutionRequests.empty()` of the fork `heze` says.
@@ -101,6 +151,8 @@ impl ExecutionRequests {
             builder_exits: Default::default(),
             validator_pq_registrations: heze.then(Default::default),
             builder_pq_registrations: heze.then(Default::default),
+            voluntary_exits: None,
+            sweep_thresholds: None,
         }
     }
 
@@ -111,6 +163,8 @@ impl ExecutionRequests {
         Self {
             validator_pq_registrations: None,
             builder_pq_registrations: None,
+            voluntary_exits: None,
+            sweep_thresholds: None,
             ..self.clone()
         }
     }
@@ -139,6 +193,8 @@ layout! {
     absent {
         validator_pq_registrations: None,
         builder_pq_registrations: None,
+        voluntary_exits: None,
+        sweep_thresholds: None,
     }
 }
 
@@ -153,15 +209,37 @@ layout! {
         validator_pq_registrations: ValidatorPqRegistrationRequests,
         builder_pq_registrations: BuilderPqRegistrationRequests,
     }
+    absent {
+        voluntary_exits: None,
+        sweep_thresholds: None,
+    }
+}
+
+layout! {
+    #[ssz(progressive_container)]
+    IzarRequests of ExecutionRequests {
+        deposits: ProgressiveList<DepositRequest>,
+        withdrawals: WithdrawalRequests,
+        consolidations: ConsolidationRequests,
+        builder_deposits: BuilderDepositRequests,
+        builder_exits: BuilderExitRequests,
+        validator_pq_registrations: ValidatorPqRegistrationRequests,
+        builder_pq_registrations: BuilderPqRegistrationRequests,
+        voluntary_exits: VoluntaryExitRequests,
+        sweep_thresholds: SweepThresholdRequests,
+    }
     absent {}
 }
 
-/// Every field is a list, so the fixed part is one offset each: seven in Heze, and the
-/// first of them says so.
+/// Every field is a list, so the fixed part is one offset each: seven in Heze and nine
+/// in Izar, and the first of them says so.
 const HEZE_REQUESTS_FIXED_LENGTH: usize = 28;
+const IZAR_REQUESTS_FIXED_LENGTH: usize = 36;
 
-forked!(ExecutionRequests: GloasRequests, HezeRequests, |bytes| {
-    if offset_at(bytes, 0) == Some(HEZE_REQUESTS_FIXED_LENGTH) {
+forked!(ExecutionRequests { is_izar => IzarRequests, is_heze => HezeRequests, _ => GloasRequests }, |bytes| {
+    if offset_at(bytes, 0) == Some(IZAR_REQUESTS_FIXED_LENGTH) {
+        IzarRequests::from_ssz_bytes(bytes).map(IzarRequests::into_container)
+    } else if offset_at(bytes, 0) == Some(HEZE_REQUESTS_FIXED_LENGTH) {
         HezeRequests::from_ssz_bytes(bytes).map(HezeRequests::into_container)
     } else {
         GloasRequests::from_ssz_bytes(bytes).map(GloasRequests::into_container)
@@ -215,11 +293,21 @@ pub struct ExecutionPayloadBid {
 }
 
 /// A bid and the builder's signature over it — the `execution_payload_bid` gossip payload.
-#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+/// Signed with BLS, or from Izar on with leanXMSS.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedExecutionPayloadBid {
     pub message: ExecutionPayloadBid,
     pub signature: BlsSignature,
+    pub xmss_signature: Option<XmssSignature>,
 }
+
+signed!(
+    SignedExecutionPayloadBid {
+        message: ExecutionPayloadBid,
+    },
+    GloasSignedBid,
+    IzarSignedBid
+);
 
 /// The revealed payload for a beacon block that committed to its bid.
 #[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
@@ -233,12 +321,22 @@ pub struct ExecutionPayloadEnvelope {
 }
 
 /// An envelope and the builder's signature over it — the `execution_payload` gossip payload
-/// and the chunk type of the two `ExecutionPayloadEnvelopesBy*` protocols.
-#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+/// and the chunk type of the two `ExecutionPayloadEnvelopesBy*` protocols. Signed with
+/// BLS, or from Izar on with leanXMSS.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedExecutionPayloadEnvelope {
     pub message: ExecutionPayloadEnvelope,
     pub signature: BlsSignature,
+    pub xmss_signature: Option<XmssSignature>,
 }
+
+signed!(
+    SignedExecutionPayloadEnvelope {
+        message: ExecutionPayloadEnvelope,
+    },
+    GloasSignedEnvelope,
+    IzarSignedEnvelope
+);
 
 /// `WithdrawalRequests`: at most `MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD` of them.
 pub type WithdrawalRequests =
@@ -284,6 +382,19 @@ pub type ValidatorPqRegistrationRequests = Limited<
 pub type BuilderPqRegistrationRequests = Limited<
     ProgressiveList<BuilderPqRegistrationRequest>,
     { preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD },
+>;
+
+/// `VoluntaryExitRequests`: at most `MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD` of them.
+pub type VoluntaryExitRequests = Limited<
+    ProgressiveList<VoluntaryExitRequest>,
+    { preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD },
+>;
+
+/// `SweepThresholdRequests`: at most `MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD` of
+/// them.
+pub type SweepThresholdRequests = Limited<
+    ProgressiveList<SetSweepThresholdRequest>,
+    { preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD },
 >;
 
 #[cfg(test)]

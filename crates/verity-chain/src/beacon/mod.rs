@@ -18,6 +18,15 @@
 //! upgrade itself ([`upgrade_to_heze`]) at the first slot of `HEZE_FORK_EPOCH`. Fork
 //! choice and gossip validation are unchanged.
 //!
+//! # Izar
+//!
+//! Izar (`specs/izar/` at tag `v1.7.2`, `docs/design/izar.md`) is switched the same way, on
+//! `BeaconState::is_izar`: leanXMSS signatures asked of [`Bls::xmss_verify`], a RANDAO
+//! reveal that is a VRF proof, an attesting set per epoch in place of every active
+//! validator, no sync committee, and voluntary exits and sweep thresholds as execution
+//! requests. `upgrade_to_izar` is not transcribed: [`process_slots`] refuses to cross
+//! `IZAR_FORK_EPOCH` with a state of an earlier fork.
+//!
 //! # Signatures are a capability, not a dependency
 //!
 //! The beacon transition cannot verify first and transition after, the way the lean one
@@ -69,7 +78,8 @@ use libssz_merkle::{HashTreeRoot, Sha2Hasher};
 use libssz_types::{ProgressiveList, SszList};
 use verity_types::Slot;
 use verity_types::beacon::{
-    BeaconState, BlsPubkey, BlsSignature, Eth1Data, Fork, SignedBeaconBlock,
+    BeaconState, BlsPubkey, BlsSignature, Eth1Data, Fork, SignedBeaconBlock, XmssPubkey,
+    XmssSignature,
 };
 
 pub use config::ChainConfig;
@@ -100,9 +110,18 @@ macro_rules! ensure {
 }
 pub(crate) use ensure;
 
-/// The BLS operations the transition asks for. Malformed input is `false` / `None`, never
-/// an error: that is what the specification's `bls` functions return for it.
+/// The signature operations the transition asks for: BLS, and from Izar on leanXMSS.
+/// Malformed input is `false` / `None`, never an error: that is what the specification's
+/// `bls` and `xmss` functions return for it.
 pub trait Bls {
+    /// `xmss_verify` (`[New in Izar:EIP8530]`): whether `signature` is one of `message` by
+    /// `pubkey`, at the leaf the signature carries.
+    fn xmss_verify(
+        &self,
+        pubkey: &XmssPubkey,
+        message: &[u8; 40],
+        signature: &XmssSignature,
+    ) -> bool;
     /// `bls.Verify`.
     fn verify(&self, pubkey: &BlsPubkey, message: &[u8; 32], signature: &BlsSignature) -> bool;
     /// `bls.FastAggregateVerify`.
@@ -147,6 +166,12 @@ pub fn process_slots(
         {
             upgrade_to_heze(config, state);
         }
+        // `upgrade_to_izar` re-keys the whole registry and is not transcribed: a chain is
+        // joined at an Izar state. Crossing the fork is refused, not done wrongly.
+        ensure!(
+            state.is_izar() || helpers::current_epoch(state) < config.izar_fork_epoch,
+            "process_slots: the upgrade to Izar is not implemented"
+        );
     }
     Ok(())
 }
@@ -194,9 +219,16 @@ pub fn state_transition(
         helpers::DOMAIN_BEACON_PROPOSER,
         helpers::epoch_at(block.slot),
     );
-    let root = helpers::signing_root(block, domain);
     ensure!(
-        bls.verify(&proposer.pubkey, &root, &signed_block.signature),
+        helpers::is_valid_signature(
+            bls,
+            state,
+            &proposer.pubkey,
+            block,
+            domain,
+            &signed_block.signature,
+            signed_block.xmss_signature.as_ref(),
+        ),
         "the proposer's block signature is invalid"
     );
 

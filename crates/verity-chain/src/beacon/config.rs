@@ -20,6 +20,14 @@ pub struct ChainConfig {
     pub heze_fork_version: Version,
     /// `HEZE_FORK_EPOCH`: where a Gloas state is upgraded. `u64::MAX` is never.
     pub heze_fork_epoch: Epoch,
+    /// `IZAR_FORK_VERSION`.
+    pub izar_fork_version: Version,
+    /// `IZAR_FORK_EPOCH`. `u64::MAX` is never.
+    pub izar_fork_epoch: Epoch,
+    /// `CORE_SIZE` (Izar, EIP-8558).
+    pub core_size: u64,
+    /// `ORBIT_SIZE` (Izar, EIP-8558).
+    pub orbit_size: u64,
     /// `SLOT_DURATION_MS`.
     pub slot_duration_ms: u64,
     /// `SHARD_COMMITTEE_PERIOD`.
@@ -56,6 +64,10 @@ impl Default for ChainConfig {
             gloas_fork_epoch: u64::MAX,
             heze_fork_version: [8, 0, 0, 0],
             heze_fork_epoch: u64::MAX,
+            izar_fork_version: [9, 0, 0, 0],
+            izar_fork_epoch: u64::MAX,
+            core_size: 7168,
+            orbit_size: 1024,
             slot_duration_ms: 12_000,
             shard_committee_period: 256,
             min_validator_withdrawability_delay: 256,

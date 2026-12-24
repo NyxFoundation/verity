@@ -2,10 +2,15 @@
 //! validator record, headers, sync committees, and the Electra pending queues' elements.
 
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
-use libssz_types::{SszBitvector, SszVector};
+use libssz_types::{ProgressiveList, SszBitvector, SszVector};
 
+use super::limit::Limited;
+
+use super::layout::{forked, izar_form, layout, signed};
 use super::preset::{SYNC_COMMITTEE_SIZE, SYNC_SUBCOMMITTEE_SIZE};
-use super::{BlsPubkey, BlsSignature, Gwei, Version};
+use super::vrf::VrfRoot;
+use super::xmss::{XmssPubkey, XmssSignature};
+use super::{BlsPubkey, BlsSignature, ExecutionAddress, Gwei, Version};
 use crate::primitives::{Bytes32, Slot, ValidatorIndex};
 
 /// An epoch number. A bare `u64`, as the specification's arithmetic treats it.
@@ -28,7 +33,13 @@ pub struct Checkpoint {
 }
 
 /// One validator's registry record.
-#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+///
+/// Its own SSZ form is the one before Izar. Izar makes it a progressive container: the
+/// key is an `XMSSPubkey` — held here as the 48 bytes that name one (see [`super::xmss`])
+/// — and `version`, `vrf_root`, `execution_address` and `max_effective_balance` stand
+/// where `withdrawal_credentials` did. Each fork's value holds the other's fields at
+/// zero; an Izar state lists its validators as `Izar<Validator>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Validator {
     pub pubkey: BlsPubkey,
     pub withdrawal_credentials: Bytes32,
@@ -38,7 +49,53 @@ pub struct Validator {
     pub activation_epoch: Epoch,
     pub exit_epoch: Epoch,
     pub withdrawable_epoch: Epoch,
+    pub version: u8,
+    pub vrf_root: VrfRoot,
+    pub execution_address: ExecutionAddress,
+    pub max_effective_balance: Gwei,
 }
+
+layout! {
+    GloasValidator of Validator {
+        pubkey: BlsPubkey,
+        withdrawal_credentials: Bytes32,
+        effective_balance: Gwei,
+        slashed: bool,
+        activation_eligibility_epoch: Epoch,
+        activation_epoch: Epoch,
+        exit_epoch: Epoch,
+        withdrawable_epoch: Epoch,
+    }
+    absent {
+        version: 0,
+        vrf_root: [0; 40],
+        execution_address: [0; 20],
+        max_effective_balance: 0,
+    }
+}
+
+layout! {
+    #[ssz(progressive_container)]
+    IzarValidator of Validator {
+        version: u8,
+        pubkey: XmssPubkey,
+        vrf_root: VrfRoot,
+        execution_address: ExecutionAddress,
+        max_effective_balance: Gwei,
+        effective_balance: Gwei,
+        slashed: bool,
+        activation_eligibility_epoch: Epoch,
+        activation_epoch: Epoch,
+        exit_epoch: Epoch,
+        withdrawable_epoch: Epoch,
+    }
+    absent { withdrawal_credentials: [0; 32], }
+}
+
+forked!(Validator { _ => GloasValidator }, |bytes| {
+    GloasValidator::from_ssz_bytes(bytes).map(GloasValidator::into_container)
+});
+izar_form!(Validator: IzarValidator);
 
 /// The legacy deposit-contract view.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
@@ -58,18 +115,42 @@ pub struct BeaconBlockHeader {
     pub body_root: Bytes32,
 }
 
-/// A header and the proposer's signature over it.
-#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+/// A header and the proposer's signature over it: BLS, or from Izar on leanXMSS.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedBeaconBlockHeader {
     pub message: BeaconBlockHeader,
     pub signature: BlsSignature,
+    pub xmss_signature: Option<XmssSignature>,
 }
+
+signed!(
+    SignedBeaconBlockHeader {
+        message: BeaconBlockHeader,
+    },
+    GloasSignedHeader,
+    IzarSignedHeader
+);
+izar_form!(SignedBeaconBlockHeader: IzarSignedHeader);
 
 /// A sync committee: its members' keys and their aggregate.
 #[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
 pub struct SyncCommittee {
     pub pubkeys: SszVector<BlsPubkey, SYNC_COMMITTEE_SIZE>,
     pub aggregate_pubkey: BlsPubkey,
+}
+
+impl SyncCommittee {
+    /// The committee a state without one holds: Izar removes sync committees (EIP-8390).
+    #[must_use]
+    pub fn empty() -> Self {
+        match vec![[0; 48]; SYNC_COMMITTEE_SIZE].try_into() {
+            Ok(pubkeys) => Self {
+                pubkeys,
+                aggregate_pubkey: [0; 48],
+            },
+            Err(_) => unreachable!("the vector was built at its length"),
+        }
+    }
 }
 
 /// The sync committee's signature over the previous block root.
@@ -151,3 +232,24 @@ pub struct PendingConsolidation {
     pub source_index: ValidatorIndex,
     pub target_index: ValidatorIndex,
 }
+
+/// `AttestingSetIndices`: the validator indices of a core or an orbit, at most
+/// `ATTESTING_SET_LIMIT` of them (Izar, EIP-8558).
+pub type AttestingSetIndices =
+    Limited<ProgressiveList<ValidatorIndex>, { super::preset::ATTESTING_SET_LIMIT }>;
+
+/// The validators that attest in one epoch (Izar, EIP-8558). `core` is in core rank
+/// order, best first, as of the last update that ranked it; `orbit` is sorted by
+/// validator index; `orbit_candidate_count` is the number of candidates the orbit was
+/// drawn from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct AttestingSet {
+    pub epoch: Epoch,
+    pub core: AttestingSetIndices,
+    pub orbit: AttestingSetIndices,
+    pub orbit_candidate_count: u64,
+}
+
+/// `AttestingSets`: the attesting sets of the previous, current and next epochs, indexed
+/// by epoch modulo `ATTESTING_SET_EPOCHS`.
+pub type AttestingSets = SszVector<AttestingSet, { super::preset::ATTESTING_SET_EPOCHS }>;

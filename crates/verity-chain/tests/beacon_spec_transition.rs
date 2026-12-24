@@ -26,7 +26,7 @@ use verity_chain::beacon::{
     upgrade_to_heze,
 };
 use verity_types::Slot;
-use verity_types::beacon::{BeaconBlock, BeaconState, SignedBeaconBlock};
+use verity_types::beacon::{BeaconBlock, BeaconState, Izar, ProposerSlashing, SignedBeaconBlock};
 
 /// Applies `apply` to the case's `pre` state and compares with its `post`.
 fn transition(
@@ -50,6 +50,42 @@ fn operation<T: SszDecode>(
         let operation: T = required(case, input);
         transition(case, |state| apply(case, state, &operation))
     });
+}
+
+/// The operations Izar removes from a block: the sync aggregate (EIP-8390), voluntary
+/// exits (EIP-8531), and with BLS the credential changes and the payload attestations
+/// (EIP-8530). Its vectors have none of them.
+const REMOVED_IN_IZAR: &[&str] = &[
+    "bls_to_execution_change",
+    "payload_attestation",
+    "sync_aggregate",
+    "voluntary_exit",
+    "voluntary_exit_churn",
+];
+
+/// The two operations only the Izar vectors have.
+const IZAR_OPERATIONS: &[&str] = &["randao", "voluntary_exit_request"];
+
+#[test]
+fn should_match_the_spec_when_a_randao_reveal_is_processed() {
+    if !beacon_spec::is_izar() {
+        return;
+    }
+    operation("randao", "body", |case, state, body| {
+        block::process_randao(&Blst::of(case), state, body)
+    });
+}
+
+#[test]
+fn should_match_the_spec_when_a_voluntary_exit_request_is_processed() {
+    if !beacon_spec::is_izar() {
+        return;
+    }
+    operation(
+        "voluntary_exit_request",
+        "voluntary_exit_request",
+        |case, state, request| block::process_voluntary_exit_request(&config(case), state, request),
+    );
 }
 
 const OPERATIONS: &[&str] = &[
@@ -111,6 +147,9 @@ fn should_match_the_spec_when_a_block_header_is_processed() {
 
 #[test]
 fn should_match_the_spec_when_a_bls_to_execution_change_is_processed() {
+    if beacon_spec::is_izar() {
+        return;
+    }
     operation(
         "bls_to_execution_change",
         "address_change",
@@ -217,6 +256,9 @@ fn should_match_the_spec_when_a_parent_execution_payload_is_processed() {
 
 #[test]
 fn should_match_the_spec_when_a_payload_attestation_is_processed() {
+    if beacon_spec::is_izar() {
+        return;
+    }
     operation(
         "payload_attestation",
         "payload_attestation",
@@ -228,6 +270,17 @@ fn should_match_the_spec_when_a_payload_attestation_is_processed() {
 
 #[test]
 fn should_match_the_spec_when_a_proposer_slashing_is_processed() {
+    // A slashing is fixed-size and cannot say its own fork: the Izar one is read in its
+    // Izar form.
+    if beacon_spec::is_izar() {
+        return operation(
+            "proposer_slashing",
+            "proposer_slashing",
+            |case, state, slashing: &Izar<ProposerSlashing>| {
+                block::process_proposer_slashing(&config(case), &Blst::of(case), state, &slashing.0)
+            },
+        );
+    }
     operation(
         "proposer_slashing",
         "proposer_slashing",
@@ -239,6 +292,9 @@ fn should_match_the_spec_when_a_proposer_slashing_is_processed() {
 
 #[test]
 fn should_match_the_spec_when_a_sync_aggregate_is_processed() {
+    if beacon_spec::is_izar() {
+        return;
+    }
     operation(
         "sync_aggregate",
         "sync_aggregate",
@@ -248,6 +304,9 @@ fn should_match_the_spec_when_a_sync_aggregate_is_processed() {
 
 #[test]
 fn should_match_the_spec_when_a_voluntary_exit_is_processed() {
+    if beacon_spec::is_izar() {
+        return;
+    }
     for handler in ["voluntary_exit", "voluntary_exit_churn"] {
         operation(handler, "voluntary_exit", |case, state, exit| {
             block::process_voluntary_exit(&config(case), &Blst::of(case), state, exit)
@@ -275,6 +334,9 @@ fn should_match_the_spec_when_withdrawals_are_processed() {
 type EpochStep = fn(&Path, &mut BeaconState) -> Result<(), Invalid>;
 
 const EPOCH_STEPS: &[(&str, EpochStep)] = &[
+    ("attesting_set_update", |case, state| {
+        epoch::process_attesting_set_update(&config(case), state)
+    }),
     ("builder_pending_payments", |_, state| {
         epoch::process_builder_pending_payments(state);
         Ok(())
@@ -332,11 +394,18 @@ const EPOCH_STEPS: &[(&str, EpochStep)] = &[
 ];
 
 /// The steps the fork under test has: Heze drops `process_eth1_data_reset` (EIP-8015), and
-/// its vectors with it.
+/// its vectors with it; Izar adds `process_attesting_set_update` (EIP-8558).
 fn epoch_steps() -> impl Iterator<Item = &'static (&'static str, EpochStep)> {
+    let (heze, izar) = (beacon_spec::is_heze(), beacon_spec::is_izar());
     EPOCH_STEPS
         .iter()
-        .filter(|(handler, _)| !(beacon_spec::is_heze() && *handler == "eth1_data_reset"))
+        .filter(move |(handler, _)| match *handler {
+            "eth1_data_reset" => !(heze || izar),
+            "attesting_set_update" => izar,
+            // The Izar vectors hold none for this step.
+            "pending_consolidations" => !izar,
+            _ => true,
+        })
 }
 
 #[test]
@@ -502,7 +571,9 @@ fn should_match_the_spec_when_blocks_cross_from_gloas_into_heze() {
 /// - Gloas's `fork` and `transition` start from a Fulu state and cross into Gloas. Verity
 ///   joins from a Gloas checkpoint and has no pre-Gloas container (`gloas-interop.md`,
 ///   decision 1), so it can neither decode their inputs nor run `upgrade_to_gloas`.
-///   Heze's start from a Gloas state, and are replayed above;
+///   Heze's start from a Gloas state, and are replayed above. Izar's start from a Heze
+///   state and need `upgrade_to_izar`, which is not transcribed (`izar.md`): a chain is
+///   joined at an Izar state;
 /// - `light_client` is Merkle proofs for the light-client protocol, which Verity does
 ///   not serve.
 const NOT_REPLAYED: &[&str] = &["fork", "light_client", "transition"];
@@ -526,6 +597,8 @@ fn should_account_for_every_runner_the_vectors_hold() {
         return;
     };
     let mut accounted: Vec<&str> = REPLAYED.iter().chain(NOT_REPLAYED).copied().collect();
+    // The Izar vectors hold no light-client runner.
+    accounted.retain(|runner| !(beacon_spec::is_izar() && *runner == "light_client"));
     accounted.sort_unstable();
     if beacon_spec::is_heze() {
         assert_eq!(beacon_spec::handlers(&root, "fork"), ["fork"]);
@@ -549,8 +622,12 @@ fn should_name_every_handler_the_vectors_hold() {
     let mut operations = OPERATIONS.to_vec();
     if beacon_spec::is_heze() {
         operations.extend(HEZE_OPERATIONS);
-        operations.sort_unstable();
     }
+    if beacon_spec::is_izar() {
+        operations.retain(|operation| !REMOVED_IN_IZAR.contains(operation));
+        operations.extend(IZAR_OPERATIONS);
+    }
+    operations.sort_unstable();
     for (runner, named) in [
         ("operations", operations.as_slice()),
         ("epoch_processing", epoch_steps.as_slice()),
