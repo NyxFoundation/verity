@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Starts the local Izar devnet of docs/design/izar.md ("On a devnet") from nothing:
+# three clients over geth through Kurtosis, then Verity on the enclave's docker network
+# as the validator of the 32 genesis accounts no other client holds.
+#
+# Needs docker, kurtosis, jq and yq. Run from anywhere; state goes to $WORK. Verity's
+# image is built from this checkout unless IMAGE names one that exists.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+
+ENCLAVE=${ENCLAVE:-izar}
+WORK=${WORK:-$repo/target/devnet-izar}
+IMAGE=${IMAGE:-}
+# ethereum-package, branch izar-v1.7.3. Fetched here and run from the directory: Kurtosis
+# clones a package again for every enclave, and gives up on a slow connection.
+PACKAGE_REPO=https://github.com/ethpandaops/ethereum-package.git
+PACKAGE_REV=9c91b4e40ff8f3872b2b12198f3ae38ddea147a4
+VAL_TOOLS=ghcr.io/ethpandaops/eth2-val-tools:master
+# The ranges network_params.yaml has the network's keys built over; a key over another
+# range is another key.
+RANGE=0:16383
+# Verity's accounts: the tail of network_params.yaml's preregistered_validator_count.
+FIRST=9184
+LAST=9216
+
+if kurtosis enclave inspect "$ENCLAVE" >/dev/null 2>&1; then
+  echo "enclave $ENCLAVE exists: $here/down.sh first" >&2
+  exit 1
+fi
+# A new network: nothing of the last one is kept, its slashing-protection record included.
+rm -rf "$WORK/genesis" "$WORK/jwt" "$WORK"/validator-keys.txt*
+mkdir -p "$WORK"
+
+if [ -z "$IMAGE" ]; then
+  IMAGE=verity:izar-devnet
+  docker build -t "$IMAGE" "$repo"
+fi
+package=$WORK/ethereum-package
+if [ "$(git -C "$package" rev-parse HEAD 2>/dev/null)" != "$PACKAGE_REV" ]; then
+  rm -rf "$package"
+  git init -q "$package"
+  git -C "$package" fetch -q --depth 1 "$PACKAGE_REPO" "$PACKAGE_REV"
+  git -C "$package" checkout -q FETCH_HEAD
+fi
+kurtosis run --enclave "$ENCLAVE" "$package" --args-file "$here/network_params.yaml"
+
+kurtosis files download "$ENCLAVE" el_cl_genesis_data "$WORK/genesis"
+kurtosis files download "$ENCLAVE" jwt_file "$WORK/jwt"
+
+# The node whose geth Verity takes over holds no validators.
+kurtosis service stop "$ENCLAVE" cl-4-lighthouse-geth
+
+docker run --rm "$VAL_TOOLS" pq-seeds \
+  --mnemonic "$(yq -r '.[0].mnemonic' "$WORK/genesis/mnemonics.yaml")" \
+  --chain-id "$(yq -r '.DEPOSIT_CHAIN_ID' "$WORK/genesis/config.yaml")" \
+  --source-min "$FIRST" --source-max "$LAST" |
+  jq -r '"\(.xmss_seed) \(.vrf_seed)"' >"$WORK/validator-keys.txt"
+
+address() {
+  docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+    "$(docker ps -q --filter "name=^$1--")"
+}
+cl=$(address cl-1-lighthouse-geth)
+el=$(address el-4-geth-lighthouse)
+own=${cl%.*}.200
+enr=$(curl -fsS "$(kurtosis port print "$ENCLAVE" cl-1-lighthouse-geth http)/eth/v1/node/identity" | jq -r .data.enr)
+
+docker rm -f "verity-$ENCLAVE" >/dev/null 2>&1 || true
+docker run -d --name "verity-$ENCLAVE" --network "kt-$ENCLAVE" --ip "$own" \
+  -v "$WORK:/data" "$IMAGE" beacon \
+  --network-config /data/genesis/config.yaml \
+  --checkpoint-sync-url "http://$cl:4000" \
+  --bootnode "$enr" --enr-address "$own" \
+  --execution-endpoint "http://$el:8551" --jwt-secret /data/jwt/jwtsecret \
+  --validator-keys /data/validator-keys.txt \
+  --xmss-leaves "$RANGE" --vrf-slots "$RANGE" \
+  --fee-recipient 0x8943545177806ED17B9F23F0a21ee5948eCaa776
+
+echo "started: docker logs -f verity-$ENCLAVE; $here/check.sh"

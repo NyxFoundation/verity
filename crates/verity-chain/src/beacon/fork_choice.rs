@@ -1465,7 +1465,9 @@ impl Store {
 
         // Who votes, for what, with how much, and what a slot's committee weighs: fixed
         // for the whole descent.
-        let mut voters: Vec<(Node, u64)> = Vec::new();
+        // Votes for one node are one entry: every use of them is a sum of balances, and an
+        // attesting set of thousands votes for a handful of nodes.
+        let mut support: HashMap<Node, u64> = HashMap::new();
         let mut committee_weight = 0;
         if let Some(justified) = self.blocks.get(&justified_root) {
             let state = &justified.state;
@@ -1498,12 +1500,13 @@ impl Store {
                     .get(&index)
                     .and_then(|message| self.supported_node(message))
                 {
-                    voters.push((node, validator.effective_balance));
+                    *support.entry(node).or_default() += validator.effective_balance;
                 }
             }
             // `calculate_committee_fraction`'s committee weight.
             committee_weight = total.max(helpers::EFFECTIVE_BALANCE_INCREMENT) / SLOTS_PER_EPOCH;
         }
+        let voters: Vec<(Node, u64)> = support.into_iter().collect();
         let boost = self
             .should_apply_proposer_boost(&voters, committee_weight)
             .then(|| {
@@ -1681,8 +1684,6 @@ pub(crate) mod tests {
 
     fn requests() -> ExecutionRequests {
         ExecutionRequests {
-            sweep_thresholds: None,
-            voluntary_exits: None,
             validator_pq_registrations: None,
             builder_pq_registrations: None,
             deposits: ProgressiveList::new(),

@@ -21,8 +21,6 @@ fn vector<T: Clone, V: TryFrom<Vec<T>>>(value: T, length: usize) -> V {
 
 fn requests() -> ExecutionRequests {
     ExecutionRequests {
-        sweep_thresholds: None,
-        voluntary_exits: None,
         validator_pq_registrations: None,
         builder_pq_registrations: None,
         deposits: ProgressiveList::new(),

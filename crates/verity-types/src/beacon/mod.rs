@@ -59,10 +59,9 @@ pub use execution::{
     BlobKzgCommitments, BuilderDepositRequests, BuilderExitRequests, BuilderPqRegistrationRequest,
     BuilderPqRegistrationRequests, ConsolidationRequest, ConsolidationRequests, DepositRequest,
     ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests,
-    SetSweepThresholdRequest, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-    SweepThresholdRequests, Transactions, ValidatorPqRegistrationRequest,
-    ValidatorPqRegistrationRequests, VoluntaryExitRequest, VoluntaryExitRequests, Withdrawal,
-    WithdrawalRequest, WithdrawalRequests, Withdrawals,
+    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, Transactions,
+    ValidatorPqRegistrationRequest, ValidatorPqRegistrationRequests, Withdrawal, WithdrawalRequest,
+    WithdrawalRequests, Withdrawals,
 };
 pub use fork::{BlobParameters, ForkData, compute_fork_data_root, compute_fork_digest};
 pub use layout::Izar;

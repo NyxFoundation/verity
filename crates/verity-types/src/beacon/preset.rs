@@ -80,7 +80,7 @@ pub const MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: usize = 1024;
 /// `MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` (Heze).
 pub const MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: usize = 1024;
 
-// --- Izar (`presets/mainnet/izar.yaml` at `v1.7.2`) -------------------------------------------
+// --- Izar (`presets/mainnet/izar.yaml` at `v1.7.3`) -------------------------------------------
 
 /// `PTC_SIZE_IZAR`.
 pub const PTC_SIZE_IZAR: usize = 32;
@@ -92,7 +92,3 @@ pub const ATTESTING_SET_LIMIT: usize = 1 << 14;
 pub const MAX_ATTESTATIONS_IZAR: usize = 16;
 /// `MAX_ATTESTER_SLASHINGS_IZAR`.
 pub const MAX_ATTESTER_SLASHINGS_IZAR: usize = 64;
-/// `MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD`.
-pub const MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: usize = 16;
-/// `MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD`.
-pub const MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD: usize = 16;

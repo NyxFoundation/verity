@@ -20,11 +20,11 @@
 //!
 //! # Izar
 //!
-//! Izar (`specs/izar/` at tag `v1.7.2`, `docs/design/izar.md`) is switched the same way, on
+//! Izar (`specs/izar/` at tag `v1.7.3`, `docs/design/izar.md`) is switched the same way, on
 //! `BeaconState::is_izar`: leanXMSS signatures asked of [`Bls::xmss_verify`], a RANDAO
 //! reveal that is a VRF proof, an attesting set per epoch in place of every active
-//! validator, no sync committee, and voluntary exits and sweep thresholds as execution
-//! requests. `upgrade_to_izar` is not transcribed: [`process_slots`] refuses to cross
+//! validator, no sync committee, and no voluntary exit in a block (a validator leaves by a
+//! withdrawal request). `upgrade_to_izar` is not transcribed: [`process_slots`] refuses to cross
 //! `IZAR_FORK_EPOCH` with a state of an earlier fork.
 //!
 //! # Signatures are a capability, not a dependency

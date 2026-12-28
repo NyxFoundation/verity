@@ -489,6 +489,8 @@ const KNOWN_DIFFERENCES: &[(&str, &[&str])] = &[
         "a block is relayed only once its whole transition held",
         &[
             "gossip_beacon_block__valid_at_blob_parameters_limit",
+            "gossip_beacon_block__valid_attestation_signatures",
+            "gossip_beacon_block__valid_attester_slashing_signatures",
             "gossip_beacon_block__valid_max_attestations",
             "gossip_beacon_block__valid_max_attester_slashings",
             "gossip_beacon_block__valid_max_bls_to_execution_changes",

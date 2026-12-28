@@ -1,6 +1,6 @@
 ---
 title: Izar
-last_updated: 2026-12-24
+last_updated: 2026-12-28
 tags:
   - izar
   - heze
@@ -14,16 +14,16 @@ tags:
 
 # Izar
 
-> Status: the consensus-layer changes of Izar at consensus-specs **v1.7.2** are implemented
+> Status: the consensus-layer changes of Izar at consensus-specs **v1.7.3** are implemented
 > on top of the Heze node (`heze.md`), in the same modules, and pass the Izar
 > consensus-spec vectors. `upgrade_to_izar` is not transcribed: a chain is joined at an
-> Izar state. Run on 2026-12-24 on a local devnet of the `orb-devnet-1` images — Lodestar
-> over geth — as a follower from genesis and as the validator of 32 of 160 validators:
-> head and finality agreed with Lodestar throughout ("On a devnet" below).
+> Izar state. Run on 2026-12-28 on a local devnet of the `orb-devnet-1` images —
+> Lighthouse, Prysm and Lodestar over geth, 9,216 validators — as the validator of 32 of
+> them: head and finality agreed with all three throughout ("On a devnet" below).
 
 ## What Izar is at this revision
 
-Six EIPs. There is no aggregation and no proof system in it: every attester's signature
+Five EIPs. There is no aggregation and no proof system in it: every attester's signature
 is in the block.
 
 | EIP  | What changes |
@@ -31,9 +31,15 @@ is in the block.
 | 8530 | leanXMSS replaces BLS for every validator and builder signature. A signing root is padded from 32 to 40 bytes. The RANDAO reveal is a proof in the proposer's VRF tree (`Validator.vrf_root`), not a signature. Deposits carry no signature. `BLSToExecutionChange` and payload attestations leave the block. |
 | 8558 | Each epoch has an *attesting set*: a core of `CORE_SIZE` validators and an orbit of `ORBIT_SIZE` drawn from the rest. Only they attest. Justification counts the core; fork choice weighs the core. One attestation subnet. A block holds at most 1,024 attestation signatures, 128 of them the orbit's. The PTC has 32 members. |
 | 8390 | Sync committees are removed, with their two topics and `syncnets`. |
-| 8531 | Voluntary exits become an execution request (type 0x07). |
-| 8148 | A validator's sweep threshold is its own (`Validator.max_effective_balance`), set by the credentials of its deposit or by an execution request (type 0x08). |
+| 8148 | A validator's sweep threshold is its own (`Validator.max_effective_balance`), set by the credentials of its deposit. |
 | 8561 | The maximum effective balance is 8,192 ETH. |
+
+A block holds no voluntary exit: a validator leaves by a full-exit withdrawal request.
+v1.7.2 had the exit (EIP-8531) and a change of the sweep threshold as execution request
+types 0x07 and 0x08; v1.7.3 removes both, and with them the Izar `ExecutionRequests`
+container — Izar's requests are the Heze container, so `ExecutionRequests` has no
+`is_izar`. The two revisions do not interoperate: the root of even an empty container
+differs.
 
 ## Decisions
 
@@ -41,7 +47,7 @@ is in the block.
 
 Izar is added to the layouts of `verity_types::beacon::layout` as Heze was (`heze.md`,
 decision 1): a third layout per container, chosen by `is_izar()` — a state that holds
-`attesting_sets`, requests that hold `voluntary_exits`. Three things are particular to it.
+`attesting_sets`. Execution requests have no Izar layout (above). Three things are particular to it.
 
 - **A signed container holds both signatures.** `signature` is the BLS one, and
   `xmss_signature: Option<XmssSignature>` is `Some` exactly in an Izar value; the layout
@@ -85,8 +91,9 @@ in the containers and not processed.
 The upgrade re-keys every validator from its registration and redraws three epochs of
 committees; no network this node has met forks into Izar — the devnet starts in it. The
 `fork` and `transition` vectors of Izar are therefore not replayed. Gloas and Heze stay
-at consensus-specs v1.7.0, where their vectors are pinned; the three differences v1.7.2
-makes to them are not taken.
+at consensus-specs v1.7.0, where their vectors are pinned; what later releases change in
+them is not taken (in v1.7.3, `ATTESTER_SLASHINGS_DISABLED_EPOCH`, which Verity reads
+from no config: a Gloas or Heze block with an attester slashing is refused at any epoch).
 
 ### 5. A block's attestations are made of the votes
 
@@ -105,8 +112,10 @@ ordering by reward is not transcribed. This node includes no attester slashing.
   version 4 first, so a request goes out as the newest the peer has.
 - The fork digest is the last fork's whose epoch has come: on a network that starts in
   Izar, Gloas, Heze and Izar share epoch 0 (`NetworkSpec::fork_version`).
-- Execution request types 0x07 and 0x08 are added to the Engine API list and to the
-  requests hash of the recomputed block hash. The calls are the Gloas ones.
+- The Engine API calls and the request types (0x00–0x06) are Heze's.
+- A block whose attestation or slashing has not one signature per attester is refused by
+  the transition, which is where Verity decides to relay a block; the specification
+  refuses it in gossip validation as well.
 
 ### 7. Keys, leaves and the slashing-protection file
 
@@ -123,12 +132,12 @@ mnemonic by ERC-8517 outside this node (`eth2-val-tools pq-seeds`).
 
 ## Verifying it
 
-The Izar vectors are those of release `v1.7.2`, sha256-pinned in
+The Izar vectors are those of release `v1.7.3`, sha256-pinned in
 `crates/verity-chain/consensus-spec-tests-izar.sha256` beside the v1.7.0 pin the other
 two forks keep (`general.tar.gz` is the same file in both), run by the same harnesses:
 
 ```bash
-VERITY_CONSENSUS_SPEC_FORK=izar VERITY_CONSENSUS_SPEC_TESTS=<v1.7.2 extracted dir> \
+VERITY_CONSENSUS_SPEC_FORK=izar VERITY_CONSENSUS_SPEC_TESTS=<v1.7.3 extracted dir> \
   cargo test --release --locked -p verity-chain -p verity-crypto -p verity-p2p
 ```
 
@@ -136,54 +145,59 @@ What differs from the other two forks is named in the harnesses:
 
 - `ssz_static`: the leanXMSS and attesting-set containers; a slashing in its Izar form;
 - `operations`: no `bls_to_execution_change`, `payload_attestation`, `sync_aggregate` or
-  `voluntary_exit`; `randao` and `voluntary_exit_request` are added;
+  `voluntary_exit`; `randao` is added;
 - `epoch_processing`: `attesting_set_update` is added;
 - `fork_choice`: `payload_boost` is added;
 - `fork`, `transition`: not replayed (decision 4);
 - `networking`: the aggregate, sync-committee, exit and credential-change topics are
-  gone; three more cases are in `KNOWN_DIFFERENCES`, each a limit of the harness.
+  gone; five more cases are in `KNOWN_DIFFERENCES`: three are limits of the harness, two
+  are blocks the specification relays before a transition that then fails.
 
 Like the other vectors, these are run locally and are not in CI.
 
 ## On a devnet
 
-`orb-devnet-1` is the generation at consensus-specs `v1.7.2` and leanVM
+`orb-devnet-1` is the generation at consensus-specs `v1.7.3` and leanVM
 `bindings-v0.25.0`, with Gloas, Heze and Izar all at epoch 0 and the execution layer at
 `hegota-devnet-1`. Name the generation only when running one; it moves.
 
-What the run below used (needs docker and [Kurtosis](https://docs.kurtosis.com/)). On
-the day, no published tooling produced an Izar genesis at this revision, so two things
-were local:
+`devnet/izar/` starts one from nothing (needs docker, [Kurtosis](https://docs.kurtosis.com/),
+jq and yq):
 
-- the genesis generator, built from
-  [ethereum-genesis-generator#369](https://github.com/ethpandaops/ethereum-genesis-generator/pull/369)
-  (`docker build`), which pins
-  [eth-beacon-genesis#133](https://github.com/ethpandaops/eth-beacon-genesis/pull/133);
-- a copy of [ethereum-package](https://github.com/ethpandaops/ethereum-package) at
-  lambdaclass's `orb-devnet-1` branch with three edits: the genesis environment exports
-  `IZAR_FORK_EPOCH` (the branch exports `PQ_FORK_EPOCH`, which the generator does not
-  read); `DEFAULT_XMSS_PUBKEY_URL` points nowhere, so the generator derives the keys
-  instead of refusing a key file made with another leanVM release; and
-  `DEFAULT_XMSS_LEAVES` / `DEFAULT_VRF_SLOTS` are `0:65535`, which builds a key in about
-  a second where the default range takes twenty.
+```bash
+devnet/izar/up.sh              # about an hour: see genesis_delay in network_params.yaml
+devnet/izar/check.sh           # one line per node: head, justified, finalized
+devnet/izar/check.sh watch 10  # until finality advanced ten epochs in a row, or fails
+devnet/izar/down.sh
+```
 
-Parameters: `preset: mainnet`, `seconds_per_slot: 6`, the four fork epochs at 0,
-`core_size: 96`, `orbit_size: 32`, `withdrawal_type: "0x02"`,
-`preregistered_validator_count: 160`; one participant `lodestar` over `geth` with a
-separate validator client and `validator_count: 128`, and a second with
-`validator_count: 0` whose geth becomes Verity's engine. Accounts 128–159 are then in
-genesis with no client: their seeds come from
-`eth2-val-tools pq-seeds --mnemonic … --chain-id <DEPOSIT_CHAIN_ID> --source-min 128
---source-max 160`, one `xmss_seed vrf_seed` line each. `verity_crypto`'s unit tests hold
-one key and one root the tooling derived, so a disagreement shows before a devnet does.
+`up.sh` runs [ethereum-package](https://github.com/ethpandaops/ethereum-package) at a
+pinned commit of its `izar-v1.7.3` branch with `network_params.yaml`, then starts Verity
+beside it. Nothing is built locally but Verity: the genesis generator and the key tool
+are the images the package names.
 
-Verity runs **on the enclave's docker network**, found through discovery, as
-`gloas-interop.md` describes (stage 4): `docker run --network kt-<enclave> --ip <free
-address> … beacon --network-config /data/config.yaml --checkpoint-sync-url
-http://<cl-1>:4000 --bootnode <cl-1's ENR> --enr-address <the same address>`, and for
-the validator `--execution-endpoint http://<el-2>:8551 --jwt-secret … --validator-keys …
---xmss-leaves 0:65535 --vrf-slots 0:65535 --fee-recipient …` after `kurtosis service
-stop <enclave> cl-2-lodestar-geth`.
+- **Network**: `preset: mainnet`, 12-second slots, the fork epochs at 0, and the
+  specification's `CORE_SIZE` 7,168 and `ORBIT_SIZE` 1,024, with 9,216 validators of
+  32 ETH so that the core is full and an orbit is drawn from the 2,048 outside it.
+  Lighthouse, Prysm and Lodestar over geth hold 9,184 of them.
+- **Keys** are built at launch over leaves and slots `0:16383`. The package can instead
+  download published keys over `0:1048575`, 60 kB a validator; `xmss_leaves` and
+  `vrf_slots` in the parameters are what selects building.
+- **`genesis_delay` is 35 minutes**, and it is needed: the genesis of 9,216 keys takes
+  13 minutes to generate and the validator clients as long again to load theirs. With
+  five minutes the chain's first block came at slot 90, and Lodestar, still loading,
+  did not take it and built a chain of its own.
+- **Verity's validators** are accounts 9,184–9,215, in genesis with no client. Their seeds
+  come from `eth2-val-tools pq-seeds`, one `xmss_seed vrf_seed` line each. A fourth
+  participant with no validators is stopped and its geth becomes Verity's engine.
+  `verity_crypto`'s unit tests hold one key and one root the tooling derived, so a
+  disagreement shows before a devnet does.
+- **Verity runs on the enclave's docker network**, found through discovery, as
+  `gloas-interop.md` describes (stage 4).
+- **Telemetry**: the three clients export the `cl`, `orbit` and `cl-attestation`
+  families of `eth.telemetry` to the package's `weaver` service, which checks every
+  record against the registry of pq-measurement-spec at the commit the devnet names.
+  Verity exports none.
 
 ### Lodestar is dialled over QUIC
 
@@ -195,44 +209,54 @@ so does one Verity dials over QUIC. `discovery::dialable` therefore takes a reco
 connection from the host: the package publishes no UDP port, so `--peer` from the host
 can only be TCP.
 
-### From genesis, as a follower
+### The run
 
-Anchored on the genesis state through `--checkpoint-sync-url` (160 validators; the state
-decodes as an Izar one and its root is the block's), synced 71 blocks and 70 payloads by
-range, then followed gossip: every block's signature, VRF reveal and attestation
-signatures verified, every recomputed state root matched. Justified epoch 2 at slot 96,
-finalized epoch 2 at slot 128, with the roots Lodestar reported; head root identical at
-each comparison. Of 243 gossip messages decoded in four and a half minutes, 224 were
-accepted and forwarded; why the other 19 were not was not logged in that run.
+On 2026-12-28, Verity as the validator of 32 of 9,216 beside Lighthouse, Prysm and
+Lodestar, anchored on the genesis state before genesis time:
 
-### As a validator
+- all four nodes had the same head root at every comparison, and the same justified
+  and finalized checkpoints;
+- `check.sh watch 10` passed: finalized epochs 10 to 19, one after another, the
+  finalized epoch never more than two behind any node's head;
+- the three clients report `GLOAS_FORK_EPOCH`, `HEZE_FORK_EPOCH` and `IZAR_FORK_EPOCH`
+  0, `CORE_SIZE` 7168, `ORBIT_SIZE` 1024 and `MAX_EFFECTIVE_BALANCE_IZAR` 8192 ETH, and
+  serve blocks as `version: izar` whose `parent_execution_requests` hold seven lists;
+- each of the state's three attesting sets is a core of 7,168 and an orbit of 1,024
+  with no member in both; half an orbit's members are in the next epoch's too;
+- the code at both registration contracts' addresses is sys-asm's at the commit the
+  devnet names, geth's genesis has `bogotaTime: 0`, and `weaver` found no violation
+  in the `eth.telemetry/0.6` records of the three clients;
+- Verity's 32 keys were built in ten seconds and every VRF root was the state's; the
+  blocks it proposed — slots 166, 514 and 587 — are `canonical` on the three clients;
+  in the epoch counted at slot 405 every one of its 29 members of the attesting set had
+  the target and head flags.
 
-Validators 128–159 of 160, with geth as the engine, anchored on the finalized state at
-epoch 2 and run from slot 144:
+### What the run found
 
-- the 32 keys and VRF trees were built in eight seconds and every VRF root was the
-  state's;
-- in the first epoch the node proposed and voted in the PTC and did not attest — the
-  slashing-protection rule for a validator first seen (`gloas-interop.md`);
-- in epoch 5, counted at slot 187, 28 of Verity's 29 assigned attesters were included;
-  in epoch 6, 29 of 29,
-  with 128 of 128 over all validators and a block in all 32 slots, nine of them
-  Verity's;
-- every block Verity proposed that was looked up — slots 148, 154, 177, 180, 181 — was
-  `canonical` on Lodestar with the logged root, and Lodestar reports them as
-  `version: izar`;
-- finalized epochs 3 to 8 with the same roots as Lodestar, one epoch after another, the
-  head root identical at every one-minute comparison over ten minutes; the node logged
-  no warning other than the ten first-sight refusals;
-- of the first 1,048 gossip messages decoded, 1,013 were accepted and forwarded. The 35
-  refused all arrived in the first minute, before the range sync had the blocks they
-  name.
+`Store::head` kept one entry per voter and walked the block tree once per entry for
+every weight it took. With an attesting set of 8,192 that made one head computation
+0.3 to 1.4 seconds and a block import up to 2.4 seconds; the chain task fell behind,
+gossip verdicts aged past `VERDICT_WINDOW` (20,307 forwarded of 82,964 decoded), and
+half of Verity's own votes missed their slot — 13 of 24 counted in one epoch. The votes
+are now summed per fork-choice node before the descent, which is what every use of them
+adds up anyway: a block import takes 0.16 to 0.33 seconds and no head computation
+reaches a tenth of one. The network finalized either way; what suffered was Verity's
+share of it.
+
+Still there, and left alone: at the first slot of an epoch some twenty gossip votes in
+a row take 0.3 to 0.6 seconds each on the chain task. In the 65 minutes after the
+change that cost one slot's attestation (slot 610) and two PTC votes that came after
+their slot (627 and 641), each within two slots of an epoch's start. And a few inbound
+connections a minute fail before a peer is identified, while all three peers stay
+connected.
 
 ### What the run did not exercise
 
-- A second consensus client: the network was Lodestar and Verity.
-- Blobs, a builder's bid, an attester or proposer slashing, a deposit, and request types
-  0x07 and 0x08 — nothing on the devnet sent one. They have the vectors and unit tests.
+- Teku and the other clients of the generation; a network of the devnet's own size and
+  balance tiers.
+- Blobs, a builder's bid, an attester or proposer slashing, a deposit, a withdrawal or
+  registration request — nothing on the devnet sent one. They have the vectors and
+  unit tests.
 - A fork into Izar (decision 4).
 - A leaf range running out, and `--xmss-first-leaf`.
 

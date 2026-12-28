@@ -29,14 +29,13 @@ use verity_types::beacon::{
     IndexedPayloadAttestation, Izar, KzgProofs, Limited, PayloadAttestation,
     PayloadAttestationData, PayloadAttestationMessage, PayloadAttestations, PendingConsolidation,
     PendingDeposit, PendingPartialWithdrawal, ProposerPreferences, ProposerSlashing,
-    ProposerSlashings, SetSweepThresholdRequest, SignedAggregateAndProof, SignedBeaconBlock,
-    SignedBeaconBlockHeader, SignedBlsToExecutionChange, SignedContributionAndProof,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SignedVoluntaryExit, SingleAttestation, SweepThresholdRequests, SyncAggregate,
-    SyncAggregatorSelectionData, SyncCommittee, SyncCommitteeContribution, SyncCommitteeMessage,
-    Transactions, Validator, ValidatorPqRegistration, ValidatorPqRegistrationRequest,
-    ValidatorPqRegistrationRequests, VoluntaryExit, VoluntaryExitRequest, VoluntaryExitRequests,
-    VoluntaryExits, Withdrawal, WithdrawalRequest, WithdrawalRequests, Withdrawals,
+    ProposerSlashings, SignedAggregateAndProof, SignedBeaconBlock, SignedBeaconBlockHeader,
+    SignedBlsToExecutionChange, SignedContributionAndProof, SignedExecutionPayloadBid,
+    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedVoluntaryExit,
+    SingleAttestation, SyncAggregate, SyncAggregatorSelectionData, SyncCommittee,
+    SyncCommitteeContribution, SyncCommitteeMessage, Transactions, Validator,
+    ValidatorPqRegistration, ValidatorPqRegistrationRequest, ValidatorPqRegistrationRequests,
+    VoluntaryExit, VoluntaryExits, Withdrawal, WithdrawalRequest, WithdrawalRequests, Withdrawals,
 };
 
 /// Containers the vectors hold and `verity_types::beacon` does not, each for a reason:
@@ -156,8 +155,7 @@ const HEZE_ONLY: &[&str] = &[
 /// The registrations Heze keeps in its state, which Izar's state no longer has.
 const HEZE_REGISTRATIONS: &[&str] = &["BuilderPQRegistration", "ValidatorPQRegistration"];
 /// What Izar removes: aggregates and sync committees (EIP-8530, EIP-8390), the payload
-/// attestations a block carried, and the voluntary exit and credential change operations
-/// (EIP-8531).
+/// attestations a block carried, and the voluntary exit and credential change operations.
 const BEFORE_IZAR: &[&str] = &[
     "AggregateAndProof",
     "BLSToExecutionChange",
@@ -203,10 +201,6 @@ containers! {
     should_match_the_spec_for_izar_validator: Izar<Validator> = "izar:Validator",
     should_match_the_spec_for_attesting_set: AttestingSet = "izar:AttestingSet",
     should_match_the_spec_for_attesting_set_indices: AttestingSetIndices = "izar:AttestingSetIndices",
-    should_match_the_spec_for_set_sweep_threshold_request: SetSweepThresholdRequest = "izar:SetSweepThresholdRequest",
-    should_match_the_spec_for_sweep_threshold_requests: SweepThresholdRequests = "izar:SweepThresholdRequests",
-    should_match_the_spec_for_voluntary_exit_request: VoluntaryExitRequest = "izar:VoluntaryExitRequest",
-    should_match_the_spec_for_voluntary_exit_requests: VoluntaryExitRequests = "izar:VoluntaryExitRequests",
     should_match_the_spec_for_builder_pq_registration: BuilderPqRegistration = "BuilderPQRegistration",
     should_match_the_spec_for_builder_pq_registration_request: BuilderPqRegistrationRequest = "BuilderPQRegistrationRequest",
     should_match_the_spec_for_builder_pq_registration_requests: BuilderPqRegistrationRequests = "BuilderPQRegistrationRequests",

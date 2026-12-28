@@ -308,17 +308,21 @@ The fork after Heze — leanXMSS signatures, a VRF RANDAO reveal, attesting sets
 committee — on top of the Heze node and in the same modules. The design record is
 `docs/design/izar.md`. Facts that are easy to get wrong:
 
-- **Izar is consensus-specs v1.7.2; Gloas and Heze stay at v1.7.0.** Two pins:
-  `consensus-spec-tests.sha256` (v1.7.0) and `consensus-spec-tests-izar.sha256` (v1.7.2).
-  Run all three forks: `VERITY_CONSENSUS_SPEC_FORK=izar` with the v1.7.2 tree, `heze` and
+- **Izar is consensus-specs v1.7.3; Gloas and Heze stay at v1.7.0.** Two pins:
+  `consensus-spec-tests.sha256` (v1.7.0) and `consensus-spec-tests-izar.sha256` (v1.7.3).
+  Run all three forks: `VERITY_CONSENSUS_SPEC_FORK=izar` with the v1.7.3 tree, `heze` and
   unset with the v1.7.0 tree. Not in CI.
+- **v1.7.2 and v1.7.3 do not interoperate** (moved 2026-12-28). v1.7.3 removes execution
+  request types 0x07 and 0x08 and the Izar `ExecutionRequests` container: Izar's requests
+  are the Heze container, and the root of even an empty one differs between the two
+  revisions. A validator leaves by a withdrawal request.
 - **`upgrade_to_izar` is not transcribed** — the devnet starts in Izar. `process_slots`
   refuses to cross `IZAR_FORK_EPOCH` with an earlier state, and the Izar `fork` and
   `transition` vectors are not replayed.
 - **`pq` is the specification's placeholder for the fork's name — owner instruction: no
   `pq` module or file.** What the fork adds is placed by feature (`xmss`, `vrf`).
-- **Same one-type rule as Heze.** `is_izar()` is a state holding `attesting_sets`, requests
-  holding `voluntary_exits`. A signed container carries both `signature` (BLS) and
+- **Same one-type rule as Heze.** `is_izar()` is a state holding `attesting_sets`;
+  execution requests have no Izar form. A signed container carries both `signature` (BLS) and
   `xmss_signature: Option<_>`, `Some` exactly in Izar. A pubkey stays 48 bytes in memory
   — eight zero bytes then the 40-byte `XMSSPubkey`; the Izar layout writes the 40.
   `ProposerSlashing` is fixed-size and cannot say its fork, so its Izar form is
@@ -347,14 +351,22 @@ committee — on top of the Heze node and in the same modules. The design record
   has one. From the host only TCP is published, so run Verity on the enclave's docker
   network (`docker build -t <tag> .`, `--network kt-<enclave>`).
 - **The devnet generation for this revision is `orb-devnet-1`**
-  (`ethpandaops/lodestar:orb-devnet-1` over `ethpandaops/geth:hegota-devnet-1`). Run on
-  2026-12-24 beside Lodestar, as a follower from genesis and as the validator of 32 of
-  160: head and finality agreed, every proposed block looked up was canonical. The
-  genesis tooling had to be built locally — steps in the design record.
+  (`ethpandaops/<client>:orb-devnet-1` over `ethpandaops/geth:hegota-devnet-1`), and
+  `devnet/izar/up.sh` starts one from nothing — `check.sh` and `down.sh` beside it, the
+  parameters in `network_params.yaml`. Run on 2026-12-28 beside Lighthouse, Prysm and
+  Lodestar with 9,216 validators, Verity the validator of 32: head and finality agreed
+  and finality advanced an epoch at a time. Nothing is built locally but Verity.
+- **`genesis_delay` there is 35 minutes and must stay long.** Generating 9,216 keys and
+  loading them into the validator clients takes 25; a client that is not ready at
+  genesis builds a chain of its own.
+- **`Store::head` sums the votes per fork-choice node before it descends.** One entry
+  per voter made a head computation a second long with an attesting set of 8,192, and
+  the chain task then answers gossip and its own duties late. Do not hand `voters` back
+  to one entry a validator.
 - **Never read Lodestar's source — owner instruction.** What it does is learned by
   running it.
-- **Untested against real blocks**: slashings, deposits, request types 0x07 and 0x08,
-  blobs and builders in Izar, a second client beside Lodestar.
+- **Untested against real blocks**: slashings, deposits, withdrawal and registration
+  requests, blobs and builders in Izar, a fork into Izar.
 
 ## Devnet interop (2026-09-11)
 

@@ -11,10 +11,9 @@ use verity_types::beacon::{
     BeaconBlockHeader, BeaconState, Builder, BuilderDepositRequest, BuilderExitRequest,
     BuilderPendingPayment, BuilderPendingWithdrawal, ConsolidationRequest, DepositRequest,
     ExecutionRequests, IndexedAttestation, PayloadAttestation, PendingConsolidation,
-    PendingDeposit, PendingPartialWithdrawal, ProposerSlashing, SetSweepThresholdRequest,
-    SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-    SignedVoluntaryExit, SyncAggregate, VoluntaryExitRequest, Withdrawal, WithdrawalRequest,
-    XmssSignature, XmssSignatures, xmss,
+    PendingDeposit, PendingPartialWithdrawal, ProposerSlashing, SignedBlsToExecutionChange,
+    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedVoluntaryExit, SyncAggregate,
+    Withdrawal, WithdrawalRequest, XmssSignature, XmssSignatures, xmss,
 };
 use verity_types::{Slot, ValidatorIndex, ZERO_HASH};
 
@@ -75,12 +74,8 @@ pub fn process_parent_execution_payload(
     let requests = &block.body.parent_execution_requests;
     if bid.parent_block_hash != state.latest_execution_payload_bid.block_hash {
         // The parent was EMPTY: no execution requests are expected.
-        let mut empty = ExecutionRequests::empty(requests.is_heze());
-        if requests.is_izar() {
-            empty = empty.into_izar();
-        }
         ensure!(
-            *requests == empty,
+            *requests == ExecutionRequests::empty(requests.is_heze()),
             "execution requests accompany an empty parent payload"
         );
         return Ok(());
@@ -88,25 +83,18 @@ pub fn process_parent_execution_payload(
     // [New in Heze:EIP8483] A full parent from before the fork: its bid committed to
     // the Gloas container, which holds no registration request.
     let parent_bid = &state.latest_execution_payload_bid;
-    let requests_root = if requests.is_izar()
-        && helpers::epoch_at(parent_bid.slot) < config.izar_fork_epoch
-    {
-        // [Modified in Izar:EIP8530] A full parent from before Izar: its bid committed
-        // to the Heze container (`compute_pre_fork_execution_requests_root`).
-        ensure!(
-            *requests == requests.as_heze().into_izar(),
-            "exit or sweep threshold requests accompany a parent payload from before Izar"
-        );
-        helpers::root(&requests.as_heze())
-    } else if requests.is_heze() && helpers::epoch_at(parent_bid.slot) < config.heze_fork_epoch {
-        ensure!(
-            *requests == requests.as_gloas().into_heze(),
-            "registration requests accompany a parent payload from before Heze"
-        );
-        helpers::root(&requests.as_gloas())
-    } else {
-        helpers::root(requests)
-    };
+    // [Modified in Izar] The Izar container is the Heze one, so a full parent from
+    // before Izar is checked like any other.
+    let requests_root =
+        if requests.is_heze() && helpers::epoch_at(parent_bid.slot) < config.heze_fork_epoch {
+            ensure!(
+                *requests == requests.as_gloas().into_heze(),
+                "registration requests accompany a parent payload from before Heze"
+            );
+            helpers::root(&requests.as_gloas())
+        } else {
+            helpers::root(requests)
+        };
     // The parent was FULL: the requests must be the ones its bid committed to.
     ensure!(
         requests_root == parent_bid.execution_requests_root,
@@ -165,14 +153,6 @@ fn apply_parent_execution_payload(
         for request in requests.builder_pq_registrations.iter().flatten() {
             process_builder_pq_registration_request(state, request);
         }
-    }
-    // [New in Izar:EIP8531]
-    for request in requests.voluntary_exits.iter().flatten() {
-        process_voluntary_exit_request(config, state, request)?;
-    }
-    // [New in Izar:EIP8148]
-    for request in requests.sweep_thresholds.iter().flatten() {
-        process_set_sweep_threshold_request(state, request);
     }
 
     let _ = state
@@ -500,58 +480,6 @@ pub fn process_builder_exit_request(
     // [New in Heze:EIP8483]
     remove_builder_pq_registration(state, &request.pubkey);
     Ok(())
-}
-
-/// `process_voluntary_exit_request` (`[New in Izar:EIP8531]`): initiates the exit of the
-/// validator with the request's key, if it can exit. One step of the transition, public
-/// so that the consensus-spec vectors can run it alone.
-pub fn process_voluntary_exit_request(
-    config: &ChainConfig,
-    state: &mut BeaconState,
-    request: &VoluntaryExitRequest,
-) -> Result<(), Invalid> {
-    let Some(index) = helpers::validator_index(state, &xmss::deposit_pubkey(&request.pubkey))
-    else {
-        return Ok(());
-    };
-    let validator = helpers::validator(state, index)?;
-    let current_epoch = helpers::current_epoch(state);
-    if !helpers::is_active(validator, current_epoch)
-        || validator.exit_epoch != FAR_FUTURE_EPOCH
-        || current_epoch < validator.activation_epoch + config.shard_committee_period
-        || helpers::pending_balance_to_withdraw(state, index) != 0
-    {
-        return Ok(());
-    }
-    helpers::initiate_validator_exit(config, state, index)
-}
-
-/// `process_set_sweep_threshold_request` (`[New in Izar:EIP8148]`). A threshold below the
-/// validator's balance is refused: it would withdraw at once what the partial withdrawal
-/// queue exists to delay. Public so that the consensus-spec vectors can run it alone.
-pub fn process_set_sweep_threshold_request(
-    state: &mut BeaconState,
-    request: &SetSweepThresholdRequest,
-) {
-    let Some(index) =
-        helpers::validator_index(state, &xmss::deposit_pubkey(&request.validator_pubkey))
-    else {
-        return;
-    };
-    let validator = &state.validators[at(index)];
-    let threshold = request.threshold;
-    if validator.execution_address != request.source_address
-        || validator.exit_epoch != FAR_FUTURE_EPOCH
-        || validator.max_effective_balance == threshold
-        || threshold < state.balances[at(index)]
-        || !threshold.is_multiple_of(EFFECTIVE_BALANCE_INCREMENT)
-        || !(MIN_ACTIVATION_BALANCE..=helpers::MAX_EFFECTIVE_BALANCE_IZAR).contains(&threshold)
-    {
-        return;
-    }
-    state
-        .validators
-        .edit(|validators| validators[at(index)].max_effective_balance = threshold);
 }
 
 // --- Header, randao, eth1 ------------------------------------------------------------------
@@ -1062,7 +990,7 @@ fn process_operations(
             "the block carries too many signatures of the orbit"
         );
     }
-    // [Modified in Izar:EIP8530:EIP8531] An Izar body holds no voluntary exit, credential
+    // [Modified in Izar:EIP8530] An Izar body holds no voluntary exit, credential
     // change or payload attestation: the three lists below are empty in one.
     for exit in &body.voluntary_exits {
         process_voluntary_exit(config, bls, state, exit)?;
@@ -1728,8 +1656,7 @@ pub fn verify_execution_payload_envelope(
     // The envelope is of its slot's fork: its requests are the container that fork has.
     // A client with one type per fork cannot decode the other's; this is that refusal.
     ensure!(
-        envelope.execution_requests.is_heze() == state.is_heze()
-            && envelope.execution_requests.is_izar() == state.is_izar(),
+        envelope.execution_requests.is_heze() == state.is_heze(),
         "the envelope is not of its slot's fork"
     );
     let bid = &state.latest_execution_payload_bid;

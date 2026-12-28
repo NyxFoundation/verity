@@ -53,7 +53,7 @@ fn operation<T: SszDecode>(
 }
 
 /// The operations Izar removes from a block: the sync aggregate (EIP-8390), voluntary
-/// exits (EIP-8531), and with BLS the credential changes and the payload attestations
+/// exits, and with BLS the credential changes and the payload attestations
 /// (EIP-8530). Its vectors have none of them.
 const REMOVED_IN_IZAR: &[&str] = &[
     "bls_to_execution_change",
@@ -63,8 +63,8 @@ const REMOVED_IN_IZAR: &[&str] = &[
     "voluntary_exit_churn",
 ];
 
-/// The two operations only the Izar vectors have.
-const IZAR_OPERATIONS: &[&str] = &["randao", "voluntary_exit_request"];
+/// The operation only the Izar vectors have.
+const IZAR_OPERATIONS: &[&str] = &["randao"];
 
 #[test]
 fn should_match_the_spec_when_a_randao_reveal_is_processed() {
@@ -74,18 +74,6 @@ fn should_match_the_spec_when_a_randao_reveal_is_processed() {
     operation("randao", "body", |case, state, body| {
         block::process_randao(&Blst::of(case), state, body)
     });
-}
-
-#[test]
-fn should_match_the_spec_when_a_voluntary_exit_request_is_processed() {
-    if !beacon_spec::is_izar() {
-        return;
-    }
-    operation(
-        "voluntary_exit_request",
-        "voluntary_exit_request",
-        |case, state, request| block::process_voluntary_exit_request(&config(case), state, request),
-    );
 }
 
 const OPERATIONS: &[&str] = &[

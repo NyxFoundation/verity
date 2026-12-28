@@ -1,0 +1,72 @@
+# Arguments for ethereum-package (branch izar-v1.7.3, pinned in up.sh): a local Izar
+# devnet with Gloas, Heze and Izar at epoch 0. See docs/design/izar.md, "On a devnet".
+#
+# The three validating nodes export the `cl`, `orbit` and `cl-attestation` families of
+# eth.telemetry to the weaver service, which checks every record against the registry of
+# pq-measurement-spec at the commit below.
+#
+# 9,216 validators against the specification's CORE_SIZE 7,168 and ORBIT_SIZE 1,024 (the
+# package's defaults, left alone): the core is full and each epoch's orbit is drawn from
+# the 2,048 validators outside it. Accounts 0-9,183 belong to the three clients below;
+# 9,184-9,215 are in genesis with no client, and are Verity's (up.sh).
+participants:
+  - el_type: geth
+    el_image: ethpandaops/geth:hegota-devnet-1
+    cl_type: lighthouse
+    cl_image: ethpandaops/lighthouse:orb-devnet-1
+    supernode: true
+    validator_count: 3061
+    telemetry_events: [cl, orbit, cl-attestation]
+    telemetry_receiver: weaver
+    cl_extra_params:
+      - "--telemetry-attestation-slots=4,8,16,24"
+  - el_type: geth
+    el_image: ethpandaops/geth:hegota-devnet-1
+    cl_type: prysm
+    cl_image: ethpandaops/prysm-beacon-chain:orb-devnet-1
+    vc_image: ethpandaops/prysm-validator:orb-devnet-1
+    supernode: true
+    validator_count: 3061
+    telemetry_events: [cl, orbit, cl-attestation]
+    telemetry_receiver: weaver
+    cl_extra_params:
+      - "--telemetry-attestation-slots=4,8,16,24"
+  - el_type: geth
+    el_image: ethpandaops/geth:hegota-devnet-1
+    cl_type: lodestar
+    cl_image: ethpandaops/lodestar:orb-devnet-1
+    supernode: true
+    validator_count: 3062
+    telemetry_events: [cl, orbit, cl-attestation]
+    telemetry_receiver: weaver
+    cl_extra_params:
+      - "--telemetryAttestationSlots=4,8,16,24"
+  # No validators: up.sh stops this beacon node and gives its geth to Verity.
+  - el_type: geth
+    el_image: ethpandaops/geth:hegota-devnet-1
+    cl_type: lighthouse
+    cl_image: ethpandaops/lighthouse:orb-devnet-1
+    supernode: true
+    validator_count: 0
+
+network_params:
+  preregistered_validator_count: 9216
+  gloas_fork_epoch: 0
+  heze_fork_epoch: 0
+  izar_fork_epoch: 0
+  # Keys are built at launch over these ranges (about a quarter of an hour for 9,216)
+  # instead of downloaded: the published keys the package would otherwise fetch are
+  # 60 kB a validator. 16,384 slots is 54 hours. up.sh gives Verity the same ranges.
+  xmss_leaves: "0:16383"
+  vrf_slots: "0:16383"
+  # Counted from before the genesis is generated. On a 10-core laptop that takes 13
+  # minutes for 9,216 keys and the validator clients then load theirs for as long again;
+  # a client still loading at genesis misses the first blocks, and Lodestar then builds
+  # a chain of its own.
+  genesis_delay: 2100
+
+additional_services:
+  - weaver
+
+weaver_params:
+  registry: "https://github.com/ethDreamer/pq-measurement-spec.git@fbd01887e8869c4a4c8415082b25b15324648a5e[registry]"

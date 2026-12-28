@@ -1062,9 +1062,7 @@ pub fn produce_block(
     };
     // A full parent from before a fork holds the earlier container; the first block
     // after it carries the same requests in the new one, with none of the new kinds.
-    let parent_execution_requests = if state.is_izar() {
-        parent_execution_requests.into_izar()
-    } else if state.is_heze() {
+    let parent_execution_requests = if state.is_heze() {
         parent_execution_requests.into_heze()
     } else {
         parent_execution_requests

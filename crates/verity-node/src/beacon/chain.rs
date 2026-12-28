@@ -1530,8 +1530,6 @@ mod tests {
 
     fn requests() -> ExecutionRequests {
         ExecutionRequests {
-            sweep_thresholds: None,
-            voluntary_exits: None,
             validator_pq_registrations: None,
             builder_pq_registrations: None,
             deposits: ProgressiveList::new(),
