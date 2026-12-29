@@ -56,7 +56,7 @@ use super::service::BeaconEvent;
 use super::topic::{GossipKind, GossipTopic};
 use crate::config::max_compressed_len;
 use crate::wire::snappy::{compress_block, decompress_block};
-use crate::wire::varint::{decode_varint, read_varint, write_varint};
+use crate::wire::varint::{decode_varint, read_varint_with_len, write_varint};
 
 /// The protocol ID.
 pub const PROTOCOL: StreamProtocol = StreamProtocol::new("/waggle/1.0");
@@ -65,7 +65,9 @@ pub const PROTOCOL: StreamProtocol = StreamProtocol::new("/waggle/1.0");
 /// `MAX_SIGNED_AGGREGATE_HEADER_SIZE` bytes and a chunk of `MAX_PROOF_CHUNK_SIZE`.
 pub const MAX_PIECE_LENGTH: usize = 23_276;
 
-/// The largest encoded message, framing included.
+/// EIP-8529's maximum message size, framing included. Verity also applies this
+/// budget to subscription handshakes as a local resource policy: Waggle does not
+/// specify a subscription or topic-ID length limit.
 const MAX_MESSAGE_LENGTH: usize = max_compressed_len(MAX_PIECE_LENGTH) + 1024;
 
 /// How long a peer has to say which topic the stream it opened is for.
@@ -184,9 +186,12 @@ async fn write_frame<T: AsyncWrite + Unpin>(io: &mut T, body: &[u8]) -> io::Resu
 }
 
 async fn read_frame<T: AsyncRead + Unpin + Send>(io: &mut T) -> io::Result<Vec<u8>> {
-    let len = usize::try_from(read_varint(io).await?)
+    let (declared, prefix_bytes) = read_varint_with_len(io).await?;
+    // Include every received prefix byte, not the canonical encoding's length.
+    // Reject before allocating or reading the body.
+    let len = usize::try_from(declared)
         .ok()
-        .filter(|len| *len <= MAX_MESSAGE_LENGTH)
+        .filter(|len| *len <= MAX_MESSAGE_LENGTH - prefix_bytes)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "waggle message too long"))?;
     let mut body = vec![0; len];
     io.read_exact(&mut body).await?;
@@ -379,6 +384,9 @@ impl Waggle {
         }
     }
 }
+
+#[cfg(test)]
+mod framing_tests;
 
 #[cfg(test)]
 mod tests {

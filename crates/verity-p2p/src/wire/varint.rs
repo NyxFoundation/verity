@@ -33,6 +33,14 @@ pub async fn read_varint<T>(io: &mut T) -> io::Result<u64>
 where
     T: AsyncRead + Unpin + Send,
 {
+    read_varint_with_len(io).await.map(|(value, _)| value)
+}
+
+/// Reads a varint and its actual encoded length, including non-minimal encodings.
+pub(crate) async fn read_varint_with_len<T>(io: &mut T) -> io::Result<(u64, usize)>
+where
+    T: AsyncRead + Unpin + Send,
+{
     let mut value: u64 = 0;
     for index in 0..MAX_VARINT_LEN {
         let mut byte = [0u8; 1];
@@ -47,7 +55,7 @@ where
         }
         value |= group << (7 * index);
         if byte[0] & 0x80 == 0 {
-            return Ok(value);
+            return Ok((value, index + 1));
         }
     }
     Err(io::Error::new(
