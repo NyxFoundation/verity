@@ -25,6 +25,11 @@ use verity_types::beacon::{
 
 use super::helpers::{self, sha256};
 
+// A consensus limit change must update the verified ABI before it reaches callers.
+const _: () = assert!(
+    verity_consensus_sys::MAX_PROOF_BYTES == verity_types::beacon::preset::MAX_STARK_PROOF_SIZE
+);
+
 /// `compute_proof_chunks`: `TOTAL_PROOF_CHUNKS` contiguous slices of the proof, unpadded —
 /// the last non-empty one may be shorter and trailing ones empty.
 fn slices(proof: &[u8]) -> Result<[&[u8]; TOTAL_PROOF_CHUNKS], ProofChunksError> {
