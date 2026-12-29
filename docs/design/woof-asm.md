@@ -10,16 +10,20 @@ tags:
 
 # WOOF assembly integration
 
-The Linux GNU x86-64 WOOF chunk splitter is assembled from the vendored
-`nyx_woof_v1_compute_proof_chunks.s` by `verity-consensus-sys/build.rs`, using
-the workspace's `cc` crate. Cargo does not execute Lean or regenerate assembly.
-Other targets fail explicitly; there is no alternate chunking implementation.
+The Linux GNU x86-64 WOOF chunk splitter and topic subscription decoder are
+assembled from the two vendored `.s` files by `verity-consensus-sys/build.rs`,
+using the workspace's `cc` crate. Cargo does not execute Lean or regenerate assembly.
+Other targets fail explicitly; rejected calls are not replaced by a Rust implementation.
 
-The producer is [p2p-asm PR 15](https://github.com/NyxFoundation/p2p-asm/pull/15),
-commit `640673f9b1d6ae43d1acacaa3950d8bfcf3b4e3f`.
+The producer is [p2p-asm PR 16](https://github.com/NyxFoundation/p2p-asm/pull/16),
+stacked on [PR 15](https://github.com/NyxFoundation/p2p-asm/pull/15), provisional
+commit `c8fb06d6fe8e8765b1552b4de8c2a7e47ecf34a5`. The consumer remains draft
+until the approved producer merge and final pin are complete.
 `crates/verity-consensus-sys/vendor/UPSTREAM.json` records the exact source paths
-and SHA-256 digests of both the assembly and the ABI header. CI checks those
-digests and compares the files with that immutable producer commit.
+and SHA-256 digests of both assemblies and the ABI header. CI checks those
+digests and compares the files with that immutable producer commit. A separate
+`producer-ancestry` job requires the exact pin to be an ancestor of producer
+`master`; its failure while the producer is unmerged does not suppress tests.
 
 ## Contract and call path
 
@@ -37,11 +41,47 @@ header construction, gossip validation, signing, and broadcast preparation.
 The existing hash, Merkle root, and inclusion-proof code remains Rust; this
 unit establishes no hash choice or proof for those operations.
 
-The [producer contract](https://github.com/NyxFoundation/p2p-asm/blob/640673f9b1d6ae43d1acacaa3950d8bfcf3b4e3f/docs/woof-x64-contract.md)
+The [producer contract](https://github.com/NyxFoundation/p2p-asm/blob/c8fb06d6fe8e8765b1552b4de8c2a7e47ecf34a5/docs/woof-x64-contract.md)
 defines rejection precedence, pointer geometry, empty descriptors, and the
 caller ownership assumptions. It pins consensus-specs at
 `4aa9b2e5dcb4062f6314ec48a780c80ff5673287` (2264-byte signatures, 40-byte keys),
 EIP-8529 at `2d8a5963`, and waggle at `9328b68f`; the deleted `pq` branch is unused.
+
+## Topic subscription contract and call path
+
+`verity-p2p::beacon::waggle::accept` passes the received body through the safe
+`decode_topic_subscription` FFI facade before selecting a joined topic. The
+result borrows the last top-level LEN field 1 after the entire body validates.
+The [producer contract](https://github.com/NyxFoundation/p2p-asm/blob/c8fb06d6fe8e8765b1552b4de8c2a7e47ecf34a5/docs/topic-subscription-x64-contract.md)
+derives these corrections from pinned Waggle and protobuf, independently of
+both previous implementations:
+
+| Case | Previous Rust | Previous Lean | Corrected contract |
+| --- | --- | --- | --- |
+| Unknown fields | LEN only | Rejected | Validate and skip every valid wire type |
+| Duplicate topic | First value | Rejected | Last top-level LEN field 1 |
+| Integer widths | u64 everywhere | uint32 everywhere | uint32 tags, int31 lengths, uint64 payloads |
+
+Bounded nonminimal varints and empty opaque topics are accepted. Field 1 with
+another valid wire type is skipped as unknown. Missing topics, overflow,
+truncation, invalid tags and malformed suffixes are explicit errors. Groups
+must close with the matching field number. Depth 100 is a local resource
+policy, not a protobuf validity rule; exceeding it has its own error.
+
+The facade supplies a fixed 816-byte scratch and a 16-byte output descriptor,
+with the same 32-word context ABI as chunk splitting. Only success publishes
+the descriptor; every rejection preserves output. Scratch may change on a
+wire rejection. Rust checks status/result agreement and slice bounds, and
+returns an explicit error without a parser fallback. All unsafe code stays in
+`verity-consensus-sys/src/ffi.rs`.
+
+There is no generic topic-length cap. Before allocation, `read_frame` enforces
+28,211 bytes including the actual length prefix, even when it is nonminimal.
+For subscriptions this is Verity's operational policy, not a Waggle topic
+limit; for ObjectPieces the framing-inclusive budget comes from EIP-8529.
+The framing correction is a separate commit. After decoding, the existing
+joined-topic check rejects empty, malformed, unjoined and other-fork names.
+Silver's boundary-input behavior has not been measured.
 
 ## Proven and trusted parts
 
@@ -49,9 +89,16 @@ The producer's Kraken procedure theorem proves results, termination, modeled
 SysV preservation, and frame preservation for accepted and rejected calls.
 Its byte-level refinement yields the abstract Lean chunks; its axiom audit
 allows only Lean's standard `propext`, `Classical.choice`, and `Quot.sound`.
-The [producer CI](https://github.com/NyxFoundation/p2p-asm/actions/runs/52546937510)
+The [producer CI](https://github.com/NyxFoundation/p2p-asm/actions/runs/52581570835)
 checks proofs, deterministic generation, GCC/Clang native execution, all
-1,048,577 accepted lengths, 5007 Lean vectors, and ABI/error cases.
+1,048,577 accepted chunk lengths, 5007 chunk Lean vectors, and ABI/error cases.
+The decoder theorem connects its unfuelled parser, executable specification,
+public wire decoder and actual machine result. All accepted/rejected paths
+terminate and preserve modeled SysV state and the memory frame, including
+output preservation on rejection. The audit checks 1,357 declarations with
+private declarations/definitions/instances included; 12 injected holes fail.
+For the decoder, GCC and Clang each pass 109,733 differential cases, 39 ABI
+rejections and 34 guard-page cases; four corrupted binaries are rejected.
 
 The Lean kernel, pinned Kraken instruction semantics and layout assumptions,
 printer, assembler, linker, hardware, and Rust FFI implementation remain trusted
@@ -63,8 +110,11 @@ pointers nor exposes a public unsafe call.
 ## Consumer validation
 
 ```sh
+python3 scripts/test-woof-vendor.py
 python3 scripts/check-woof-vendor.py --upstream
+python3 scripts/check-woof-vendor.py --ancestry
 cargo test --locked -p verity-consensus-sys
+cargo test --locked -p verity-p2p --lib
 cargo test --locked -p verity-chain -p verity-node beacon::woof --lib
 cargo test --locked -p verity-node --test woof_asm_network
 cargo build --locked -p verity-node
@@ -72,14 +122,24 @@ cargo build --locked -p verity-node
 
 The dedicated GitHub workflow makes `lean` and `lake` fail if invoked during
 Cargo builds. Rust differential tests keep the original splitter only in test
-code. WOOF tests exercise chunk construction, branch verification, reconstruction,
+code. Subscription tests compare an independent Rust contract parser with the
+assembled symbol for 196,608 exhaustive two-byte/body-prefix/body-suffix cases
+and 60,000 seeded/truncated/mutated cases, plus directed boundaries. Tests
+against the original Rust parser show agreement on the shared valid domain
+and the three intentional specification corrections. Application tests reject
+empty and invalid names after successful generic decoding. Frame tests cover
+the exact cap, one extra byte before body reads, nonminimal prefixes and the
+largest structural PQ ObjectPieces with incompressible chunk data.
+WOOF tests exercise chunk construction, branch verification, reconstruction,
 and the node's dissemination logic through the actual assembled symbol.
-The network integration test starts two real TCP services and exchanges all
+The network integration test starts two real TCP services, subscribes through
+the new assembly decoder, and exchanges all
 64 chunks in both directions for empty, 65-byte, and maximum-size proofs,
 then reconstructs the original typed aggregates. Signatures in this transport
 fixture are placeholders; it does not claim cross-client or cryptographic validation.
 The existing workspace workflow also builds, lints, and measures coverage.
 
-`decodeTopicSubscription` is the next independent unit. Its malformed-wire,
-unknown/duplicate-field, integer, and output-buffer contracts must be settled
-before reusing the producer's context and instruction proof helpers.
+The existing two dependency advisories and baseline workspace coverage deficit
+remain accepted exceptions for this unit. Their policies and the 80% threshold
+are unchanged. Producer ancestry is an additional explicit merge dependency,
+not a replacement for checksum, pinned-byte comparison or native execution.

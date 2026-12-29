@@ -1,6 +1,6 @@
 //! The only unsafe code in the WOOF integration.
 
-use super::{PROOF_CHUNKS, ProofChunksError};
+use super::{PROOF_CHUNKS, ProofChunksError, TopicSubscriptionError};
 
 #[repr(C)]
 struct Context {
@@ -18,9 +18,55 @@ const OUTPUT_BYTES: usize = size_of::<[Span; PROOF_CHUNKS]>();
 const _: () = assert!(size_of::<Context>() == 256 && align_of::<Context>() == 8);
 const _: () = assert!(size_of::<Span>() == 16 && align_of::<Span>() == 8);
 const _: () = assert!(OUTPUT_BYTES == 1024);
+const SUBSCRIPTION_SCRATCH_WORDS: usize = 102;
+const _: () = assert!(size_of::<[u64; SUBSCRIPTION_SCRATCH_WORDS]>() == 816);
 
 unsafe extern "C" {
     fn nyx_woof_v1_compute_proof_chunks(context: *mut Context) -> u64;
+    fn nyx_woof_v1_decode_topic_subscription(context: *mut Context) -> u64;
+}
+
+pub(super) fn decode_subscription(bytes: &[u8]) -> Result<Span, TopicSubscriptionError> {
+    let mut scratch = [0_u64; SUBSCRIPTION_SCRATCH_WORDS];
+    let mut span = Span::default();
+    let mut context = Context { words: [0; 32] };
+    context.words[0] = 1;
+    context.words[2] = scratch.as_mut_ptr() as u64;
+    context.words[3] = size_of_val(&scratch) as u64;
+    context.words[10] = bytes.as_ptr() as u64;
+    context.words[11] = bytes.len() as u64;
+    context.words[12] = (&raw mut span) as u64;
+    context.words[13] = size_of::<Span>() as u64;
+    // SAFETY: The context, span and fixed scratch are disjoint live writable
+    // allocations with the required 8-byte alignment and C layout. The borrowed
+    // input remains readable for its declared length. Reserved words are zero.
+    // The verified leaf writes only context words 10..12, scratch, and the span
+    // on success; it retains no pointer. CI verifies the linked artifact's pin.
+    let status = unsafe { nyx_woof_v1_decode_topic_subscription(&mut context) };
+    validate_subscription_result(&context, status, &span)?;
+    Ok(span)
+}
+
+fn validate_subscription_result(
+    context: &Context,
+    status: u64,
+    span: &Span,
+) -> Result<(), TopicSubscriptionError> {
+    if context.words[10] != status
+        || (status != 0
+            && (context.words[11..13] != [0, 0] || span.offset != 0 || span.length != 0))
+    {
+        return Err(TopicSubscriptionError::InvalidOutput);
+    }
+    match status {
+        0 if context.words[11] == span.offset && context.words[12] == span.length => Ok(()),
+        1 => Err(TopicSubscriptionError::MessageTooLarge),
+        2 | 4 | 5 => Err(TopicSubscriptionError::AbiRejected),
+        6 => Err(TopicSubscriptionError::Malformed),
+        7 => Err(TopicSubscriptionError::MissingTopic),
+        8 => Err(TopicSubscriptionError::ResourceLimit),
+        _ => Err(TopicSubscriptionError::InvalidOutput),
+    }
 }
 
 pub(super) fn compute(proof: &[u8]) -> Result<[Span; PROOF_CHUNKS], ProofChunksError> {
@@ -60,6 +106,52 @@ fn validate_result(context: &Context, status: u64, length: usize) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_reject_subscription_abi_errors_before_accessing_data_pointers() {
+        for (version, length, output_capacity, scratch_capacity, expected) in [
+            (0, 0, 0, 0, 2),
+            (1, 1 << 31, 0, 0, 1),
+            (1, 0, 15, 816, 5),
+            (1, 0, 16, 815, 5),
+        ] {
+            let mut context = Context { words: [0; 32] };
+            context.words[0] = version;
+            context.words[3] = scratch_capacity;
+            context.words[11] = length;
+            context.words[13] = output_capacity;
+            // SAFETY: These guard failures precede any input/output/scratch
+            // access. Only the writable C-layout context is required.
+            let status = unsafe { nyx_woof_v1_decode_topic_subscription(&mut context) };
+            assert_eq!(status, expected);
+            assert_eq!(context.words[10..13], [expected, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn should_reject_inconsistent_subscription_metadata_when_the_abi_is_not_met() {
+        for (status, saved_status, offset, length, span_offset, span_length) in [
+            (0, 1, 0, 0, 0, 0),
+            (0, 0, 2, 3, 3, 3),
+            (0, 0, 2, 3, 2, 4),
+            (6, 6, 1, 0, 0, 0),
+            (6, 6, 0, 1, 0, 0),
+            (6, 6, 0, 0, 1, 0),
+            (6, 6, 0, 0, 0, 1),
+            (9, 9, 0, 0, 0, 0),
+        ] {
+            let mut context = Context { words: [0; 32] };
+            context.words[10..13].copy_from_slice(&[saved_status, offset, length]);
+            let span = Span {
+                offset: span_offset,
+                length: span_length,
+            };
+            assert_eq!(
+                validate_subscription_result(&context, status, &span),
+                Err(TopicSubscriptionError::InvalidOutput)
+            );
+        }
+    }
 
     #[test]
     fn should_report_the_native_length_error_when_the_raw_call_is_oversized() {

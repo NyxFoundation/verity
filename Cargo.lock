@@ -7156,6 +7156,7 @@ dependencies = [
  "sha2",
  "snap",
  "tokio",
+ "verity-consensus-sys",
  "verity-types",
 ]
 

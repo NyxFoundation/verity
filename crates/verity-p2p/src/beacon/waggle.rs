@@ -97,7 +97,7 @@ fn put(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
 }
 
 /// The length-delimited fields of a protobuf message, in order. A field of another wire
-/// type ends it with an error: neither message has one.
+/// type ends it with an error. This helper is now used only for `ObjectPieces`.
 fn fields(mut bytes: &[u8]) -> io::Result<Vec<(u64, &[u8])>> {
     let malformed = || io::Error::new(io::ErrorKind::InvalidData, "malformed waggle message");
     let mut fields = Vec::new();
@@ -123,12 +123,20 @@ fn encode_subscription(topic: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decode_subscription(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    fields(bytes)?
-        .into_iter()
-        .find(|(field, _)| *field == TOPIC_ID)
-        .map(|(_, topic)| topic.to_vec())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no topic"))
+fn decode_subscription(bytes: &[u8]) -> io::Result<&[u8]> {
+    verity_consensus_sys::decode_topic_subscription(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Application validation after the generic decoder: only a joined beacon topic
+/// is accepted. Empty, malformed, other-fork and unjoined names are rejected here.
+fn subscription_kind(bytes: &[u8], topics: &[(GossipKind, Vec<u8>)]) -> io::Result<GossipKind> {
+    let topic = decode_subscription(bytes)?;
+    topics
+        .iter()
+        .find(|(_, joined)| joined.as_slice() == topic)
+        .map(|(kind, _)| *kind)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unjoined waggle topic"))
 }
 
 impl ObjectPieces {
@@ -312,10 +320,7 @@ impl Waggle {
             let Ok(Ok(body)) = subscription.await else {
                 return;
             };
-            let kind = decode_subscription(&body)
-                .ok()
-                .and_then(|topic| topics.into_iter().find(|(_, joined)| *joined == topic));
-            let Some((kind, _)) = kind else {
+            let Ok(kind) = subscription_kind(&body, &topics) else {
                 return;
             };
             let subscription = |subscribed| BeaconEvent::WaggleSubscription {
@@ -387,6 +392,9 @@ impl Waggle {
 
 #[cfg(test)]
 mod framing_tests;
+
+#[cfg(test)]
+mod subscription_tests;
 
 #[cfg(test)]
 mod tests {
