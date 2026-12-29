@@ -1085,7 +1085,7 @@ impl ChainTask {
             Gossip::Preferences(signed) => gossip::on_proposer_preferences(
                 &self.config,
                 bls,
-                &self.store,
+                &mut self.store,
                 &mut self.seen,
                 &signed,
             ),

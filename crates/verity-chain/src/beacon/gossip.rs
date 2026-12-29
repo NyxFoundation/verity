@@ -38,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 
 use libssz_types::SszBitvector;
 use verity_types::beacon::{
-    Epoch, ProposerPreferences, SignedAggregateAndProof, SignedContributionAndProof,
+    Checkpoint, Epoch, ProposerPreferences, SignedAggregateAndProof, SignedContributionAndProof,
     SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     SingleAttestation, SyncAggregatorSelectionData, SyncCommitteeContribution,
     SyncCommitteeMessage,
@@ -542,7 +542,7 @@ pub fn on_execution_payload_envelope(
 pub fn on_proposer_preferences(
     config: &ChainConfig,
     bls: &impl Bls,
-    store: &Store,
+    store: &mut Store,
     seen: &mut Seen,
     signed: &SignedProposerPreferences,
 ) -> Result<(), Invalid> {
@@ -566,9 +566,10 @@ pub fn on_proposer_preferences(
         "the proposer of that slot is not known yet"
     );
     let dependent_slot = Slot(lookahead_start.0.saturating_sub(1));
-    let dependent = store
-        .state(&preferences.dependent_root)
-        .ok_or(Invalid("the dependent block is unknown"))?;
+    ensure!(
+        store.state(&preferences.dependent_root).is_some(),
+        "the dependent block is unknown"
+    );
     ensure!(
         store
             .slot_of(&preferences.dependent_root)
@@ -579,15 +580,16 @@ pub fn on_proposer_preferences(
         store.is_valid_dependent_root(&preferences.dependent_root, dependent_slot),
         "the dependent block cannot be the shuffling's dependent block"
     );
-    let advanced;
-    let state = if dependent.slot < lookahead_start {
-        let mut state = dependent.clone();
-        process_slots(config, bls, &mut state, lookahead_start)?;
-        advanced = state;
-        &advanced
-    } else {
-        dependent
-    };
+    // The dependent block's state in the epoch the proposers are read in. A whole epoch's
+    // proposers announce against the one block, so the state is the store's to keep.
+    let state = store.checkpoint_state(
+        config,
+        bls,
+        Checkpoint {
+            epoch: helpers::epoch_at(lookahead_start),
+            root: preferences.dependent_root,
+        },
+    )?;
     ensure!(
         proposer_at(state, preferences.proposal_slot) == Some(preferences.validator_index.0),
         "the validator is not that slot's proposer"

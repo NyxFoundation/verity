@@ -3,7 +3,7 @@
 # three clients over geth through Kurtosis, then Verity on the enclave's docker network
 # as the validator of the 32 genesis accounts no other client holds.
 #
-# Needs docker, kurtosis, jq and yq. Run from anywhere; state goes to $WORK. Verity's
+# Needs docker, kurtosis, jq, yq and openssl. Run from anywhere; state goes to $WORK. Verity's
 # image is built from this checkout unless IMAGE names one that exists.
 set -euo pipefail
 
@@ -34,8 +34,11 @@ if kurtosis enclave inspect "$ENCLAVE" >/dev/null 2>&1; then
   exit 1
 fi
 # A new network: nothing of the last one is kept, its slashing-protection record included.
-rm -rf "$WORK/genesis" "$WORK/jwt" "$WORK"/validator-keys.txt*
+rm -rf "$WORK/genesis" "$WORK/jwt" "$WORK"/validator-keys.txt* "$WORK/node.key"
 mkdir -p "$WORK"
+# One network identity for the network's life. Without it a restarted Verity is a new
+# peer at the old address, and the others go on dialling the one that is gone.
+openssl rand -hex 32 >"$WORK/node.key"
 
 if [ -z "$IMAGE" ]; then
   IMAGE=verity:izar-devnet
@@ -76,7 +79,7 @@ docker run -d --name "verity-$ENCLAVE" --network "kt-$ENCLAVE" --ip "$own" \
   -v "$WORK:/data" "$IMAGE" beacon \
   --network-config /data/genesis/config.yaml \
   --checkpoint-sync-url "http://$cl:4000" \
-  --bootnode "$enr" --enr-address "$own" \
+  --bootnode "$enr" --enr-address "$own" --node-key /data/node.key \
   --execution-endpoint "http://$el:8551" --jwt-secret /data/jwt/jwtsecret \
   --validator-keys /data/validator-keys.txt \
   --xmss-leaves "$RANGE" --vrf-slots "$RANGE" \

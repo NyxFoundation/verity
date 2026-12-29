@@ -238,8 +238,9 @@ pub struct Store {
     /// Votes for the current slot, which count from the next (`validate_on_attestation`'s
     /// last assertion, as a queue instead of a rejection).
     queued_messages: Vec<(u64, LatestMessage)>,
-    /// `store.checkpoint_states`, for the targets no block's own state can speak for: a
-    /// target more than an epoch past the block it names ([`Store::target_state`]).
+    /// `store.checkpoint_states`, for what no block's own state can speak for: a target
+    /// more than an epoch past the block it names ([`Store::target_state`]), and the
+    /// epoch a block's proposers are read in ([`Store::checkpoint_state`]).
     checkpoint_states: HashMap<Checkpoint, BeaconState>,
 }
 
@@ -1008,18 +1009,41 @@ impl Store {
         if helpers::current_epoch(block) + 1 >= target.epoch {
             return Ok(&self.blocks[&data.beacon_block_root].state);
         }
-        if !self.checkpoint_states.contains_key(&target) {
-            let mut state = self.blocks[&target.root].state.clone();
-            let start = helpers::start_slot(target.epoch);
+        self.checkpoint_state(config, bls, target)
+    }
+
+    /// `store_target_checkpoint_state`: the state of `checkpoint`'s block advanced to the
+    /// first slot of its epoch, computed once and kept while that epoch is the current or
+    /// the previous one. Every message that needs it would otherwise pay an epoch
+    /// transition of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`Invalid`] when the block is not in the store or its state cannot be advanced.
+    pub fn checkpoint_state(
+        &mut self,
+        config: &ChainConfig,
+        bls: &impl Bls,
+        checkpoint: Checkpoint,
+    ) -> Result<&BeaconState, Invalid> {
+        if !self.checkpoint_states.contains_key(&checkpoint) {
+            let mut state = self
+                .blocks
+                .get(&checkpoint.root)
+                .ok_or(Invalid("the checkpoint's block is not in the store"))?
+                .state
+                .clone();
+            let start = helpers::start_slot(checkpoint.epoch);
             if state.slot < start {
                 process_slots(config, bls, &mut state, start)?;
             }
             // Only the current and the previous epoch can be voted for.
+            let current_epoch = helpers::epoch_at(self.current_slot);
             self.checkpoint_states
                 .retain(|kept, _| kept.epoch + 1 >= current_epoch);
-            self.checkpoint_states.insert(target, state);
+            self.checkpoint_states.insert(checkpoint, state);
         }
-        Ok(&self.checkpoint_states[&target])
+        Ok(&self.checkpoint_states[&checkpoint])
     }
 
     /// `on_attestation` for an attestation from the wire. Returns its attesters. The vote
@@ -2094,6 +2118,32 @@ pub(crate) mod tests {
         assert!(store.target_state(&config, &NoBls, &data).is_ok());
         assert_eq!(store.checkpoint_states.len(), 1);
         assert!(store.checkpoint_states.contains_key(&data.target));
+    }
+
+    #[test]
+    fn should_advance_a_checkpoint_state_once_for_all_who_ask() {
+        let config = ChainConfig::default();
+        let mut store = Store::new(state(64));
+        let anchor = store.finalized().root;
+        store.on_tick(Slot(SLOTS_PER_EPOCH));
+        let checkpoint = Checkpoint {
+            epoch: 1,
+            root: anchor,
+        };
+
+        let state = store
+            .checkpoint_state(&config, &NoBls, checkpoint)
+            .expect("the anchor is in the store");
+        assert_eq!(state.slot, Slot(SLOTS_PER_EPOCH));
+        assert!(store.checkpoint_state(&config, &NoBls, checkpoint).is_ok());
+        assert_eq!(store.checkpoint_states.len(), 1);
+
+        let unknown = Checkpoint {
+            epoch: 1,
+            root: [9; 32],
+        };
+        assert!(store.checkpoint_state(&config, &NoBls, unknown).is_err());
+        assert_eq!(store.checkpoint_states.len(), 1);
     }
 
     #[test]

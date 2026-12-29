@@ -223,6 +223,9 @@ extending this. Facts that break interop silently when wrong:
   not the store's. Do not read their absence as a bug. A *target's* checkpoint state is
   kept only for an attestation whose block is more than an epoch older than its target
   (`Store::target_state`); every other attestation is read from its block's own state.
+  The same map keeps the state a proposer's preferences are checked in
+  (`Store::checkpoint_state`): advanced per message, it cost an epoch transition for
+  each of an epoch's proposers at the epoch's first slot.
 - **A payload envelope's block hash is recomputed** (`verity_chain::beacon::block_hash`:
   RLP, Keccak-256, the ordered trie root) and its transaction, withdrawal and request
   counts checked before its handler runs, engine or no engine
@@ -382,6 +385,9 @@ committee — on top of the Heze node and in the same modules. The design record
   per voter made a head computation a second long with an attesting set of 8,192, and
   the chain task then answers gossip and its own duties late. Do not hand `voters` back
   to one entry a validator.
+- **A beacon node that will be restarted needs `--node-key`.** Without it each start is
+  a new peer ID at the old address, and the other clients keep dialling the old one
+  (seen as failed inbound connections). `devnet/izar/up.sh` makes one per network.
 - **Never read Lodestar's source — owner instruction.** What it does is learned by
   running it.
 - **Untested against real blocks**: slashings, deposits, withdrawal and registration

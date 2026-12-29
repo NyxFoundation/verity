@@ -345,7 +345,7 @@ impl World {
             gossip::on_proposer_preferences(
                 &self.config,
                 &self.bls,
-                &self.store,
+                &mut self.store,
                 &mut self.seen,
                 &required(case, name),
             )

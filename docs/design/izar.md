@@ -205,7 +205,7 @@ builds the network starts but never has a block:
   `verity_crypto`'s unit tests hold one key and one root the tooling derived, so a
   disagreement shows before a devnet does.
 - **Verity runs on the enclave's docker network**, found through discovery, as
-  `gloas-interop.md` describes (stage 4).
+  `gloas-interop.md` describes (stage 4), under a node key `up.sh` makes once.
 - **Telemetry**: the three clients export the `cl`, `orbit` and `cl-attestation`
   families of `eth.telemetry` to the package's `weaver` service, which checks every
   record against the registry of pq-measurement-spec at the commit the devnet names.
@@ -255,12 +255,25 @@ adds up anyway: a block import takes 0.16 to 0.33 seconds and no head computatio
 reaches a tenth of one. The network finalized either way; what suffered was Verity's
 share of it.
 
-Still there, and left alone: at the first slot of an epoch some twenty gossip votes in
-a row take 0.3 to 0.6 seconds each on the chain task. In the 65 minutes after the
-change that cost one slot's attestation (slot 610) and two PTC votes that came after
-their slot (627 and 641), each within two slots of an epoch's start. And a few inbound
-connections a minute fail before a peer is identified, while all three peers stay
-connected.
+Two more things that run showed were settled on a second network of the same
+parameters, on 2026-12-30:
+
+- **A proposer's preferences each paid an epoch transition.** They are announced at the
+  first slot of an epoch against the last block of the one before, and each validation
+  advanced that block's state to the epoch on a copy of its own: some twenty messages
+  in a row at 0.3 to 0.6 seconds each, which in 65 minutes cost one slot's attestation
+  and two PTC votes that came after their slot. The advanced state is now the store's
+  (`Store::checkpoint_state`, the map an old target's state already lives in), computed
+  once: two such validations took over a tenth of a second in three epochs, and in the
+  42 minutes after, with finality advancing six epochs in a row, no vote of either kind
+  was missed or late.
+- **A restarted Verity was a new peer at the old address.** Without `--node-key` the
+  node makes a key at each start, and the other clients went on dialling the peer that
+  was gone — a few failed inbound connections a minute, Prysm's with a TLS
+  `bad_certificate`. `up.sh` now makes one key for the network's life; the peer ID is
+  the same after a restart. The identities that network had already been shown stayed
+  in the others' tables and went on being dialled; a network started with the key has
+  not been run through a restart.
 
 ### What the run did not exercise
 
