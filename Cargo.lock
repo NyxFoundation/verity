@@ -7050,8 +7050,16 @@ dependencies = [
  "sha2",
  "sha3 0.10.9",
  "snap",
+ "verity-consensus-sys",
  "verity-crypto",
  "verity-types",
+]
+
+[[package]]
+name = "verity-consensus-sys"
+version = "0.0.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

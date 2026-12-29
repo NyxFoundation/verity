@@ -25,6 +25,7 @@ exclude: |
     docs/mermaid\.min\.js|
     docs/mermaid-init\.js|
     docs/book/.*|
+    crates/verity-consensus-sys/vendor/.*|
     Cargo\.lock
   )$
 

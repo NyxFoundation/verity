@@ -330,11 +330,13 @@ impl Duties {
         };
         // [Modified in PQ:EIP8529] The aggregator signs the header — the aggregate with
         // the root of its proof's chunks where the proof is — at the same leaf.
-        let root = votes.signing.root(
-            DOMAIN_AGGREGATE_AND_PROOF,
-            epoch_of(slot),
-            &woof::header(&message),
-        );
+        let Ok(header) = woof::header(&message) else {
+            tracing::error!(slot = slot.0, "proof chunks could not be computed");
+            return;
+        };
+        let root = votes
+            .signing
+            .root(DOMAIN_AGGREGATE_AND_PROOF, epoch_of(slot), &header);
         let Some(signature) = self.signer.sign(duty.validator_index, &root) else {
             return;
         };

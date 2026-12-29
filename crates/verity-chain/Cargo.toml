@@ -27,6 +27,7 @@ libssz-merkle.workspace = true
 libssz-types.workspace = true
 sha2.workspace = true
 sha3.workspace = true
+verity-consensus-sys.workspace = true
 verity-types.workspace = true
 
 # `verity-crypto`, `snap` and `serde_norway` are here for the consensus-spec vectors only
