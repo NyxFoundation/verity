@@ -17,13 +17,14 @@ Other targets fail explicitly; rejected calls are not replaced by a Rust impleme
 
 The producer is [p2p-asm PR 16](https://github.com/NyxFoundation/p2p-asm/pull/16),
 stacked on [PR 15](https://github.com/NyxFoundation/p2p-asm/pull/15), provisional
-commit `c8fb06d6fe8e8765b1552b4de8c2a7e47ecf34a5`. The consumer remains draft
+commit `70e867c56538fb5d4253ca5f666c04804a34a196`. The consumer remains draft
 until the approved producer merge and final pin are complete.
 `crates/verity-consensus-sys/vendor/UPSTREAM.json` records the exact source paths
 and SHA-256 digests of both assemblies and the ABI header. CI checks those
 digests and compares the files with that immutable producer commit. A separate
 `producer-ancestry` job requires the exact pin to be an ancestor of producer
 `master`; its failure while the producer is unmerged does not suppress tests.
+CI supplies `GITHUB_TOKEN` to authenticate the ancestry API request.
 
 ## Contract and call path
 
@@ -41,7 +42,7 @@ header construction, gossip validation, signing, and broadcast preparation.
 The existing hash, Merkle root, and inclusion-proof code remains Rust; this
 unit establishes no hash choice or proof for those operations.
 
-The [producer contract](https://github.com/NyxFoundation/p2p-asm/blob/c8fb06d6fe8e8765b1552b4de8c2a7e47ecf34a5/docs/woof-x64-contract.md)
+The [producer contract](https://github.com/NyxFoundation/p2p-asm/blob/70e867c56538fb5d4253ca5f666c04804a34a196/docs/woof-x64-contract.md)
 defines rejection precedence, pointer geometry, empty descriptors, and the
 caller ownership assumptions. It pins consensus-specs at
 `4aa9b2e5dcb4062f6314ec48a780c80ff5673287` (2264-byte signatures, 40-byte keys),
@@ -52,7 +53,7 @@ EIP-8529 at `2d8a5963`, and waggle at `9328b68f`; the deleted `pq` branch is unu
 `verity-p2p::beacon::waggle::accept` passes the received body through the safe
 `decode_topic_subscription` FFI facade before selecting a joined topic. The
 result borrows the last top-level LEN field 1 after the entire body validates.
-The [producer contract](https://github.com/NyxFoundation/p2p-asm/blob/c8fb06d6fe8e8765b1552b4de8c2a7e47ecf34a5/docs/topic-subscription-x64-contract.md)
+The [producer contract](https://github.com/NyxFoundation/p2p-asm/blob/70e867c56538fb5d4253ca5f666c04804a34a196/docs/topic-subscription-x64-contract.md)
 derives these corrections from pinned Waggle and protobuf, independently of
 both previous implementations:
 
@@ -89,16 +90,23 @@ The producer's Kraken procedure theorem proves results, termination, modeled
 SysV preservation, and frame preservation for accepted and rejected calls.
 Its byte-level refinement yields the abstract Lean chunks; its axiom audit
 allows only Lean's standard `propext`, `Classical.choice`, and `Quot.sound`.
-The [producer CI](https://github.com/NyxFoundation/p2p-asm/actions/runs/52581570835)
+The [producer CI](https://github.com/NyxFoundation/p2p-asm/actions/runs/52587527380)
 checks proofs, deterministic generation, GCC/Clang native execution, all
 1,048,577 accepted chunk lengths, 5007 chunk Lean vectors, and ABI/error cases.
 The decoder theorem connects its unfuelled parser, executable specification,
 public wire decoder and actual machine result. All accepted/rejected paths
 terminate and preserve modeled SysV state and the memory frame, including
-output preservation on rejection. The audit checks 1,357 declarations with
-private declarations/definitions/instances included; 12 injected holes fail.
+output preservation on rejection. The audit checks 1,503 declarations with
+private declarations/definitions/instances included; 16 injected holes fail.
 For the decoder, GCC and Clang each pass 109,733 differential cases, 39 ABI
 rejections and 34 guard-page cases; four corrupted binaries are rejected.
+The audited roundtrip theorem covers every topic whose full encoding fits the
+protobuf size limit. A further 129,736 cases compare native/Lean results with
+ordinary official Go protobuf v1.36.12: topic bytes agree on all 11,120 jointly
+accepted cases. Go's acceptance of some oversized tags inside unknown groups
+and its larger group-depth budget are counted as explicit known differences;
+unrelated disagreements fail. The legacy RV64 decoder retains its old policy
+and does not match the current Lean subscription specification.
 
 The Lean kernel, pinned Kraken instruction semantics and layout assumptions,
 printer, assembler, linker, hardware, and Rust FFI implementation remain trusted

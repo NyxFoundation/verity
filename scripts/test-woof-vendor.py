@@ -18,6 +18,15 @@ COMMIT = "a" * 40
 
 
 class ProvenanceTests(unittest.TestCase):
+    def test_should_authenticate_the_api_request_when_ci_supplies_a_token(self):
+        response = io.BytesIO(json.dumps({"status": "ahead",
+            "merge_base_commit": {"sha": COMMIT}, "base_commit": {"sha": COMMIT}}).encode())
+        with patch.dict(VENDOR.os.environ, {"GITHUB_TOKEN": "unit-test-value"}, clear=True), \
+                patch.object(VENDOR.urllib.request, "urlopen", return_value=response) as fetch:
+            VENDOR.check_ancestor(COMMIT)
+            request = fetch.call_args.args[0]
+            self.assertEqual(request.get_header("Authorization"), "Bearer unit-test-value")
+
     def test_should_accept_only_exact_ancestors_when_comparing_with_master(self):
         for status, merge_base, base, accepted in [
             ("ahead", COMMIT, COMMIT, True),

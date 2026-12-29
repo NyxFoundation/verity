@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/NyxFoundation/p2p-asm",
-  "commit": "c8fb06d6fe8e8765b1552b4de8c2a7e47ecf34a5",
+  "commit": "70e867c56538fb5d4253ca5f666c04804a34a196",
   "pull_request": "https://github.com/NyxFoundation/p2p-asm/pull/16",
   "target": "x86_64-unknown-linux-gnu",
   "artifacts": {

@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import urllib.request
@@ -24,7 +25,11 @@ def check_ancestor(commit: str) -> None:
     if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("invalid producer commit")
     url = f"https://api.github.com/repos/NyxFoundation/p2p-asm/compare/{commit}...master"
-    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=30) as response:
         comparison = json.load(response)
     if (comparison.get("status") not in {"ahead", "identical"}
