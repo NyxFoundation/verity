@@ -65,3 +65,15 @@ jobs:
           cargo llvm-cov --locked -p verity-snappy-sys --summary-only --fail-under-lines 80
       - name: Record whole receive-path before and after performance
         run: cargo run --locked --release -p verity-snappy-sys --example receive_bench
+
+  release-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Check the production release binary table and relocations
+        run: |
+          cargo build --locked --release -p verity
+          python3 scripts/check-snappy-image.py target/release/verity

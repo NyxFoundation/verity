@@ -2,7 +2,7 @@ use std::io;
 
 use futures::{AsyncRead, AsyncReadExt};
 
-use crate::{allocate, block_length, decompress_into, malformed, masked_crc32c, read_u24_le};
+use crate::{block_length, decompress_into, malformed, masked_crc32c, read_u24_le};
 
 const MAX_BLOCK: usize = 65_536;
 // Preserve snap 1.1.2's framing restriction, including for skippable payloads.
@@ -61,26 +61,21 @@ pub async fn read_framed<T: AsyncRead + Unpin>(
     if declared > limits.max_output {
         return Err(malformed("Snappy section exceeds the output cap"));
     }
-    let (mut total, mut written, mut first) = (0, 0, true);
+    let (mut total, mut first) = (0, true);
     let mut output = Vec::new();
     let mut body = Vec::new();
-    while first || written < declared {
+    while first || output.len() < declared {
         let mut header = [0; 4];
         reader.read_exact(&mut header).await?;
         let length = read_u24_le(&[header[1], header[2], header[3]])?;
         total = charge(total, length, limits.max_compressed)?;
         let kind = classify(header[0], length, first)?;
         match kind {
-            Kind::Identifier => {
-                identifier(reader).await?;
-                if first {
-                    output = allocate(declared)?;
-                }
-            }
-            Kind::Skip => skip(reader, length).await?,
+            Kind::Identifier => identifier(reader).await?,
+            Kind::Skip => skip(reader, length, &mut body).await?,
             Kind::Compressed | Kind::Uncompressed => {
                 read_body(reader, length, &mut body).await?;
-                written += decode_frame(kind, &body, &mut output[written..])?;
+                decode_frame(kind, &body, &mut output, declared)?;
             }
         }
         first = false;
@@ -111,17 +106,39 @@ async fn identifier<T: AsyncRead + Unpin>(reader: &mut T) -> io::Result<()> {
     Ok(())
 }
 
-async fn skip<T: AsyncRead + Unpin>(reader: &mut T, mut length: usize) -> io::Result<()> {
-    let mut scratch = [0; 4096];
+async fn skip<T: AsyncRead + Unpin>(
+    reader: &mut T,
+    mut length: usize,
+    body: &mut Vec<u8>,
+) -> io::Result<()> {
     while length != 0 {
-        let count = length.min(scratch.len());
-        reader.read_exact(&mut scratch[..count]).await?;
+        let count = length.min(4096);
+        read_body(reader, count, body).await?;
         length -= count;
     }
     Ok(())
 }
 
-fn decode_frame(kind: Kind, body: &[u8], output: &mut [u8]) -> io::Result<usize> {
+fn extend_output(output: &mut Vec<u8>, count: usize, declared: usize) -> io::Result<&mut [u8]> {
+    let start = output.len();
+    if count > MAX_BLOCK || start > declared || count > declared - start {
+        return Err(malformed("Snappy data frame exceeds the decoded limit"));
+    }
+    let end = start + count;
+    if end > output.capacity() {
+        let capacity = output.capacity().saturating_mul(2).max(end).min(declared);
+        output.try_reserve_exact(capacity - start).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "Snappy output allocation failed",
+            )
+        })?;
+    }
+    output.resize(end, 0);
+    Ok(&mut output[start..])
+}
+
+fn decode_frame(kind: Kind, body: &[u8], output: &mut Vec<u8>, declared: usize) -> io::Result<()> {
     // classify admitted only data frames of at least four bytes.
     let expected = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
     let data = &body[4..];
@@ -130,10 +147,8 @@ fn decode_frame(kind: Kind, body: &[u8], output: &mut [u8]) -> io::Result<usize>
     } else {
         data.len()
     };
-    if count > MAX_BLOCK || count > output.len() {
-        return Err(malformed("Snappy data frame exceeds the decoded limit"));
-    }
-    let target = &mut output[..count];
+    // No await occurs between extending this complete frame and verifying its CRC.
+    let target = extend_output(output, count, declared)?;
     if kind == Kind::Compressed {
         decompress_into(data, target)?;
     } else {
@@ -142,7 +157,7 @@ fn decode_frame(kind: Kind, body: &[u8], output: &mut [u8]) -> io::Result<usize>
     if masked_crc32c(target)? != expected {
         return Err(malformed("Snappy frame checksum mismatch"));
     }
-    Ok(count)
+    Ok(())
 }
 
 #[cfg(kani)]

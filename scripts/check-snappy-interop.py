@@ -20,6 +20,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "16f84f7e10fd636fef4fbb554cb819afdc24a408"
 FIXTURES = ["crates/verity-p2p/examples/snappy_peer.rs",
+            "crates/verity-p2p/examples/snappy_lean_peer.rs",
+            "crates/verity-p2p/examples/snappy_stall.rs",
             "crates/verity-p2p/examples/snappy_receive.rs",
             "scripts/fixtures/snappy_corpus.rs"]
 
@@ -27,7 +29,8 @@ FIXTURES = ["crates/verity-p2p/examples/snappy_peer.rs",
 def build(root, target, destination, benchmark):
     profile = ["--release"] if benchmark else []
     subprocess.run(["cargo", "build", "--locked", "-p", "verity-p2p",
-                    "--example", "snappy_peer", "--example", "snappy_receive", *profile], cwd=root,
+                    "--example", "snappy_peer", "--example", "snappy_lean_peer",
+                    "--example", "snappy_stall", "--example", "snappy_receive", *profile], cwd=root,
                    env={**os.environ, "CARGO_TARGET_DIR": str(target)}, check=True)
     examples = target / ("release" if benchmark else "debug") / "examples"
     shutil.copyfile(examples / "snappy_peer", destination)
@@ -35,6 +38,12 @@ def build(root, target, destination, benchmark):
     bench = destination.with_name(destination.name + "-receive")
     shutil.copyfile(examples / "snappy_receive", bench)
     bench.chmod(0o755)
+    lean = destination.with_name(destination.name + "-lean")
+    shutil.copyfile(examples / "snappy_lean_peer", lean)
+    lean.chmod(0o755)
+    stall = destination.with_name(destination.name + "-stall")
+    shutil.copyfile(examples / "snappy_stall", stall)
+    stall.chmod(0o755)
 
 
 def measure(old, new, corpus):
@@ -100,6 +109,12 @@ def main():
         for transport in ["tcp", "quic"]:
             for server, client in [(old_binary, new_binary), (new_binary, old_binary)]:
                 exchange(server, client, transport)
+                if transport == "quic":  # The public lean service configures QUIC only.
+                    exchange(server.with_name(server.name + "-lean"),
+                             client.with_name(client.name + "-lean"), transport)
+        subprocess.run(["python3", str(ROOT / "scripts/check-snappy-memory.py"),
+                        str(old_binary.with_name("old-stall")),
+                        str(new_binary.with_name("new-stall"))], check=True)
         if args.benchmark:
             corpus = Path(os.environ.get("SNAPPY_CORPUS_DIR", directory / "corpus")).resolve()
             subprocess.run(["python3", str(ROOT / "scripts/check-snappy-corpus.py"),

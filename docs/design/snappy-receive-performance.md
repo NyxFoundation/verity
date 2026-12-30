@@ -28,6 +28,9 @@ SNAPPY_FUZZ_CASES=500000 cargo test --locked --release -p verity-snappy-sys --te
 The subprocess fixture is compiled unchanged against pre-replacement Verity
 `16f84f7e10fd636fef4fbb554cb819afdc24a408` and the current checkout. It first
 exchanges real req/resp and gossip over TCP and QUIC, both old/new directions.
+The beacon fixture uses both transports; the lean fixture adds old/new QUIC
+exchanges, including the error response. The public lean service constructs
+only QUIC, so a lean TCP test would require an unrelated transport change.
 Req/resp includes empty, 65,535/65,536/65,537-byte and 10 MiB chunks; gossip
 includes 1 byte, 64 KiB, 1 MiB and 10 MiB, plus sender rejection above 10 MiB.
 The separate cap tests reject an oversized receiver prefix before any body read.
@@ -140,11 +143,62 @@ a threshold or excluding a workload.
 - All five new Kani harnesses pass: header classification, nonwrapping accounting
   and completeness of all three native-result validators. Kani does not execute
   native assembly. The moved/expanded inventory has 54 harnesses in nine crates.
-- Safe-boundary line coverage is 97.60% (203/208); all four modules exceed 80%,
+- After the allocation follow-up, safe-boundary line coverage is 95.52%
+  (213/223); all four modules exceed 80% (frame.rs: 91.94%),
   with no exclusions. The unchanged workspace gate and separate producer-ancestry
   jobs remain independent; unmerged producer pins deliberately fail ancestry.
 
 Producer machine proofs and audits are pinned by the vendor manifest; they do
-not prove the Rust frame state machine. Independent review of this consumer is
-still required. Pi `implementation_done` is unavailable in this worker, so the
-panel was skipped and no panel approval is claimed.
+not prove the Rust frame state machine. Independent review of `2632b58` found
+the allocation-timing issue below; these follow-up changes await re-review.
+Pi `implementation_done` is unavailable in this worker, so the panel was skipped
+and no panel approval is claimed.
+
+## Review follow-up: stalled peers and allocation timing
+
+The review of `2632b58` found a resource regression: an identifier-only peer
+caused the entire declared output to be allocated and zeroed. The new allocator
+test first failed with a 10,485,760-byte allocation after ten input bytes.
+Output now grows only after a complete, length-checked data frame arrives,
+and decode/CRC verification completes before the next await. The identifier
+test now records **zero heap allocation**. The skip scratch storage reuses the
+body vector; `read_framed`'s future is **248 bytes**, versus 4,304 in the review.
+The second regression test stops after one complete compressed or uncompressed
+64 KiB frame and checks that allocation follows received frames, not the
+10 MiB declared section.
+
+`check-snappy-interop.py --benchmark` also runs `check-snappy-memory.py` with
+identical old/new release fixtures. Each establishes **40 real loopback QUIC
+connections**, sends 13 bytes (varint 136,192 plus identifier) on **100 streams
+per connection**, and confirms all **4,000 writes** before sampling the receiver
+RSS twenty times over two seconds. No data frame is transmitted. The local
+result before the alignment repin is:
+
+| Receiver | Idle RSS, KiB | Peak sampled RSS, KiB | Retained increase, KiB |
+| --- | ---: | ---: | ---: |
+| Pre-replacement `16f84f7e` | 10,836 | 28,528 | 17,692 |
+| Incremental allocation fix | 10,520 | 28,100 | 17,580 |
+
+The CI comparison permits 8 MiB of fixed allocator/runtime noise over the old
+retained increase; it does not permit declared output per stalled stream.
+The independent review's unmodified `2632b58` reached about 576 MiB under the
+same 40-by-100 scenario. Request timeouts and stream limits are unchanged.
+
+The expanded differential suite constructs all three copy forms directly,
+including overlapping and greater-than-65,535-byte offsets, then mutates tags
+and truncates them. Multi-frame checks cover up to 196,609 decoded bytes with
+fragmentation, Pending, faults and truncation. Consumer CI also checks the
+table/permissions/relocations in the actual release `verity` executable.
+After the allocation fix (before the alignment repin), all 56 public receive
+comparisons passed with minimum 0.575005. The tables above describe the earlier
+revision and must not be read as measurements of the allocation fix.
+
+At the final alignment pin `157f67e`, the same 4,000-stream check measured
+27,724 KiB old RSS and 28,048 KiB new RSS (retained increases 17,256/17,172 KiB).
+The six old/new beacon TCP/QUIC and lean QUIC exchanges passed. All 56 public
+receive comparisons completed with minimum 0.559394; all 56 isolated raw/framed
+comparisons completed with minimum 0.588637. The actual release `verity`
+executable passes the full table/permission/RIP/relocation check and its one-byte
+negative control. GCC and Clang crate tests, clippy and all five Kani harnesses
+pass. These consumer results do not override the producer's Intel speed failures
+or its marginal 9V74 measurements recorded in the producer PR.

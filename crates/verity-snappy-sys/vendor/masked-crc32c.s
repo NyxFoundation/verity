@@ -4,6 +4,7 @@
 .globl nyx_snappy_crc32c_table
 .hidden nyx_snappy_crc32c_table
 .type nyx_snappy_crc32c_table, @object
+.p2align 6
 nyx_snappy_v1_masked_crc32c:
 movq 80(%rdi), %rsi
 movq 88(%rdi), %r11

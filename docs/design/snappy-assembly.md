@@ -18,7 +18,7 @@ only the former, stacked on #100. The latter awaits separate authorization after
 review. Compression remains the existing Rust `snap` implementation.
 
 The producer is NyxFoundation/snappy-asm at
-`f6c139ab86eab559cd367b1e1ea2e1f575f23356` (PR #3, stacked on #2).
+`157f67e3700ba4880816dd905a7c08a25f171929` (PR #3, stacked on #2).
 Its u24, masked CRC-32C, raw length and block routines have all-input Kraken
 machine refinement, including rejection, termination, memory and SysV return.
 Cargo assembles exact vendored `.s` without Lean. The manifest records source
@@ -28,10 +28,16 @@ the preceding consumer PRs are resolved. No merge or threshold change is made.
 
 The pinned block decoder includes proved bounded first/last 8-/4-/2-byte tails,
 direct singleton completion and baseline SSE2 literal groups. It preserves the
-same all-input, exact error-prefix, memory and SysV contracts. Producer
-[CI at this pin](https://github.com/NyxFoundation/snappy-asm/actions/runs/52841944493)
-passes every proof/audit/native check and all 66 varied-corpus speed conditions
-without retry (minimum 0.515951 of snap). SSE2 is part of the x86-64 target;
+same all-input, exact error-prefix, memory and SysV contracts. Compared with
+reviewed `f6c139a`, the only assembly delta is `.p2align 6` before each public
+entry: padding and placement, with identical instruction/table bytes. Producer
+CI compares GCC/Clang PIE and shared images against that exact reviewed commit.
+[CI at this pin](https://github.com/NyxFoundation/snappy-asm/actions/runs/52851548300)
+passes proof/audit/native checks, but its expanded multi-runner speed sampling
+finds failures on Intel 6975P-C (16/100-byte incompressible inputs) and less than
+5% margin on some EPYC 9V74 samples. The 0.5 gate and workloads remain unchanged;
+the unresolved performance decision is not hidden by this draft repin.
+SSE2 is part of the x86-64 target;
 there is no optional feature dispatch or Rust decompression fallback.
 
 ## Framed reader contract
@@ -84,16 +90,47 @@ protocol caps and transport behavior remain unchanged. Failure differences are:
   allocation failure is `OutOfMemory`, and actual I/O errors retain their kind.
 - The public raw length query rejects empty input; snap's query alone reports zero,
   but its actual raw decoder also rejects it, so gossip acceptance does not change.
-- Allocate the capped output immediately after a valid first identifier. The old
-  reader allocated that output after collecting all compressed frames. The new
-  reader retains only the output plus one at-most-76,490-byte body and a 4 KiB
-  skip buffer, but an incomplete stream can hold its capped output earlier.
-  Existing req/resp timeouts and concurrent-stream limits remain the caller's.
+- Grow output only after a complete data frame arrives and its decoded length
+  passes both the block and remaining-output caps. Capacity requests grow
+  geometrically up to the declared section length. Decode and CRC validation
+  finish without an intervening await; at every suspension, retained output
+  consists only of previously verified frames. An invalid frame returns an
+  error and discards the allocation. The old collector deferred all output
+  allocation until the entire section arrived.
 
 Failures provide no resumable next-chunk position. Callers must discard the
 stream, as existing req/resp error handling already does. No partial output is
 exposed. A fragmented or pending reader is allowed; there is no buffering beyond
-the exact current header/body. Skipped data uses a fixed scratch buffer.
+the exact current header/body. An identifier-only stalled peer allocates no
+output. Body allocation is bounded by 76,490 bytes; skippable frames reuse that
+same buffer in at-most-4,096-byte pieces, without an inline future scratch array.
+Existing req/resp timeouts and concurrent-stream limits remain the caller's.
+
+## Porting the identical crate to pq-devnet-5
+
+The production crate has no libp2p or branch-specific dependency. Its workspace
+manifest conventions and benchmark fixtures still require these explicit steps;
+copying its directory alone is not sufficient:
+
+1. Copy `crates/verity-snappy-sys` unchanged and declare `cc = "1.4.4"` plus
+   `verity-snappy-sys = { path = "crates/verity-snappy-sys" }` under the target
+   workspace's dependencies. Keep the existing workspace package metadata,
+   `futures`, `snap` and lints; resolve and review the target lockfile.
+2. Copy `scripts/fixtures/snappy_corpus.rs` at the same relative path. Both the
+   crate's `receive_bench` example and the public service benchmark use this
+   std-only fixture, including when Cargo compiles examples during tests.
+   `scripts/check-snappy-corpus.py` fetches the two checksum-pinned files; set
+   `SNAPPY_CORPUS_DIR` to its output directory when running benchmarks.
+3. Apply the small `verity-p2p` dependency and `wire/snappy.rs` delegation changes.
+   Retain the target branch's compression, libp2p version and protocol code.
+4. Copy the Snappy provenance/image/interop/memory scripts, Snappy CI workflow,
+   and the `snappy_peer`, `snappy_lean_peer`, `snappy_stall`, `snappy_receive`
+   public-API fixtures if reproducing the complete integration checks. The
+   pre-replacement interop baseline must be a fixed commit on that target
+   branch, not the orbit baseline baked into this PR's comparison script.
+
+The pq-devnet-5 change is a separate, later authorized PR; this PR changes no
+files or dependencies on that branch.
 
 ## Trust and Rust obligations
 

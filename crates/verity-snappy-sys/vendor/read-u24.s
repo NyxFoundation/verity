@@ -1,6 +1,7 @@
 .text
 .globl nyx_snappy_v1_read_u24_le
 .type nyx_snappy_v1_read_u24_le, @function
+.p2align 6
 nyx_snappy_v1_read_u24_le:
 movq 80(%rdi), %rsi
 movzbq (%rsi), %r10

@@ -1,27 +1,27 @@
 {
   "repository": "https://github.com/NyxFoundation/snappy-asm",
-  "commit": "f6c139ab86eab559cd367b1e1ea2e1f575f23356",
+  "commit": "157f67e3700ba4880816dd905a7c08a25f171929",
   "target": "x86_64-unknown-linux-gnu",
   "artifacts": {
     "read-u24.s": {
       "path": "asm/x86-64/generated/read-u24.s",
-      "sha256": "2dc2b01d6846c487419491fc05a04ef2c9fd913ea591c9158b3e8d9fc78cc788"
+      "sha256": "a2d45417854d76d286429034f6b333d63b28b8f0da55fe50eff37a1a3142a528"
     },
     "write-u24.s": {
       "path": "asm/x86-64/generated/write-u24.s",
-      "sha256": "1d5cd2b829e3903fbf90dc42f356b9537aaba14b51d501b39bd52725809a4a0e"
+      "sha256": "f746de2e46de89b4dccf0934e5f019604b1007a6a0519741259e2d81ee69c0c7"
     },
     "masked-crc32c.s": {
       "path": "asm/x86-64/generated/masked-crc32c.s",
-      "sha256": "abbb340994c5aec67f085d7d7e0ecc6b4a0203d8e2253b0ef91aea5d49eb842e"
+      "sha256": "8de5d72732f6b52c4775b9f3b63b28bde8f19562df91583609f513f77d3679b4"
     },
     "block-length.s": {
       "path": "asm/x86-64/generated/block-length.s",
-      "sha256": "87cfe94679ec42721ba7fad9087e4cd5d1734be9abb57c552e524b7508bd7fc4"
+      "sha256": "878e447990873ba39bf449b015ea0ce12b31818a65d30e948ef6fb2de8d12d47"
     },
     "decompress-block.s": {
       "path": "asm/x86-64/generated/decompress-block.s",
-      "sha256": "73304bfc43b3b3de30ed9a9dc2610e36624a762553a8b12277249f080887ad27"
+      "sha256": "3584e8d561cb2d26c8d1b204c7443b31fe8dab29eb68adf80daced5f6f52f5fb"
     },
     "nyx_snappy.h": {
       "path": "include/nyx_snappy.h",

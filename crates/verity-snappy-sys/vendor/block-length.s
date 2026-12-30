@@ -1,6 +1,7 @@
 .text
 .globl nyx_snappy_v1_block_length
 .type nyx_snappy_v1_block_length, @function
+.p2align 6
 nyx_snappy_v1_block_length:
 movq 80(%rdi), %rsi
 movq 88(%rdi), %rdx

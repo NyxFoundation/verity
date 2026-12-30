@@ -95,3 +95,53 @@ fn should_stop_on_bad_crc_when_the_old_collector_would_read_the_next_frame() {
     assert_eq!(new.position(), stop as u64);
     assert_eq!(old.position(), wire.len() as u64);
 }
+
+#[test]
+fn should_match_all_copy_forms_when_constructed_tags_are_mutated() {
+    let mut rng = Random(0xcfa14d1d53f913);
+    for index in 0..3000 {
+        let (raw, data) = tags::block(index);
+        assert_eq!(decompress_block(&raw, 200_000).unwrap(), data);
+        assert_eq!(legacy::decompress_block(&raw, 200_000).unwrap(), data);
+        if data.len() <= 65536 {
+            let mut body = crc(&data).to_le_bytes().to_vec();
+            body.extend_from_slice(&raw);
+            let mut wire = IDENTIFIER.to_vec();
+            wire.extend(frame(0, &body));
+            wire.extend(b"NEXT");
+            compare(wire, data.len(), 1 + rng.below(64), None);
+        }
+        let mut changed = raw;
+        match index % 3 {
+            0 => changed.truncate(rng.below(changed.len())),
+            1 => {
+                let at = rng.below(changed.len());
+                changed[at] ^= 1 << rng.below(8);
+            }
+            _ => changed.push(rng.next() as u8),
+        }
+        let old = legacy::decompress_block(&changed, 200_000);
+        let new = decompress_block(&changed, 200_000);
+        assert_eq!(old.is_ok(), new.is_ok());
+        if let (Ok(old), Ok(new)) = (old, new) {
+            assert_eq!(old, new);
+        }
+    }
+}
+
+#[test]
+fn should_match_multiple_large_frames_when_the_stream_stalls_or_is_truncated() {
+    for size in [65535, 65536, 65537, 131072, 196609] {
+        let data: Vec<u8> = (0..size).map(|i| ((i / 7) % 251) as u8).collect();
+        for compressed in [false, true] {
+            let wire = stream(&data, compressed);
+            for fragment in [1, 8192] {
+                compare(wire.clone(), size, fragment, None);
+                for at in [10, wire.len() / 2, wire.len() - 1] {
+                    compare(wire[..at].to_vec(), size, fragment, None);
+                    compare(wire.clone(), size, fragment, Some(at));
+                }
+            }
+        }
+    }
+}

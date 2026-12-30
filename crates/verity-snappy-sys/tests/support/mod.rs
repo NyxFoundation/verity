@@ -8,6 +8,7 @@ use futures::AsyncRead;
 use verity_snappy_sys::FrameLimits;
 
 pub mod legacy;
+pub mod tags;
 
 pub const IDENTIFIER: &[u8] = b"\xff\x06\0\0sNaPpY";
 

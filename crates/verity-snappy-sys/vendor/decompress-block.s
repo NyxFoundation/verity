@@ -1,6 +1,7 @@
 .text
 .globl nyx_snappy_v1_decompress_block
 .type nyx_snappy_v1_decompress_block, @function
+.p2align 6
 nyx_snappy_v1_decompress_block:
 movq 80(%rdi), %rsi
 movq 88(%rdi), %rdx
