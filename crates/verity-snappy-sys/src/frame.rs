@@ -88,13 +88,23 @@ async fn read_body<T: AsyncRead + Unpin>(
     length: usize,
     body: &mut Vec<u8>,
 ) -> io::Result<()> {
-    if length > body.len() {
-        body.try_reserve_exact(length - body.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::OutOfMemory, "Snappy frame allocation failed")
-        })?;
+    body.truncate(length);
+    let mut read = 0;
+    while read < length {
+        let end = read.saturating_add(8192).min(length);
+        if end > body.capacity() {
+            let capacity = body.capacity().saturating_mul(2).max(end).min(length);
+            body.try_reserve_exact(capacity - body.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::OutOfMemory, "Snappy frame allocation failed")
+            })?;
+        }
+        if end > body.len() {
+            body.resize(end, 0);
+        }
+        reader.read_exact(&mut body[read..end]).await?;
+        read = end;
     }
-    body.resize(length, 0);
-    reader.read_exact(body).await
+    Ok(())
 }
 
 async fn identifier<T: AsyncRead + Unpin>(reader: &mut T) -> io::Result<()> {

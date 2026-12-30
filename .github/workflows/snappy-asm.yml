@@ -58,7 +58,9 @@ jobs:
       - name: Real TCP and QUIC req/resp and gossip
         run: cargo test --locked -p verity-p2p --test two_nodes --test beacon_two_nodes --test snappy_caps
       - name: Exchange with the pinned pre-replacement service in both directions
-        run: python3 scripts/check-snappy-interop.py --benchmark
+        run: |
+          python3 scripts/test-snappy-speed.py
+          python3 scripts/check-snappy-interop.py --benchmark
       - name: Keep the existing safe-boundary coverage floor
         run: |
           cargo install --locked cargo-llvm-cov --version 0.8.7

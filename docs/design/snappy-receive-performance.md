@@ -48,6 +48,19 @@ sample are logged. Each class visits 64 different inputs sequentially, including
 across sample boundaries, with a full-pool uniqueness assertion. Compression is
 outside timing; every decoded payload is checked before timing.
 
+The owner approved an explicit public receive-path gate on 2026-12-31:
+for decoded payloads of at least 4,096 bytes, new/old throughput must reach
+0.4 in both rounds; for smaller payloads, new minus old latency must be at
+most 50 ns per call. The checker records the signed addition, ratio and
+verdict for every class/round. This replaces record-only consumer comparisons;
+the producer previously enforced an all-size 0.5 ratio and failed on some
+Intel CPUs. Those failed measurements remain documented in the producer PR.
+No input class, warmup, sample count or timing boundary is changed. The
+isolated adapter remains a separate diagnostic benchmark, not this public gate.
+The current minimums and added latencies, including the CPU model, are emitted
+by the CI checker. The partial-context-initialization proposal is rejected;
+all native contexts retain full initialization and the unsafe boundary is unchanged.
+
 The shared std-only fixture is `scripts/fixtures/snappy_corpus.rs`. Google
 Snappy's Alice text and URL list are fetched at commit
 `946606459314e55d029c85f9a8c46f8809467f0f` and checked against fixed SHA-256
@@ -112,8 +125,8 @@ allocation. The framed mode also includes Rust I/O and the proved software CRC.
 The minimum public-path ratio is 0.579; the minimum isolated ratio is
 0.565. These are measured comparisons, not a universal speed guarantee.
 The real old path retains snap's hardware CRC dispatch. Native raw-block and
-CRC producer acceptance use their separate documented gates; this integration
-adds no relaxed producer threshold or new consumer speed gate. Compression and
+CRC producer acceptance use their separate documented gates. These historical
+tables predate the new public receive gate described above. Compression and
 the exact error-prefix guarantee remain unchanged.
 
 ## Superseded measurements
@@ -123,8 +136,8 @@ each class and reported minima of 0.580 (public path) and 0.523 (isolated large
 payload), with an earlier 100-pair adapter run at 0.487. Producer review showed
 why repeated inputs can train branch prediction and overstate performance.
 Those numbers are retained as historical observations, not acceptance evidence;
-the varied-input tables above supersede them. No failure was removed by lowering
-a threshold or excluding a workload.
+the varied-input tables above supersede them. The later owner-approved gate
+change is explicit above; none of the old failed measurements is removed.
 
 ## Verification results
 
@@ -150,7 +163,9 @@ a threshold or excluding a workload.
 
 Producer machine proofs and audits are pinned by the vendor manifest; they do
 not prove the Rust frame state machine. Independent review of `2632b58` found
-the allocation-timing issue below; these follow-up changes await re-review.
+the allocation-timing issue below; re-review of `61adc95` found the fixes
+mergeable. The subsequent incremental-body and gate changes have not yet
+received an independent review.
 Pi `implementation_done` is unavailable in this worker, so the panel was skipped
 and no panel approval is claimed.
 
@@ -163,6 +178,7 @@ Output now grows only after a complete, length-checked data frame arrives,
 and decode/CRC verification completes before the next await. The identifier
 test now records **zero heap allocation**. The skip scratch storage reuses the
 body vector; `read_framed`'s future is **248 bytes**, versus 4,304 in the review.
+This is the `61adc95` size; the later incremental-body reader is measured below.
 The second regression test stops after one complete compressed or uncompressed
 64 KiB frame and checks that allocation follows received frames, not the
 10 MiB declared section.
@@ -202,3 +218,37 @@ executable passes the full table/permission/RIP/relocation check and its one-byt
 negative control. GCC and Clang crate tests, clippy and all five Kani harnesses
 pass. These consumer results do not override the producer's Intel speed failures
 or its marginal 9V74 measurements recorded in the producer PR.
+
+## Additional review: partial frame bodies and compressed prefixes
+
+Re-review of `61adc95` found that a data header still allocated and initialized
+the complete body (up to 76,490 bytes). The new regression first failed with
+76,490 bytes retained after just the compressed header. `read_body` now grows
+and initializes in chunks of at most 8 KiB before each exact read, retaining
+previously received buffer capacity and growing geometrically only when needed.
+Capacity remains capped by the validated frame length. With a fresh reader,
+both compressed/uncompressed headers and 1,024-byte partial bodies retain
+only **8,192 bytes**. No whole-body reservation occurs at the first header.
+The future is now **280 bytes**, still below the 1 KiB regression bound;
+identifier-only allocation remains zero.
+
+The A-shaped residual resource behavior is also an explicit regression: after
+two zero-filled 64 KiB frames arrive in **6,180 framed bytes** (plus the outer
+three-byte length varint), a declared 136,192-byte section stalls. The allocator
+meter records **134,153 live requested heap bytes** (131,072 output capacity
+plus 3,081 body capacity), and **199,689 cumulative requested bytes** including
+reallocations. The test caps retained bytes at 131,072 + 8,192 and records both
+quantities; these are per-stream heap requests, not process RSS. Validated output
+is retained expanded, unlike the old compressed collector, so this amplification
+is intentional and not hidden. Limiting simultaneous streams is a separate
+owner-directed task; this PR does not change that limit or the timeout.
+
+Local verification after the incremental-body change passes GCC/Clang, 500,000
+framed and 500,000 raw mutations, the constructed-tag/multiple-frame cases,
+all five Kani harnesses and clippy. Boundary line coverage is **95.69% (222/232)**;
+the actual release executable still passes the table/permissions/relocation check.
+All six old/new transport exchanges pass. The 4,000 identifier-stalled streams
+measure old/new RSS **27,744 / 27,996 KiB** (retained **17,008 / 17,356 KiB**).
+The revised public receive gate passes all 56 conditions: minimum large ratio
+**0.564438**, maximum small added latency **-1.10 ns**. The corpus and old binary
+baseline remain unchanged; these are local results, with CI reported in the PR.

@@ -24,7 +24,8 @@ machine refinement, including rejection, termination, memory and SysV return.
 Cargo assembles exact vendored `.s` without Lean. The manifest records source
 paths and SHA-256 digests; upstream byte checks and authenticated master ancestry
 checks are separate jobs. The consumer stays draft until producer ancestry and
-the preceding consumer PRs are resolved. No merge or threshold change is made.
+the preceding consumer PRs are resolved. No merge, coverage or audit threshold
+change is made. The owner-approved performance gate is described below.
 
 The pinned block decoder includes proved bounded first/last 8-/4-/2-byte tails,
 direct singleton completion and baseline SSE2 literal groups. It preserves the
@@ -35,8 +36,12 @@ CI compares GCC/Clang PIE and shared images against that exact reviewed commit.
 [CI at this pin](https://github.com/NyxFoundation/snappy-asm/actions/runs/52851548300)
 passes proof/audit/native checks, but its expanded multi-runner speed sampling
 finds failures on Intel 6975P-C (16/100-byte incompressible inputs) and less than
-5% margin on some EPYC 9V74 samples. The 0.5 gate and workloads remain unchanged;
-the unresolved performance decision is not hidden by this draft repin.
+5% margin on some EPYC 9V74 samples under the former all-size 0.5 gate.
+The owner subsequently approved a 0.4 ratio for decoded inputs >=4 KiB and
+at most 50 ns added latency per call for smaller inputs. The public Verity
+receive comparison applies the same limits; workloads are unchanged and the
+earlier failures remain documented. Full context initialization is retained;
+the partial-initialization experiment was explicitly rejected.
 SSE2 is part of the x86-64 target;
 there is no optional feature dispatch or Rust decompression fallback.
 
@@ -123,14 +128,17 @@ copying its directory alone is not sufficient:
    `SNAPPY_CORPUS_DIR` to its output directory when running benchmarks.
 3. Apply the small `verity-p2p` dependency and `wire/snappy.rs` delegation changes.
    Retain the target branch's compression, libp2p version and protocol code.
-4. Copy the Snappy provenance/image/interop/memory scripts, Snappy CI workflow,
+4. Copy the Snappy provenance/image/interop/memory scripts, `snappy_speed.py`,
+   `test-snappy-speed.py`, the Snappy CI workflow,
    and the `snappy_peer`, `snappy_lean_peer`, `snappy_stall`, `snappy_receive`
    public-API fixtures if reproducing the complete integration checks. The
    pre-replacement interop baseline must be a fixed commit on that target
    branch, not the orbit baseline baked into this PR's comparison script.
 
-The pq-devnet-5 change is a separate, later authorized PR; this PR changes no
-files or dependencies on that branch.
+The pq-devnet-5 port is separately authorized and must target that branch
+directly, without importing the WOOF PR stack. Its crate bytes must match this
+PR; protocol-specific Waggle pieces remain outside that port pending a separate
+decision. The orbit PR changes no files or dependencies on the pq branch.
 
 ## Trust and Rust obligations
 

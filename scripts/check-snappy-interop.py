@@ -11,11 +11,14 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import selectors
 import shutil
 import subprocess
 import tarfile
 import tempfile
+
+from snappy_speed import MAX_ADDED_NS, MIN_RATIO, SIZE_BOUNDARY, accepts
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "16f84f7e10fd636fef4fbb554cb819afdc24a408"
@@ -47,18 +50,32 @@ def build(root, target, destination, benchmark):
 
 
 def measure(old, new, corpus):
+    cpu = next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+               if line.startswith("model name"))
+    print(json.dumps({"public_receive_cpu": cpu, "platform": platform.platform(),
+                      "large_min_ratio": MIN_RATIO, "small_max_added_ns": MAX_ADDED_NS,
+                      "size_boundary": SIZE_BOUNDARY}), flush=True)
+    failures = []
     for round_number, order in enumerate([[old, new], [new, old]]):
         results = {}
         for binary in order:
             output = subprocess.check_output([str(binary.with_name(binary.name + "-receive"))],
                 env={**os.environ, "SNAPPY_CORPUS_DIR": str(corpus)}, text=True)
             results[binary.name] = [json.loads(line) for line in output.splitlines()]
+            assert len(results[binary.name]) == 28, "public receive corpus is incomplete"
         for before, after in zip(results[old.name], results[new.name], strict=True):
             identity = {key: before[key] for key in ["class", "size", "gossip"]}
             assert identity == {key: after[key] for key in identity}
+            added_ns = after["min_ns"] - before["min_ns"]
+            accepted = accepts(before["size"], after["min_ns"], before["min_ns"])
             print(json.dumps({**identity, "round": round_number,
                 "ratio": before["min_ns"] / after["min_ns"],
+                "added_ns": added_ns, "accepted": accepted,
                 "old": before, "new": after}), flush=True)
+            if not accepted:
+                failures.append({**identity, "round": round_number, "added_ns": added_ns,
+                                 "ratio": before["min_ns"] / after["min_ns"]})
+    assert not failures, f"Public receive gate (>=4096 bytes: ratio >=0.4; smaller: added <=50 ns): {failures}"
 
 
 def exchange(server_binary, client_binary, transport):
