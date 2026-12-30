@@ -1,19 +1,20 @@
-//! Two real beacon services on localhost TCP: the handshake a beacon client expects.
+//! Real beacon services on localhost: the handshake a beacon client expects, and gossip.
 //!
-//! The lean sibling of this test (`two_nodes.rs`) covers QUIC and gossip. This one covers
-//! what is different on a beacon network: the TCP transport containerized devnets publish,
-//! and the four control protocols — `Status`, `Ping`, `MetaData`, `Goodbye` — whose exact
-//! shapes decide whether a peer such as Lighthouse keeps the connection. Like its sibling it
-//! drives the public service API only.
+//! The lean sibling of this test (`two_nodes.rs`) covers the lean wire. This one covers
+//! what is different on a beacon network: both transports, TCP being the one containerized
+//! devnets publish; the four control protocols — `Status`, `Ping`, `MetaData`, `Goodbye` —
+//! whose exact shapes decide whether a peer such as Lighthouse keeps the connection; and
+//! gossip that is relayed on the caller's verdict. Like its sibling it drives the public
+//! service API only.
 
 use std::time::Duration;
 
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use verity_p2p::beacon::{
     BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, BlocksByRangeRequest, Chunk,
-    GOODBYE_CLIENT_SHUTDOWN, MetaData, Request, Response, Status,
+    GOODBYE_CLIENT_SHUTDOWN, GossipKind, MetaData, Request, Response, Status,
 };
-use verity_p2p::{Direction, Multiaddr, identity};
+use verity_p2p::{Direction, Multiaddr, PeerId, PublishError, identity};
 use verity_types::Slot;
 
 const FORK_DIGEST: [u8; 4] = [0x25, 0x4f, 0xa0, 0xbf];
@@ -21,12 +22,21 @@ const FORK_DIGEST: [u8; 4] = [0x25, 0x4f, 0xa0, 0xbf];
 /// Generous per-stage deadline; a local handshake is fast, but CI machines are not.
 const STAGE_TIMEOUT: Duration = Duration::from_secs(30);
 
-async fn node() -> (BeaconHandle, BeaconEvents, Multiaddr) {
-    let config = BeaconConfig::new(
+const TCP: &str = "/ip4/127.0.0.1/tcp/0";
+const QUIC: &str = "/ip4/127.0.0.1/udp/0/quic-v1";
+
+/// A node on every topic of the fork, as one that keeps every data column is.
+async fn node(listen: &str) -> (BeaconHandle, BeaconEvents, Multiaddr) {
+    let mut config = BeaconConfig::new(
         identity::Keypair::generate_secp256k1(),
-        vec!["/ip4/127.0.0.1/tcp/0".parse().expect("multiaddr")],
+        vec![listen.parse().expect("multiaddr")],
         FORK_DIGEST,
     );
+    config.topics.extend((0..64).map(GossipKind::Attestation));
+    config.topics.extend((0..4).map(GossipKind::SyncCommittee));
+    config
+        .topics
+        .extend((0..128).map(GossipKind::DataColumnSidecar));
     let (handle, mut events, _task) = verity_p2p::beacon::spawn(config).await.expect("a node");
     let address = wait_for(&mut events, |event| match event {
         BeaconEvent::NewListenAddr(address) => Some(address),
@@ -64,10 +74,105 @@ fn status(head_slot: u64) -> Status {
     }
 }
 
+/// Waits until the peer has said which client it is, and returns both.
+async fn identified(events: &mut BeaconEvents) -> (PeerId, String) {
+    wait_for(events, |event| match event {
+        BeaconEvent::PeerIdentified { peer, agent } => Some((peer, agent)),
+        _ => None,
+    })
+    .await
+}
+
+async fn received(events: &mut BeaconEvents) -> BeaconEvent {
+    wait_for(events, |event| {
+        matches!(event, BeaconEvent::Gossip { .. }).then_some(event)
+    })
+    .await
+}
+
+/// Alice and Carol know only Bob, so what Alice publishes reaches Carol exactly when Bob's
+/// verdict forwards it.
+async fn relay_gossip_on_the_verdict(listen: &str) {
+    let (alice, mut alice_events, _) = node(listen).await;
+    let (bob, mut bob_events, bob_address) = node(listen).await;
+    let (carol, mut carol_events, _) = node(listen).await;
+    let agent = format!("verity/{}", env!("CARGO_PKG_VERSION"));
+    for (dialer, events) in [(&alice, &mut alice_events), (&carol, &mut carol_events)] {
+        dialer.dial(bob_address.clone()).await.expect("a dial");
+        assert_eq!(
+            identified(events).await,
+            (bob.local_peer_id(), agent.clone())
+        );
+    }
+
+    let column = GossipKind::DataColumnSidecar(127);
+    // Bob forwards to his mesh alone, so both have to be in it before anything is sent.
+    timeout(STAGE_TIMEOUT, async {
+        while bob.counters().mesh_peers() < 2 {
+            sleep(Duration::from_millis(100)).await;
+        }
+        for payload in [vec![1; 64], vec![2; 2048]] {
+            while let Err(error) = alice.publish(column, payload.clone()).await {
+                assert_eq!(error, PublishError::InsufficientPeers);
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+    })
+    .await
+    .expect("the mesh never formed");
+
+    // Bob refuses the first message and accepts the second: Carol hears only the second.
+    for _ in 0..2 {
+        let BeaconEvent::Gossip {
+            source,
+            id,
+            payload,
+            ..
+        } = received(&mut bob_events).await
+        else {
+            unreachable!("only gossip is selected");
+        };
+        assert_eq!(source, alice.local_peer_id());
+        bob.report(id, source, payload.len() == 2048)
+            .await
+            .expect("a report");
+    }
+    let BeaconEvent::Gossip {
+        kind,
+        source,
+        payload,
+        ..
+    } = received(&mut carol_events).await
+    else {
+        unreachable!("only gossip is selected");
+    };
+    assert_eq!((kind, source), (column, bob.local_peer_id()));
+    assert_eq!(payload, vec![2; 2048]);
+}
+
+#[tokio::test]
+async fn should_relay_gossip_between_nodes_on_every_topic_over_tcp() {
+    relay_gossip_on_the_verdict(TCP).await;
+}
+
+#[tokio::test]
+async fn should_relay_gossip_between_nodes_on_every_topic_over_quic() {
+    relay_gossip_on_the_verdict(QUIC).await;
+}
+
 #[tokio::test]
 async fn should_hold_the_beacon_handshake_over_tcp() {
-    let (alice, mut alice_events, _) = node().await;
-    let (bob, mut bob_events, bob_address) = node().await;
+    hold_the_beacon_handshake(TCP).await;
+}
+
+#[tokio::test]
+async fn should_hold_the_beacon_handshake_over_quic() {
+    hold_the_beacon_handshake(QUIC).await;
+}
+
+async fn hold_the_beacon_handshake(listen: &str) {
+    let (alice, mut alice_events, _) = node(listen).await;
+    let (bob, mut bob_events, bob_address) = node(listen).await;
 
     alice.dial(bob_address).await.expect("a dial");
     let bob_id = wait_for(&mut alice_events, |event| match event {

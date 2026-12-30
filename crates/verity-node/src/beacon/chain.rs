@@ -75,7 +75,7 @@ use super::engine::EngineClient;
 /// further (the lean node's channel ③): a node that cannot keep up re-syncs by range.
 /// Sized for the burst a slot brings at its attestation deadline, when every sync-committee
 /// member's message and every attester's vote arrive together.
-const QUEUE: usize = 2048;
+pub(super) const QUEUE: usize = 2048;
 
 /// Envelopes kept while their block, or the columns of its blobs, are still on their way:
 /// a payload is gossiped within the same instant as its block and its columns, and can

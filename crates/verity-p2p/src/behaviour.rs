@@ -1,7 +1,7 @@
 //! The composed libp2p behaviour: identify, gossipsub, and the three req/resp protocols.
 
 use libp2p::swarm::NetworkBehaviour;
-use libp2p::{gossipsub, identify, identity, request_response};
+use libp2p::{identify, identity, request_response};
 
 use crate::gossip;
 use crate::reqresp;
@@ -21,7 +21,7 @@ pub struct Behaviour {
     /// Peer identification, for gossipsub interop; its events are deliberately unhandled.
     pub identify: identify::Behaviour,
     /// Gossip, at leanSpec's parameters.
-    pub gossipsub: gossipsub::Behaviour,
+    pub gossipsub: gossip::limits::Gossipsub,
     /// The status handshake.
     pub status: request_response::Behaviour<Codec>,
     /// Blocks by root.

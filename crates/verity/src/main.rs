@@ -294,10 +294,12 @@ async fn main() -> ExitCode {
     let result = match args.command.take() {
         Some(Command::Beacon(beacon)) => {
             init_logging(beacon.verbose);
+            warn_about_key_logging();
             run_beacon(beacon).await
         }
         None => {
             init_logging(args.verbose);
+            warn_about_key_logging();
             run(args).await
         }
     };
@@ -512,6 +514,19 @@ fn init_logging(verbose: bool) {
         .with_env_filter(filter)
         .with_target(false)
         .init();
+}
+
+/// Says so when the environment makes libp2p's TLS write its session secrets to a file:
+/// whoever holds that file can decrypt this node's QUIC traffic. It is a debugging aid, and
+/// one left over in a service's environment is otherwise silent.
+fn warn_about_key_logging() {
+    if let Some(file) = std::env::var_os("SSLKEYLOGFILE") {
+        tracing::warn!(
+            file = %file.to_string_lossy(),
+            "SSLKEYLOGFILE is set: the secrets of every QUIC connection are written to this \
+             file; unset it outside debugging"
+        );
+    }
 }
 
 #[cfg(test)]
