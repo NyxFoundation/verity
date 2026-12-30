@@ -58,6 +58,36 @@ toolchain and build cache live.
 
 ## Host build requirements
 
+Verity supports **Linux GNU x86-64 only** (`x86_64-unknown-linux-gnu`). The Kraken-based
+non-PQ p2p assembly backend requires this target; native arm64 Linux, macOS (Intel or Apple
+silicon), and Linux musl builds are unsupported. There is no Rust backend for other targets.
+Cargo assembles the vendored source with the host toolchain and does not require Lean.
+
+The Dockerfile uses Debian GNU images and does not pin their architecture. Docker's
+[build platform](https://docs.docker.com/reference/cli/docker/buildx/build/#platform)
+defaults to the builder's platform, so a builder defaulting to arm64 must explicitly select
+`--platform linux/amd64` (or configure an equivalent default). Select the same platform when
+running the image:
+
+```bash
+docker build --platform linux/amd64 -t verity:dev .
+docker run --rm --platform linux/amd64 verity:dev --help
+```
+
+| Host environment | Build and run requirements |
+| --- | --- |
+| x86-64 Linux GNU | Native Cargo or Linux amd64 containers; the flag is optional if Docker already defaults to `linux/amd64`. |
+| arm64 Linux | Linux amd64 containers with the explicit platform selection above; both the builder and runtime need amd64 execution support. |
+| Intel macOS | Linux amd64 containers in Docker Desktop; the flag is optional if Docker already defaults to `linux/amd64`. Native macOS builds are unsupported. |
+| Apple silicon macOS | Linux amd64 containers in Docker Desktop with the explicit platform selection above. Native macOS builds are unsupported. |
+
+Selecting a platform does not itself provide CPU emulation. On arm64, use an amd64-capable
+builder and runtime, through emulation or a remote x86-64 machine. Docker Desktop includes
+[emulation support](https://docs.docker.com/build/building/multi-platform/#qemu); standalone
+Linux Docker installations need suitable support, such as QEMU/binfmt for execution.
+Emulated compilation can be substantially slower. These containers still run the supported
+Linux GNU x86-64 target; they do not add a native arm64 or macOS backend.
+
 Beyond the Rust toolchain, which `rust-toolchain.toml` pins and `rustup` installs on its own,
 a Rust build needs two things from the host. Both come from `verity-db`'s RocksDB dependency,
 which is compiled from source rather than linked against a system library:

@@ -177,8 +177,11 @@ The shared async reader now collects at most ten bytes and invokes this
 decoder. The slice decoder is re-exported from the FFI crate, with no Rust
 production decoder left. The old decoder survives only as a differential
 test oracle. Kani's decoder harnesses are replaced by the producer's total
-machine theorem; at that first stage the Rust encoder retained a Kani
-bound/termination-byte harness. Kani and Miri cannot execute native assembly, and no alternate
+machine theorem; after review of the first unit, the Rust encoder retained
+Kani bound/termination-byte and
+full-u64 value-readback harnesses. The latter decodes mathematically inside
+the harness to verify the production Rust encoder without executing FFI.
+Kani and Miri cannot execute native assembly, and no alternate
 implementation is supplied to make those tools appear to cover the FFI.
 
 Local evidence at the initial producer/consumer implementation:
@@ -207,12 +210,23 @@ Pi `implementation_done` is not exposed in this session, so no panel reviewer
 started. The initial diff has no independent panel approval. This limitation
 and any later review findings must be reported separately from test success.
 
+Independent review of #17/#99 found no blocking, critical or high-severity
+issue. The medium encoder-proof gap was addressed in #99 by restoring full-u64
+Kani readback; harness names/counts and host build requirements were corrected.
+`CONTRIBUTING.md` documents Linux GNU x86-64 and amd64 Docker selection.
+The separate `producer-ancestry` CI job uses `GITHUB_TOKEN` and requires the
+exact pinned producer commit to be an ancestor of p2p-asm master, independently
+of artifact comparison and consumer tests. It intentionally fails while the
+producer stack is unmerged, so #99 remains draft. Merge commits must preserve
+the pin, or a new pin must receive producer validation before publication.
+
 ## Second implementation: u64 varint encoding
 
 The owner selected integer writing, then frame length/CRC, then Snappy.
 The encoder producer is [p2p-asm PR #18](https://github.com/NyxFoundation/p2p-asm/pull/18),
 commit `377ebb03a302ef91289a1075ccac13d18e0af80b`, stacked on #17.
-The consumer stacks on Verity #99 and vendors both leaves and the header
+The [consumer PR #100](https://github.com/NyxFoundation/verity/pull/100)
+stacks on Verity #99 and vendors both leaves and the header
 from that exact commit. Goldilocks-asm remains the only architecture reference.
 `nyx_p2p_v1_encode_varint` accepts any u64 in context word 10 and a ten-byte
 writable output pointer in word 11. It returns status zero, count 1–10 and
@@ -229,10 +243,15 @@ providing an independent differential oracle for all u16 values, every u64
 bit boundary and 40,000 seeded random u64 values. Tests also cross-check the
 native decoder and unchanged output tail. There is no runtime fallback.
 
-The former `every_encoded_value_is_bounded` Kani harness is removed because
-its production implementation is now native assembly. It is replaced by
-the producer's total `Encode.encodeVarint_spec`, `encode_total`,
-`encode_minimal` and `encode_value` proofs. This covers all u64 values,
+The former `every_encoded_value_is_bounded` and
+`every_encoded_value_decodes_back` Kani harnesses are removed because their
+production implementation is now native assembly. Bounds and shortest length
+move to `encode_total`/`encode_minimal`; mathematical readback moves to
+`encode_value`, which recovers the input through the existing generic base-128
+decoder and preserves an arbitrary suffix. `Encode.encodeVarint_spec` proves
+that the machine writes exactly these specification bytes. Native encoder/decoder
+round trips are also tested; a combined machine round-trip theorem is not claimed.
+These proofs cover all u64 values,
 exact bytes and length, termination, shortest encoding and value recovery,
 with separate machine memory/SysV obligations. No symbolic Rust substitute
 is used to imply that Kani checked native code. Remaining Kani harnesses
