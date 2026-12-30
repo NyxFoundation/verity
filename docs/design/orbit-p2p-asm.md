@@ -38,7 +38,10 @@ PRs [p2p-asm #15](https://github.com/NyxFoundation/p2p-asm/pull/15),
 The p2p-asm implementation PR stacks on `feat/woof-topic-subscription-x64`;
 the Verity PR targets `orb-devnet-1`. Neither shared branch is pushed or merged.
 PR #97 separately upgrades libp2p 0.56 to 0.57 and discovery dependencies;
-the first leaf does not vendor or fork libp2p, so it does not need that migration.
+the first leaf does not vendor or fork libp2p. After #97 merged, this consumer
+branch incorporated `orb-devnet-1@334d2cec` (libp2p 0.57, discv5 0.12 and ENR
+0.14) and repeats dependency, native and live TCP/QUIC validation. The original
+inspection and initial evidence below are retained as historical baselines.
 
 ## What Verity actually executes
 
@@ -198,10 +201,12 @@ Local evidence at the initial producer/consumer implementation:
 | Formatting / Clippy | Changed crates, all targets/features, and changed-file pre-commit checks pass |
 | Dependency audit | Head and a pristine archive of `ea4a3b72` both produce the same 10 advisory and four yanked-package errors; bans/licenses/sources pass |
 
-The dependency lock diff only adds the FFI crate and its edge to the already
-locked `cc`; it changes no registry versions or pinned Git revisions.
-The independent libp2p/discovery migration in PR #97 owns the broader dependency
-updates. No advisory exclusions or coverage policies are changed here.
+The initial leaf's dependency lock diff added only the FFI crate and its edge
+to the already locked `cc`. The subsequent base merge includes the dependency
+updates from #97; the consumer adds no further dependency-version changes.
+No advisory exclusions or coverage policies are changed here. The initial
+dependency failures in the table above are historical; current results are
+recorded against the updated head on the PR.
 GitHub CI repeats the producer proof/native checks and consumer vendor,
 Lean-free build, FFI coverage and live network tests. CI results are recorded
 on the PRs; local results alone do not establish remote CI success.
@@ -224,7 +229,7 @@ the pin, or a new pin must receive producer validation before publication.
 
 The owner selected integer writing, then frame length/CRC, then Snappy.
 The encoder producer is [p2p-asm PR #18](https://github.com/NyxFoundation/p2p-asm/pull/18),
-commit `dc1974aa4ac2ced2bcf4860cd487f8821ed68aa0`, stacked on #17.
+commit `7a04edce78d5d5262787f4becae1cc12081f710d`, stacked on #17.
 The [consumer PR #100](https://github.com/NyxFoundation/verity/pull/100)
 stacks on Verity #99 and vendors both leaves and the header
 from that exact commit. Goldilocks-asm remains the only architecture reference.
@@ -264,10 +269,14 @@ The inventory is 50 harnesses across eight crates. No exclusions or thresholds
 were changed. Both #99 and #100 are draft pending producer ancestry and the
 required producer/consumer merge order.
 
-The producer audits 575 declarations against only Lean's three standard
-axioms and rejects all 20 negative controls. The audit independently states
+The producer audits 614 declarations against only Lean's three standard
+axioms and rejects all 22 negative controls. The audit independently states
 the complete decoder and encoder machine theorem types and rejects deleted
-or weakened contracts. This audit-only pin update leaves both assembly files
+or weakened contracts. It applies both final theorems to concrete nonempty
+calls with constructed memory, register and layout states; negative controls
+recompile those witnesses against emptied call/frame predicates. The expected
+assembly inventory comes from the shared emitter entrypoint registry, with
+missing/extra artifact controls. This audit-only pin update leaves both assembly files
 and the public header byte-for-byte unchanged. GCC and Clang each pass
 103,725 encoder differential cases and 392 guard-page cases, including
 ABI/context/tail checks; five intentionally corrupted encoders are rejected.
