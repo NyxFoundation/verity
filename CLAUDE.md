@@ -359,6 +359,10 @@ committee — on top of the Heze node and in the same modules. The design record
   parameters in `network_params.yaml`. Run on 2026-12-28 beside Lighthouse, Prysm and
   Lodestar with 9,216 validators, Verity the validator of 32: head and finality agreed
   and finality advanced an epoch at a time. Nothing is built locally but Verity.
+- **The key tool and the client images go together.** `eth2-val-tools` is pinned at
+  `a75bec2` in `up.sh`, and by the ethereum-package commit pinned there; the keystores of
+  later builds stop the validator clients at start with "invalid password". Move both pins
+  only once all three client images open the newer keystores.
 - **`genesis_delay` there is 35 minutes and must stay long.** Generating 9,216 keys and
   loading them into the validator clients takes 25; a client that is not ready at
   genesis builds a chain of its own.

@@ -1,6 +1,6 @@
 ---
 title: Izar
-last_updated: 2026-12-28
+last_updated: 2026-12-31
 tags:
   - izar
   - heze
@@ -175,6 +175,12 @@ devnet/izar/down.sh
 pinned commit of its `izar-v1.7.3` branch with `network_params.yaml`, then starts Verity
 beside it. Nothing is built locally but Verity: the genesis generator and the key tool
 are the images the package names.
+
+The key tool, `eth2-val-tools`, is held at build `a75bec2`. Later builds put the public key
+into a keystore's checksum, which the validator clients of the `orb-devnet-1` images refuse
+with "invalid password"; they exit, and the chain never has a block. The package pins the
+build by tag from commit `3541bc5a` on, and `up.sh` pins its own use of it by digest. Both
+move together, once the images of all three clients open the keystores of a later build.
 
 - **Network**: `preset: mainnet`, 12-second slots, the fork epochs at 0, and the
   specification's `CORE_SIZE` 7,168 and `ORBIT_SIZE` 1,024, with 9,216 validators of
