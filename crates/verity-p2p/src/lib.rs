@@ -102,7 +102,6 @@ pub mod error;
 pub mod gossip;
 pub mod reqresp;
 pub mod service;
-pub mod wake;
 pub mod wire;
 
 pub use behaviour::{Behaviour, BehaviourEvent};
