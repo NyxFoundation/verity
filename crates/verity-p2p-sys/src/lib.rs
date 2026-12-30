@@ -84,3 +84,31 @@ mod tests;
 
 #[cfg(test)]
 mod encode_tests;
+
+#[cfg(kani)]
+mod harnesses {
+    use super::*;
+
+    // Proves the real Rust validator accepts every canonical producer result.
+    // This does not substitute for, or execute, the native assembly.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn every_canonical_encoding_is_accepted() {
+        let value: u64 = kani::any();
+        let mut bytes: [u8; MAX_VARINT_LEN] = kani::any();
+        let (mut rest, mut count) = (value, 0_usize);
+        loop {
+            let digit = (rest & 0x7f) as u8;
+            rest >>= 7;
+            bytes[count] = if rest == 0 { digit } else { digit | 0x80 };
+            count += 1;
+            if rest == 0 {
+                break;
+            }
+        }
+        assert!(matches!(
+            validate_encoded_result(&bytes, 0, [0, count as u64, 0]),
+            Ok(n) if n == count
+        ));
+    }
+}

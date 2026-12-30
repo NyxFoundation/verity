@@ -1,6 +1,6 @@
 ---
 title: Orbit p2p assembly migration
-last_updated: 2026-12-30
+last_updated: 2026-12-31
 tags:
   - networking
   - assembly
@@ -224,7 +224,7 @@ the pin, or a new pin must receive producer validation before publication.
 
 The owner selected integer writing, then frame length/CRC, then Snappy.
 The encoder producer is [p2p-asm PR #18](https://github.com/NyxFoundation/p2p-asm/pull/18),
-commit `377ebb03a302ef91289a1075ccac13d18e0af80b`, stacked on #17.
+commit `8dcd5b6d534f982a99a671715b11f73d3e942cdd`, stacked on #17.
 The [consumer PR #100](https://github.com/NyxFoundation/verity/pull/100)
 stacks on Verity #99 and vendors both leaves and the header
 from that exact commit. Goldilocks-asm remains the only architecture reference.
@@ -240,7 +240,7 @@ through the existing request/response `io::Result` path. It computes no
 varint digits in production. Allocation, async I/O and payload limits stay
 in Rust. The original Rust encoder survives only under `#[cfg(test)]`,
 providing an independent differential oracle for all u16 values, every u64
-bit boundary and 40,000 seeded random u64 values. Tests also cross-check the
+bit boundary and 40,000 seeded random values spread across all bit widths. Tests also cross-check the
 native decoder and unchanged output tail. There is no runtime fallback.
 
 The former `every_encoded_value_is_bounded` and
@@ -249,16 +249,22 @@ production implementation is now native assembly. Bounds and shortest length
 move to `encode_total`/`encode_minimal`; mathematical readback moves to
 `encode_value`, which recovers the input through the existing generic base-128
 decoder and preserves an arbitrary suffix. `Encode.encodeVarint_spec` proves
-that the machine writes exactly these specification bytes. Native encoder/decoder
-round trips are also tested; a combined machine round-trip theorem is not claimed.
+that the machine writes exactly these specification bytes. The additional
+`native_specs_round_trip` theorem connects those bytes to the production
+`ProtobufVarint.decode` specification, recovering the original u64 and exact
+count before any suffix. Each direction has its own machine refinement; a
+single combined machine-state round-trip theorem is not claimed.
 These proofs cover all u64 values,
 exact bytes and length, termination, shortest encoding and value recovery,
 with separate machine memory/SysV obligations. No symbolic Rust substitute
-is used to imply that Kani checked native code. Remaining Kani harnesses
-cover only their existing Rust implementations; no exclusions or thresholds
-were changed.
+is used to imply that Kani checked native code. The separate
+`every_canonical_encoding_is_accepted` Kani harness proves that the real Rust
+validator accepts every canonical u64 encoding, with arbitrary unused bytes.
+The inventory is 50 harnesses across eight crates. No exclusions or thresholds
+were changed. Both #99 and #100 are draft pending producer ancestry and the
+required producer/consumer merge order.
 
-The producer audits 556 declarations against only Lean's three standard
+The producer audits 575 declarations against only Lean's three standard
 axioms and rejects all 16 negative controls. GCC and Clang each pass
 103,725 encoder differential cases and 392 guard-page cases, including
 ABI/context/tail checks; five intentionally corrupted encoders are rejected.

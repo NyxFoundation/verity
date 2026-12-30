@@ -1,6 +1,6 @@
 ---
 title: Verification Tooling Adoption Strategy
-last_updated: 2026-12-30
+last_updated: 2026-12-31
 tags:
   - verification
   - model-checking
@@ -22,10 +22,10 @@ tags:
 > this memo classifies each by **assurance strength** (how it explores state) and by
 > **zone** (where it applies). Those are the two axes the whole strategy hangs on.
 
-## Status (2026-12-30)
+## Status (2026-12-31)
 
-Kani is adopted: seven crates with Verity-owned decision, arithmetic, or closed state-mutation
-logic carry 49 `#[cfg(kani)]` harnesses next to the code. It runs locally
+Kani is adopted: eight crates with Verity-owned decision, arithmetic, or closed state-mutation
+logic carry 50 `#[cfg(kani)]` harnesses next to the code. It runs locally
 (`cargo kani --workspace`), not in CI,
 by owner decision; the proofs are re-run on the branch that changes the code they cover and the
 result is stated in the PR. Because Verity is Rust-first, the state transition and fork choice are
@@ -207,6 +207,7 @@ path is later replaced by the proven Lean implementation.
 | chain / Gloas gossip | `gas_limit_target_has_exactly_one_compatible_limit_within_the_step` | No catalog proposition (beacon chain, not leanSpec) | Parent gas limit at most `u64::MAX / 2`, so the EIP-1559 step cannot overflow; target and candidate fully symbolic |
 | p2p / payload cap | `the_compressed_bound_covers_every_capped_payload`, `declared_payload_lengths_are_capped_before_allocation` | NET-2 overlap | External snappy decompression is not proved |
 | p2p / frames | `frames_are_classified_without_overrunning_the_payload` | NET-2 overlap for framed-size accounting | Payload capped at 8 bytes; compressed frames hand off to external snap |
+| p2p-sys / encoder result validation | `every_canonical_encoding_is_accepted` | Rust FFI boundary, outside machine refinement | All u64 canonical encodings and arbitrary unused bytes; real validator accepts the producer postcondition without native substitution |
 | db / keys | `slot_keys_order_like_slots`, `composite_keys_order_by_slot_first`, `integer_keys_read_back`, `root_keys_read_back`, `composite_keys_read_back`, `foreign_widths_are_refused` | No catalog proposition; Rust storage-layout obligations | Wrong-width input capped at 41 bytes, one beyond the widest key |
 | db / snapshots | `boundaries_are_crossed_exactly_by_forward_gaps` | No catalog proposition | All slot pairs; exact quotient characterization is asserted |
 | db / commits and retention | `a_safe_target_update_is_part_of_the_tick_batch`, `canonical_switch_queues_deletes_before_puts`, `finalization_controls_tick_durability`, `proof_pruning_never_crosses_finalization` | Partial STOR-2 implementation obligation | Verity's batch construction, mutation order, durability choice, and prune boundary are checked; RocksDB's atomic write guarantee remains external |
@@ -224,8 +225,12 @@ The former p2p varint encoder/decoder harnesses are removed: those production
 paths now call pinned x86-64 assembly, which Kani cannot execute. Total machine
 refinement, bounded/minimal encoding and value recovery are checked by the
 producer's Lean proofs; native differential and ABI checks cover the toolchain
-boundary. The old Rust algorithms remain test-only oracles, with no symbolic
-or runtime substitute. See the [Orbit migration](orbit-p2p-asm.md) for the
+boundary. The producer's `native_specs_round_trip` connects the encoder with
+the production protobuf decoder specification for all u64 values and arbitrary
+suffixes. The new p2p-sys harness checks the actual Rust result validator's
+acceptance of every canonical encoding; it does not execute or substitute for
+assembly. The old Rust algorithms remain test-only oracles. See the
+[Orbit migration](orbit-p2p-asm.md) for the
 exact proof and FFI boundary. All remaining harnesses still check their real
 Rust implementations.
 

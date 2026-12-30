@@ -39,13 +39,13 @@ fn should_match_original_encoder_when_values_cover_all_u16_and_u64_boundaries() 
 }
 
 #[test]
-fn should_match_original_encoder_when_values_are_seeded_random_u64() {
+fn should_match_original_encoder_when_seeded_values_cover_every_bit_width() {
     let mut state = 0x7e57_0b17_efed_0123_u64;
-    for _ in 0..40_000 {
+    for i in 0..40_000 {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        check(state);
+        check(state >> (i % 64));
     }
 }
 
