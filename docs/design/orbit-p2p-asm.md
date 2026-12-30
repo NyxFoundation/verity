@@ -177,8 +177,10 @@ The shared async reader now collects at most ten bytes and invokes this
 decoder. The slice decoder is re-exported from the FFI crate, with no Rust
 production decoder left. The old decoder survives only as a differential
 test oracle. Kani's decoder harnesses are replaced by the producer's total
-machine theorem; the Rust encoder retains a Kani bound/termination-byte
-harness. Kani and Miri cannot execute native assembly, and no alternate
+machine theorem; the Rust encoder retains Kani bound/termination-byte and
+full-u64 value-readback harnesses. The latter decodes mathematically inside
+the harness to verify the production Rust encoder without executing FFI.
+Kani and Miri cannot execute native assembly, and no alternate
 implementation is supplied to make those tools appear to cover the FFI.
 
 Local evidence at the initial producer/consumer implementation:
@@ -206,3 +208,13 @@ on the PRs; local results alone do not establish remote CI success.
 Pi `implementation_done` is not exposed in this session, so no panel reviewer
 started. The initial diff has no independent panel approval. This limitation
 and any later review findings must be reported separately from test success.
+
+Independent review of #17/#99 found no blocking, critical or high-severity
+issue. The medium encoder-proof gap is addressed by restoring full-u64 Kani
+readback; harness names/counts and host build requirements are corrected.
+`CONTRIBUTING.md` now documents Linux GNU x86-64 and amd64 Docker selection.
+The separate `producer-ancestry` CI job uses `GITHUB_TOKEN` and requires the
+exact pinned producer commit to be an ancestor of p2p-asm master, independently
+of artifact comparison and consumer tests. It intentionally fails while the
+producer stack is unmerged, so #99 remains draft. Merge commits must preserve
+the pin, or a new pin must receive producer validation before publication.

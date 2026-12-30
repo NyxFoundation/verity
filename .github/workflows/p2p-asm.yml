@@ -9,11 +9,23 @@ permissions:
   contents: read
 
 jobs:
+  producer-ancestry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require the pinned producer commit to be in master
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/check-p2p-vendor.py --ancestry
+
   consumer:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - name: Test independent provenance checks
+        run: python3 scripts/test-p2p-vendor.py
       - name: Verify vendor checksums and pinned producer files
         run: python3 scripts/check-p2p-vendor.py --upstream
       - name: Install the pinned Rust toolchain

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Verify the non-PQ p2p artifacts and their exact pinned producer bytes."""
+"""Verify non-PQ p2p hashes, pinned producer bytes, and membership in producer master."""
 
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import urllib.request
@@ -16,15 +17,40 @@ PATHS = {
 }
 
 
+def check_ancestor(commit: str) -> None:
+    """Require the exact pinned commit, rather than equivalent rebased content."""
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("invalid producer commit")
+    url = f"https://api.github.com/repos/NyxFoundation/p2p-asm/compare/{commit}...master"
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        comparison = json.load(response)
+    if (comparison.get("status") not in {"ahead", "identical"}
+            or comparison.get("base_commit", {}).get("sha") != commit
+            or comparison.get("merge_base_commit", {}).get("sha") != commit):
+        raise ValueError("pinned producer commit is not an ancestor of p2p-asm master")
+    print(f"verified {commit} is an ancestor of p2p-asm master")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--upstream", action="store_true", help="also compare pinned GitHub bytes")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--upstream", action="store_true", help="also compare pinned GitHub bytes")
+    mode.add_argument("--ancestry", action="store_true",
+                      help="only require the pinned commit to be an ancestor of master")
     args = parser.parse_args()
     manifest = json.loads((VENDOR / "UPSTREAM.json").read_text())
     assert manifest["repository"] == "https://github.com/NyxFoundation/p2p-asm"
     assert manifest["target"] == "x86_64-unknown-linux-gnu"
     commit = manifest["commit"]
     assert isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)
+    if args.ancestry:
+        check_ancestor(commit)
+        return
     assert set(manifest["artifacts"]) == set(PATHS)
     for name, path in PATHS.items():
         artifact = manifest["artifacts"][name]

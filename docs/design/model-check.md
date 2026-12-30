@@ -1,6 +1,6 @@
 ---
 title: Verification Tooling Adoption Strategy
-last_updated: 2026-12-20
+last_updated: 2026-12-30
 tags:
   - verification
   - model-checking
@@ -22,7 +22,7 @@ tags:
 > this memo classifies each by **assurance strength** (how it explores state) and by
 > **zone** (where it applies). Those are the two axes the whole strategy hangs on.
 
-## Status (2026-10-14)
+## Status (2026-12-30)
 
 Kani is adopted: seven crates with Verity-owned decision, arithmetic, or closed state-mutation
 logic carry 51 `#[cfg(kani)]` harnesses next to the code. It runs locally
@@ -205,7 +205,7 @@ path is later replaced by the proven Lean implementation.
 | chain / header | `header_checks_are_total_and_ordered`, `an_empty_registry_is_rejected_before_the_parent_check`, `the_first_successful_header_installs_the_block_slot` | Bounded ST-2 overlap for the first-header postcondition | One-validator and empty-registry models; hashing stubbed |
 | chain / attestation topology | `attestation_slots_are_topologically_ordered` | FC-3 overlap for slot ordering | Store lookup and ancestry halves remain outside this scalar harness |
 | chain / Gloas gossip | `gas_limit_target_has_exactly_one_compatible_limit_within_the_step` | No catalog proposition (beacon chain, not leanSpec) | Parent gas limit at most `u64::MAX / 2`, so the EIP-1559 step cannot overflow; target and candidate fully symbolic |
-| p2p / varint | `every_value_round_trips`, `decoding_is_total_and_bounded` | NET-2 overlap only for the length-prefix portion | Decoder input capped at 11 bytes, covering the 10-byte protocol maximum plus one |
+| p2p / varint | `every_encoded_value_is_bounded`, `every_encoded_value_decodes_back` | NET-2 overlap only for the length-prefix portion | All u64 values through the production Rust encoder, with mathematical readback inside the harness; native decoding is proved by p2p-asm's total `decodeVarint_spec`, not executed by Kani |
 | p2p / payload cap | `the_compressed_bound_covers_every_capped_payload`, `declared_payload_lengths_are_capped_before_allocation` | NET-2 overlap | External snappy decompression is not proved |
 | p2p / frames | `frames_are_classified_without_overrunning_the_payload` | NET-2 overlap for framed-size accounting | Payload capped at 8 bytes; compressed frames hand off to external snap |
 | db / keys | `slot_keys_order_like_slots`, `composite_keys_order_by_slot_first`, `integer_keys_read_back`, `root_keys_read_back`, `composite_keys_read_back`, `foreign_widths_are_refused` | No catalog proposition; Rust storage-layout obligations | Wrong-width input capped at 41 bytes, one beyond the widest key |

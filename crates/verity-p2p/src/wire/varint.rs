@@ -150,4 +150,22 @@ mod harnesses {
         assert!(encoded.len() <= MAX_VARINT_LEN);
         assert!(encoded[encoded.len() - 1] & 0x80 == 0);
     }
+
+    /// The production Rust encoder preserves every u64 value. This local
+    /// mathematical readback checks the encoder, not the native decoder FFI.
+    // Lean overlap: length-prefix portion of NET-2; native decoding is covered
+    // separately by p2p-asm's total `decodeVarint_spec` machine theorem.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn every_encoded_value_decodes_back() {
+        let value: u64 = kani::any();
+        let mut encoded = Vec::new();
+        write_varint(&mut encoded, value);
+        let mut decoded = 0_u64;
+        for (index, byte) in encoded.iter().enumerate() {
+            decoded |= u64::from(byte & 0x7f) << (7 * index);
+            assert!((byte & 0x80 == 0) == (index + 1 == encoded.len()));
+        }
+        assert!(decoded == value);
+    }
 }
