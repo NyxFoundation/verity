@@ -11,6 +11,8 @@
 #define NYX_WOOF_TOPIC_SCRATCH_BYTES UINT64_C(816)
 #define NYX_WOOF_TOPIC_SPAN_BYTES UINT64_C(16)
 #define NYX_WOOF_TOPIC_MAX_DEPTH UINT64_C(100)
+#define NYX_WOOF_OBJECTS_SCRATCH_BYTES UINT64_C(848)
+#define NYX_WOOF_OBJECTS_SPANS_BYTES UINT64_C(48)
 
 typedef struct { uint64_t x[NYX_WOOF_CONTEXT_WORDS]; } nyx_woof_context_v1;
 typedef struct { uint64_t offset; uint64_t length; } nyx_woof_span_v1;
@@ -58,6 +60,28 @@ uint64_t nyx_woof_v1_decode_topic_subscription(nyx_woof_context_v1 *context);
  * Only x[10..12] and the successful output body may change.
  */
 uint64_t nyx_woof_v1_encode_topic_subscription(nyx_woof_context_v1 *context);
+
+/* See docs/object-pieces-x64-contract.md for the complete contract.
+ * x[0] = 1; x[2..3] = scratch address/capacity; x[1,4..9,14..31] = 0.
+ * x[10..13] = input address, body length, output address/capacity.
+ * Scratch is 848 writable bytes aligned to 8. Output is 48 bytes aligned to 8.
+ * Output contains spans for objectID, metadata, and opaque compressed pieces.
+ * An absent optional field has offset UINT64_MAX and length zero.
+ * Return = x[10] = status; x[11..12] = optional presence mask/body length on
+ * success, else 0,0. Mask bit 0 is metadata; bit 1 is pieces.
+ * Rejection preserves output. Only x[10..12], scratch and successful output change.
+ */
+uint64_t nyx_woof_v1_decode_object_pieces(nyx_woof_context_v1 *context);
+
+/* Encode required objectID and optional metadata/pieces bytes in canonical field order.
+ * x10/11, x12/13, x14/15: read-only address/length pairs (may alias each other).
+ * x16: presence mask (metadata = 1, pieces = 2); absent pairs are ignored.
+ * x17/18: output address/capacity; all unused slots are zero. No scratch.
+ * Success: x10/RAX = 0, x11 = body length, x12 = presence mask.
+ * All checks precede input access and output writes; rejection preserves output.
+ */
+uint64_t nyx_woof_v1_encode_object_pieces(nyx_woof_context_v1 *context);
+
 #ifdef __cplusplus
 }
 #endif

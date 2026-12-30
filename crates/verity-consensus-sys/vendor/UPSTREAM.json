@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/NyxFoundation/p2p-asm",
-  "commit": "1ed35a94a1b24b3119b110306f8710a2eee8499f",
-  "pull_request": "https://github.com/NyxFoundation/p2p-asm/pull/19",
+  "commit": "14bc019d023d48b19e7824e2ac72acd790e4610f",
+  "pull_request": "https://github.com/NyxFoundation/p2p-asm/pull/20",
   "target": "x86_64-unknown-linux-gnu",
   "artifacts": {
     "nyx_woof_v1_compute_proof_chunks.s": {
@@ -10,7 +10,7 @@
     },
     "nyx_woof.h": {
       "path": "include/nyx_woof.h",
-      "sha256": "dafb20808221d83d2d5efa6272c1a988db68524b517e460ce1b559a516747370"
+      "sha256": "9cf71b2e744350dd01c941d62a52a1e1ae61717ba6e2e199b0b05b1e75fb7e5b"
     },
     "nyx_woof_v1_decode_topic_subscription.s": {
       "path": "asm/x86-64/generated/nyx_woof_v1_decode_topic_subscription.s",
@@ -19,6 +19,18 @@
     "nyx_woof_v1_encode_topic_subscription.s": {
       "path": "asm/x86-64/generated/nyx_woof_v1_encode_topic_subscription.s",
       "sha256": "1d90a9eaa791f6fc02cbfae17433e5405eaf63c97e9fe55486538ca9a9a4342a"
+    },
+    "nyx_woof_v1_decode_object_pieces.s": {
+      "path": "asm/x86-64/generated/nyx_woof_v1_decode_object_pieces.s",
+      "sha256": "ca789386e562cf941d987783506c568f4e1758c83843b664dcd827c37edea7a3"
+    },
+    "nyx_woof_v1_encode_object_pieces.s": {
+      "path": "asm/x86-64/generated/nyx_woof_v1_encode_object_pieces.s",
+      "sha256": "8e05ee87cc5a09b537267b9de9d94cadcac167c01894207da8080e3ee8b27ba1"
+    },
+    "SHA256SUMS": {
+      "path": "asm/x86-64/generated/SHA256SUMS",
+      "sha256": "f699d8d8cda207723f54c7e2436fef7fac56caf5a9ffd31d67d44cfdc91e8d8a"
     }
   }
 }

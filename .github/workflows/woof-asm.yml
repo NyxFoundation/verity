@@ -38,15 +38,15 @@ jobs:
           cp "$RUNNER_TEMP/without-lean/lean" "$RUNNER_TEMP/without-lean/lake"
           chmod +x "$RUNNER_TEMP/without-lean/lean" "$RUNNER_TEMP/without-lean/lake"
           echo "$RUNNER_TEMP/without-lean" >> "$GITHUB_PATH"
-      - name: Test safe FFI against Rust chunk and subscription codec references
+      - name: Test safe FFI against Rust chunk and protobuf codec references
         run: cargo test --locked -p verity-consensus-sys
-      - name: Test subscription encoding, malformed input, application names, and frame limits
+      - name: Test protobuf codecs, malformed input, application names, and send/receive limits
         run: cargo test --locked -p verity-p2p --lib
       - name: Compare raw TCP subscription frames with fixed wire bytes
         run: cargo test --locked -p verity-p2p --test waggle_subscription_wire
       - name: Exercise asm-backed proof chunks through WOOF delivery
         run: cargo test --locked -p verity-chain -p verity-node beacon::woof --lib
-      - name: Start two TCP services with asm subscriptions and proof chunks
+      - name: Start two TCP services with all five asm entry points
         run: cargo test --locked -p verity-node --test woof_asm_network
       - name: Build the consumer without Lean
         run: cargo build --locked -p verity-node

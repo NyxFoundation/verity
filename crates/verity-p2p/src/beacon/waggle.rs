@@ -55,14 +55,16 @@ use verity_types::beacon::ForkDigest;
 use super::service::BeaconEvent;
 use super::topic::{GossipKind, GossipTopic};
 use crate::config::max_compressed_len;
-use crate::wire::snappy::{compress_block, decompress_block};
-use crate::wire::varint::{decode_varint, read_varint_with_len, write_varint};
+#[cfg(test)]
+use crate::wire::snappy::compress_block;
+use crate::wire::snappy::decompress_block;
+use crate::wire::varint::{read_varint_with_len, write_varint};
 
 /// The protocol ID.
 pub const PROTOCOL: StreamProtocol = StreamProtocol::new("/waggle/1.0");
 
-/// `max_piece_length`: the largest valid `AggregatePiece` — a header of
-/// `MAX_SIGNED_AGGREGATE_HEADER_SIZE` bytes and a chunk of `MAX_PROOF_CHUNK_SIZE`.
+/// EIP-8529 `max_piece_length` transport budget. The pinned PQ signature is
+/// 2264 bytes, so its largest structural SSZ piece is smaller than this budget.
 pub const MAX_PIECE_LENGTH: usize = 23_276;
 
 /// EIP-8529's maximum message size, framing included. Verity also applies this
@@ -86,42 +88,26 @@ pub struct ObjectPieces {
 
 #[cfg(test)]
 const TOPIC_ID: u64 = 1;
+#[cfg(test)]
 const OBJECT_ID: u64 = 2;
+#[cfg(test)]
 const PIECES_METADATA: u64 = 3;
+#[cfg(test)]
 const PIECES: u64 = 4;
 
-/// Appends a length-delimited protobuf field.
+/// Test-only copy of the previous Rust encoder for independent wire fixtures.
+#[cfg(test)]
 fn put(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
     write_varint(out, field << 3 | 2);
     write_varint(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
 }
 
-/// The length-delimited fields of a protobuf message, in order. A field of another wire
-/// type ends it with an error. This helper is now used only for `ObjectPieces`.
-fn fields(mut bytes: &[u8]) -> io::Result<Vec<(u64, &[u8])>> {
-    let malformed = || io::Error::new(io::ErrorKind::InvalidData, "malformed waggle message");
-    let mut fields = Vec::new();
-    while !bytes.is_empty() {
-        let (key, read) = decode_varint(bytes)?;
-        let (len, more) = decode_varint(&bytes[read..])?;
-        let start = read + more;
-        let end = usize::try_from(len)
-            .ok()
-            .and_then(|len| start.checked_add(len))
-            .filter(|end| key & 7 == 2 && *end <= bytes.len())
-            .ok_or_else(malformed)?;
-        fields.push((key >> 3, &bytes[start..end]));
-        bytes = &bytes[end..];
-    }
-    Ok(fields)
-}
-
 /// `TopicSubscription`.
 fn encode_subscription(topic: &[u8]) -> io::Result<Vec<u8>> {
     let size = verity_consensus_sys::topic_subscription_encoded_len(topic.len())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let framing = (usize::BITS - size.leading_zeros()).max(1).div_ceil(7) as usize;
+    let framing = verity_consensus_sys::varint_encoded_len(size);
     // Verity's subscription budget includes framing and is checked before
     // allocation. It is an operational policy, not a Waggle topic-size rule.
     if size + framing > MAX_MESSAGE_LENGTH {
@@ -150,52 +136,90 @@ fn subscription_kind(bytes: &[u8], topics: &[(GossipKind, Vec<u8>)]) -> io::Resu
 }
 
 impl ObjectPieces {
-    /// The message as it is written, `pieces` compressed.
-    fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        put(&mut out, OBJECT_ID, &self.object_id);
-        if let Some(metadata) = &self.metadata {
-            put(&mut out, PIECES_METADATA, metadata);
-        }
-        if let Some(pieces) = &self.pieces {
-            put(&mut out, PIECES, &compress_block(pieces));
-        }
-        out
+    /// Encode only after the uncompressed and framed EIP-8529 budgets pass.
+    /// Snappy and framing remain outside the protobuf assembly proof.
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        let minimum = verity_consensus_sys::object_pieces_encoded_len(
+            self.object_id.len(),
+            self.metadata.as_ref().map(Vec::len),
+            self.pieces.as_ref().map(|_| 0),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        check_message_size(minimum, io::ErrorKind::InvalidInput)?;
+        let pieces = self.pieces.as_deref().map(encode_pieces).transpose()?;
+        let value = verity_consensus_sys::ObjectPiecesRef {
+            object_id: &self.object_id,
+            metadata: self.metadata.as_deref(),
+            pieces: pieces.as_deref(),
+        };
+        let length = verity_consensus_sys::object_pieces_encoded_len(
+            value.object_id.len(),
+            value.metadata.map(<[u8]>::len),
+            value.pieces.map(<[u8]>::len),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        check_message_size(length, io::ErrorKind::InvalidInput)?;
+        verity_consensus_sys::encode_object_pieces(value).map_err(io::Error::other)
     }
 
-    /// The message as it was read. `pieces` is held to EIP-8529's limits before it is
-    /// decompressed: the length its Snappy header declares, and its own for that length.
+    /// Validate the whole protobuf body before interpreting the selected fields.
+    /// Only the last top-level pieces value is Snappy-decoded; overwritten values
+    /// remain opaque. The stream reader checks the actual framing prefix first.
     fn decode(bytes: &[u8]) -> io::Result<Self> {
-        let mut object_id = None;
-        let mut metadata = None;
-        let mut pieces = None;
-        for (field, value) in fields(bytes)? {
-            match field {
-                OBJECT_ID => object_id = Some(value.to_vec()),
-                PIECES_METADATA => metadata = Some(value.to_vec()),
-                PIECES => {
-                    let piece = decompress_block(value, MAX_PIECE_LENGTH)?;
-                    if value.len() > max_compressed_len(piece.len()) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "pieces longer than Snappy's worst case",
-                        ));
-                    }
-                    pieces = Some(piece);
-                }
-                _ => {}
-            }
-        }
+        check_message_size(bytes.len(), io::ErrorKind::InvalidData)?;
+        let value = verity_consensus_sys::decode_object_pieces(bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let pieces = value.pieces.map(decode_pieces).transpose()?;
         Ok(Self {
-            object_id: object_id
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no object ID"))?,
-            metadata,
+            object_id: value.object_id.to_vec(),
+            metadata: value.metadata.map(<[u8]>::to_vec),
             pieces,
         })
     }
 }
 
+fn check_message_size(length: usize, kind: io::ErrorKind) -> io::Result<()> {
+    let framed = length.checked_add(verity_consensus_sys::varint_encoded_len(length));
+    if framed.is_none_or(|size| size > MAX_MESSAGE_LENGTH) {
+        return Err(io::Error::new(kind, "waggle message too long"));
+    }
+    Ok(())
+}
+
+fn check_compressed_pieces(bytes: &[u8]) -> io::Result<()> {
+    let declared = snap::raw::decompress_len(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if declared > MAX_PIECE_LENGTH || bytes.len() > max_compressed_len(declared) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pieces exceed the EIP-8529 size limits",
+        ));
+    }
+    Ok(())
+}
+
+fn encode_pieces(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    if bytes.len() > MAX_PIECE_LENGTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pieces exceed the EIP-8529 size limit",
+        ));
+    }
+    let compressed = snap::raw::Encoder::new()
+        .compress_vec(bytes)
+        .map_err(io::Error::other)?;
+    check_compressed_pieces(&compressed)?;
+    Ok(compressed)
+}
+
+fn decode_pieces(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    // Both compressed and declared sizes are checked before decompression allocates.
+    check_compressed_pieces(bytes)?;
+    decompress_block(bytes, MAX_PIECE_LENGTH)
+}
+
 async fn write_frame<T: AsyncWrite + Unpin>(io: &mut T, body: &[u8]) -> io::Result<()> {
+    check_message_size(body.len(), io::ErrorKind::InvalidInput)?;
     let mut frame = Vec::with_capacity(body.len() + 5);
     write_varint(&mut frame, body.len() as u64);
     frame.extend_from_slice(body);
@@ -233,6 +257,25 @@ async fn read_pieces<T: AsyncRead + Unpin + Send>(
             source,
             message,
         });
+    }
+}
+
+async fn write_pieces<T: AsyncWrite + Unpin>(
+    mut write: T,
+    mut messages: mpsc::UnboundedReceiver<ObjectPieces>,
+    peer: PeerId,
+) {
+    while let Some(message) = messages.recv().await {
+        let body = match message.encode() {
+            Ok(body) => body,
+            Err(error) => {
+                tracing::warn!(%peer, %error, "rejected outgoing Waggle ObjectPieces");
+                continue;
+            }
+        };
+        if write_frame(&mut write, &body).await.is_err() {
+            break;
+        }
     }
 }
 
@@ -345,17 +388,11 @@ impl Waggle {
                 peer,
                 subscribed,
             };
-            let (sender, mut messages) = mpsc::unbounded_channel::<ObjectPieces>();
+            let (sender, messages) = mpsc::unbounded_channel::<ObjectPieces>();
             held(&subscribers).insert((peer, kind), (number, sender));
             let _ = control_events.send(subscription(true));
-            let (read, mut write) = stream.split();
-            let writing = async {
-                while let Some(message) = messages.recv().await {
-                    if write_frame(&mut write, &message.encode()).await.is_err() {
-                        break;
-                    }
-                }
-            };
+            let (read, write) = stream.split();
+            let writing = write_pieces(write, messages, peer);
             tokio::select! {
                 () = read_pieces(read, peer, kind, events) => {}
                 () = writing => {}
@@ -411,6 +448,9 @@ impl Waggle {
 mod framing_tests;
 
 #[cfg(test)]
+mod object_tests;
+
+#[cfg(test)]
 mod subscription_tests;
 
 #[cfg(test)]
@@ -427,7 +467,7 @@ mod tests {
             metadata: Some(vec![8, 9]),
             pieces: None,
         };
-        assert_eq!(message.encode(), [0x12, 1, 7, 0x1a, 2, 8, 9]);
+        assert_eq!(message.encode().unwrap(), [0x12, 1, 7, 0x1a, 2, 8, 9]);
     }
 
     #[test]
@@ -437,7 +477,7 @@ mod tests {
             metadata: Some(vec![2; 16]),
             pieces: Some(vec![3; 4000]),
         };
-        let encoded = message.encode();
+        let encoded = message.encode().unwrap();
         assert!(encoded.len() < 4000);
         assert_eq!(ObjectPieces::decode(&encoded).unwrap(), message);
         assert_eq!(

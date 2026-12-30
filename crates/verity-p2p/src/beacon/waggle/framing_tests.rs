@@ -110,7 +110,9 @@ async fn should_accept_the_largest_structural_pq_object_when_framed_and_compress
         pieces: Some(bytes),
     };
     let mut wire = Vec::new();
-    write_frame(&mut wire, &message.encode()).await.unwrap();
+    write_frame(&mut wire, &message.encode().unwrap())
+        .await
+        .unwrap();
     assert!(wire.len() <= MAX_MESSAGE_LENGTH);
     let decoded = read_frame(&mut &wire[..]).await.unwrap();
     assert_eq!(ObjectPieces::decode(&decoded).unwrap(), message);

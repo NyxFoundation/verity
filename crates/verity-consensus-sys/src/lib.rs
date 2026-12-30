@@ -2,8 +2,16 @@
 
 #[allow(unsafe_code)]
 mod ffi;
+mod objects;
 mod subscription;
 mod topic_encoding;
+mod varint;
+
+pub use objects::{
+    ObjectPiecesError, ObjectPiecesRef, decode_object_pieces, encode_object_pieces,
+    object_pieces_encoded_len,
+};
+pub use varint::varint_encoded_len;
 
 pub use subscription::{TopicSubscriptionError, decode_topic_subscription};
 pub use topic_encoding::{

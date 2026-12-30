@@ -1,4 +1,24 @@
 use super::*;
+use crate::wire::varint::decode_varint;
+
+// Legacy LEN-only parser, confined to the differential tests.
+fn original_fields(mut bytes: &[u8]) -> io::Result<Vec<(u64, &[u8])>> {
+    let malformed = || io::Error::new(io::ErrorKind::InvalidData, "malformed waggle message");
+    let mut fields = Vec::new();
+    while !bytes.is_empty() {
+        let (key, read) = decode_varint(bytes)?;
+        let (len, more) = decode_varint(&bytes[read..])?;
+        let start = read + more;
+        let end = usize::try_from(len)
+            .ok()
+            .and_then(|len| start.checked_add(len))
+            .filter(|end| key & 7 == 2 && *end <= bytes.len())
+            .ok_or_else(malformed)?;
+        fields.push((key >> 3, &bytes[start..end]));
+        bytes = &bytes[end..];
+    }
+    Ok(fields)
+}
 
 #[test]
 fn should_match_the_previous_rust_encoder_when_topic_bytes_are_opaque() {
@@ -35,7 +55,7 @@ async fn should_enforce_the_local_subscription_budget_when_encoding_a_full_frame
 // The previous Rust subscription decoder, retained only for comparison on the
 // common input domain. Its three spec mismatches are exercised separately.
 fn original_subscription(bytes: &[u8]) -> io::Result<&[u8]> {
-    fields(bytes)?
+    original_fields(bytes)?
         .into_iter()
         .find(|(field, _)| *field == TOPIC_ID)
         .map(|(_, value)| value)
