@@ -1,6 +1,6 @@
 //! The only unsafe code in the WOOF integration.
 
-use super::{PROOF_CHUNKS, ProofChunksError, TopicSubscriptionError};
+use super::{PROOF_CHUNKS, ProofChunksError, TopicEncodingError, TopicSubscriptionError};
 
 #[repr(C)]
 struct Context {
@@ -24,6 +24,42 @@ const _: () = assert!(size_of::<[u64; SUBSCRIPTION_SCRATCH_WORDS]>() == 816);
 unsafe extern "C" {
     fn nyx_woof_v1_compute_proof_chunks(context: *mut Context) -> u64;
     fn nyx_woof_v1_decode_topic_subscription(context: *mut Context) -> u64;
+    fn nyx_woof_v1_encode_topic_subscription(context: *mut Context) -> u64;
+}
+
+pub(super) fn encode_subscription(
+    bytes: &[u8],
+    output: &mut [u8],
+) -> Result<(), TopicEncodingError> {
+    let mut context = Context { words: [0; 32] };
+    context.words[0] = 1;
+    context.words[10] = bytes.as_ptr() as u64;
+    context.words[11] = bytes.len() as u64;
+    context.words[12] = output.as_mut_ptr() as u64;
+    context.words[13] = output.len() as u64;
+    // SAFETY: Rust borrows provide disjoint live readable input and writable
+    // output, separate from the aligned C-layout context and return cell.
+    // Reserved words are zero. The proved leaf validates lengths/capacity before
+    // data access, preserves input and rejected output, and retains no pointer.
+    let status = unsafe { nyx_woof_v1_encode_topic_subscription(&mut context) };
+    validate_encoding_result(&context, status, bytes.len(), output.len())
+}
+
+fn validate_encoding_result(
+    context: &Context,
+    status: u64,
+    input_length: usize,
+    output_length: usize,
+) -> Result<(), TopicEncodingError> {
+    if context.words[10] != status || (status != 0 && context.words[11..13] != [0, 0]) {
+        return Err(TopicEncodingError::InvalidOutput);
+    }
+    match status {
+        0 if context.words[11..13] == [output_length as u64, input_length as u64] => Ok(()),
+        1 => Err(TopicEncodingError::MessageTooLarge),
+        2 | 4 | 5 => Err(TopicEncodingError::AbiRejected),
+        _ => Err(TopicEncodingError::InvalidOutput),
+    }
 }
 
 pub(super) fn decode_subscription(bytes: &[u8]) -> Result<Span, TopicSubscriptionError> {
@@ -106,6 +142,52 @@ fn validate_result(context: &Context, status: u64, length: usize) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_preserve_output_when_the_encoder_rejects_insufficient_capacity() {
+        let mut output = [0xA5; 3];
+        assert_eq!(
+            encode_subscription(b"ok", &mut output),
+            Err(TopicEncodingError::AbiRejected)
+        );
+        assert_eq!(output, [0xA5; 3]);
+    }
+
+    #[test]
+    fn should_reject_encoder_guard_failures_before_accessing_data_pointers() {
+        for (version, length, capacity, expected) in
+            [(0, 0, 0, 2), (1, 2_147_483_642, 0, 1), (1, 2, 3, 5)]
+        {
+            let mut context = Context { words: [0; 32] };
+            context.words[0] = version;
+            context.words[11] = length;
+            context.words[13] = capacity;
+            // SAFETY: These failures precede every data access; only the valid,
+            // writable context is needed, and the null data pointers are unused.
+            let status = unsafe { nyx_woof_v1_encode_topic_subscription(&mut context) };
+            assert_eq!(status, expected);
+            assert_eq!(context.words[10..13], [expected, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn should_reject_inconsistent_encoder_metadata_when_the_abi_is_not_met() {
+        for (status, saved, written, length) in [
+            (0, 1, 4, 2),
+            (0, 0, 3, 2),
+            (0, 0, 4, 1),
+            (5, 5, 1, 0),
+            (5, 5, 0, 1),
+            (9, 9, 0, 0),
+        ] {
+            let mut context = Context { words: [0; 32] };
+            context.words[10..13].copy_from_slice(&[saved, written, length]);
+            assert_eq!(
+                validate_encoding_result(&context, status, 2, 4),
+                Err(TopicEncodingError::InvalidOutput)
+            );
+        }
+    }
 
     #[test]
     fn should_reject_subscription_abi_errors_before_accessing_data_pointers() {

@@ -38,9 +38,9 @@ jobs:
           cp "$RUNNER_TEMP/without-lean/lean" "$RUNNER_TEMP/without-lean/lake"
           chmod +x "$RUNNER_TEMP/without-lean/lean" "$RUNNER_TEMP/without-lean/lake"
           echo "$RUNNER_TEMP/without-lean" >> "$GITHUB_PATH"
-      - name: Test safe FFI against Rust chunk and subscription references
+      - name: Test safe FFI against Rust chunk and subscription codec references
         run: cargo test --locked -p verity-consensus-sys
-      - name: Test malformed subscriptions, application names, and frame limits
+      - name: Test subscription encoding, malformed input, application names, and frame limits
         run: cargo test --locked -p verity-p2p --lib
       - name: Exercise asm-backed proof chunks through WOOF delivery
         run: cargo test --locked -p verity-chain -p verity-node beacon::woof --lib

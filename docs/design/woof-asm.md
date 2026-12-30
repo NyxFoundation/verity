@@ -10,23 +10,43 @@ tags:
 
 # WOOF assembly integration
 
-The Linux GNU x86-64 WOOF chunk splitter and topic subscription decoder are
-assembled from the two vendored `.s` files by `verity-consensus-sys/build.rs`,
+The Linux GNU x86-64 WOOF chunk splitter and topic subscription encoder/decoder are
+assembled from the three vendored `.s` files by `verity-consensus-sys/build.rs`,
 using the workspace's `cc` crate. Cargo does not execute Lean or regenerate assembly.
 Other targets fail explicitly; rejected calls are not replaced by a Rust implementation.
 
-The producer is [p2p-asm PR 16](https://github.com/NyxFoundation/p2p-asm/pull/16),
-stacked on [PR 15](https://github.com/NyxFoundation/p2p-asm/pull/15), provisional
-commit `70e867c56538fb5d4253ca5f666c04804a34a196`. The consumer remains draft
+The producer is [p2p-asm PR 19](https://github.com/NyxFoundation/p2p-asm/pull/19),
+stacked on [PR 16](https://github.com/NyxFoundation/p2p-asm/pull/16) and
+[PR 15](https://github.com/NyxFoundation/p2p-asm/pull/15), provisional
+commit `1ed35a94a1b24b3119b110306f8710a2eee8499f`. The consumer remains draft
 until the approved producer merge and final pin are complete.
 `crates/verity-consensus-sys/vendor/UPSTREAM.json` records the exact source paths
-and SHA-256 digests of both assemblies and the ABI header. CI checks those
+and SHA-256 digests of all three assemblies and the ABI header. CI checks those
 digests and compares the files with that immutable producer commit. A separate
 `producer-ancestry` job requires the exact pin to be an ancestor of producer
 `master`; its failure while the producer is unmerged does not suppress tests.
 CI supplies `GITHUB_TOKEN` to authenticate the ancestry API request.
 
 ## Contract and call path
+
+`Waggle::open` now sends the output of the safe assembly topic encoder. Its
+required field 1 remains present for an empty topic, and nonempty payload bytes
+are copied unchanged after the shortest protobuf length varint. The generic
+encoder enforces a complete body below 2 GiB; the largest topic is 2,147,483,641
+bytes. `topic_subscription_encoded_len` checks that bound before allocation.
+Verity additionally checks its existing operational subscription budget of
+28,211 bytes, including the outer stream prefix, before allocation. This is
+not a Waggle topic-length requirement. A topic of 28,204 bytes fits exactly;
+one additional byte is rejected. Encoding failure stops the handshake and is
+logged; no Rust encoding substitutes for the assembly.
+
+The producer's `TopicEncoding.encodeTopicSubscription_spec` proves termination,
+exact wire bytes, result words, input preservation, rejected-output preservation
+and SysV frame preservation. `end_to_end` also connects the executable encoding,
+public wire specification and subscription decoder roundtrip. Allocation, the
+Rust adapter, outer framing and application names remain outside that theorem.
+The first two assemblies are byte-identical to the previous pin; the ABI header
+adds the encoder declaration. ObjectPieces and Snappy are unchanged in this PR.
 
 `verity-chain::beacon::woof::slices` calls the safe FFI facade. It produces
 64 borrowed slices, width `ceil(length / 64)`, a short last nonempty slice,
@@ -108,6 +128,16 @@ and its larger group-depth budget are counted as explicit known differences;
 unrelated disagreements fail. The legacy RV64 decoder retains its old policy
 and does not match the current Lean subscription specification.
 
+The topic encoder's local evidence adds 4,876 comparisons per native compiler,
+including actual copies across the 2^21 varint boundary, 44 ABI/boundary cases,
+11 guarded successes and two inaccessible-buffer rejections. Official Go
+protobuf agrees on all 4,873 compared encodings. Three corrupted encoders are
+detected. Its audit covers 1,109 imported/new declarations and the combined
+three-entry audit suite rejects 24 injected holes. The maximum body boundary is
+proved and exercised through guards without a native 2-GiB allocation; Silver
+boundary behavior is unmeasured. The encoder evidence is also green in
+[producer CI](https://github.com/NyxFoundation/p2p-asm/actions/runs/52773249292/job/163343126303).
+
 The Lean kernel, pinned Kraken instruction semantics and layout assumptions,
 printer, assembler, linker, hardware, and Rust FFI implementation remain trusted
 at their respective boundaries. OS mapping and ownership are caller obligations.
@@ -141,7 +171,7 @@ largest structural PQ ObjectPieces with incompressible chunk data.
 WOOF tests exercise chunk construction, branch verification, reconstruction,
 and the node's dissemination logic through the actual assembled symbol.
 The network integration test starts two real TCP services, subscribes through
-the new assembly decoder, and exchanges all
+the assembly encoder and decoder, and exchanges all
 64 chunks in both directions for empty, 65-byte, and maximum-size proofs,
 then reconstructs the original typed aggregates. Signatures in this transport
 fixture are placeholders; it does not claim cross-client or cryptographic validation.

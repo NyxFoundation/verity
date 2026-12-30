@@ -7,6 +7,7 @@ fn main() {
     let sources = [
         "vendor/nyx_woof_v1_compute_proof_chunks.s",
         "vendor/nyx_woof_v1_decode_topic_subscription.s",
+        "vendor/nyx_woof_v1_encode_topic_subscription.s",
     ];
     for source in sources {
         println!("cargo:rerun-if-changed={source}");
