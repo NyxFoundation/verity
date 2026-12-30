@@ -1,0 +1,121 @@
+---
+title: Snappy assembly receive boundary
+last_updated: 2026-12-31
+tags:
+  - snappy
+  - verification
+  - networking
+---
+
+# Snappy assembly receive boundary
+
+## Scope and producer
+
+`verity-snappy-sys` owns the pinned assembly, safe FFI and asynchronous framed
+reader. It depends on `futures`, not on libp2p, protocol types or a Verity branch.
+The same crate will serve `orb-devnet-1` and `pq-devnet-5`; this change integrates
+only the former, stacked on #100. The latter awaits separate authorization after
+review. Compression remains the existing Rust `snap` implementation.
+
+The producer is NyxFoundation/snappy-asm at
+`dcfb3271584471448f012afba24244064af65b55` (PR #3, stacked on #2).
+Its u24, masked CRC-32C, raw length and block routines have all-input Kraken
+machine refinement, including rejection, termination, memory and SysV return.
+Cargo assembles exact vendored `.s` without Lean. The manifest records source
+paths and SHA-256 digests; upstream byte checks and authenticated master ancestry
+checks are separate jobs. The consumer stays draft until producer ancestry and
+the preceding consumer PRs are resolved. No merge or threshold change is made.
+
+## Framed reader contract
+
+The wire reference is Google's
+[framing format at 9466064](https://github.com/google/snappy/blob/946606459314e55d029c85f9a8c46f8809467f0f/framing_format.txt).
+The compatibility baseline is Verity #100 at
+`16f84f7e10fd636fef4fbb554cb819afdc24a408`, using `snap` 1.1.2.
+This is a declared-length req/resp reader, not a reader of an EOF-terminated file.
+
+| Input or boundary | Required behavior |
+| --- | --- |
+| First frame | Exactly type `ff`, length 6, body `sNaPpY`; reject missing/wrong identifier |
+| Repeated identifier | Accept the same six bytes while more output is needed |
+| Declared output zero | Consume exactly the ten-byte identifier; do not inspect the next byte |
+| Physically empty or interrupted stream | `UnexpectedEof` from an incomplete required header/body; preserve other I/O errors |
+| Type `00` | CRC plus a raw block; query length before decoding; at most 65,536 decoded bytes |
+| Type `01` | CRC plus at most 65,536 uncompressed bytes |
+| Types `02` through `7f` | Reject as unsupported |
+| Types `80` through `fe` | Consume and ignore payload, including nonzero padding |
+| Every payload length | At most 76,490 bytes, preserving the old snap buffer limit even for padding |
+| CRC | Compare the masked CRC-32C of all decoded data, including empty data; reject mismatch |
+| Overall limits | Caller supplies output and compressed caps; check before allocation and before reading each body |
+| Protocol compressed cap | Keep `n + n/6 + 1024`, with saturating arithmetic, including every header/identifier/skipped byte |
+| Output accumulation | Never exceed declared length; accept only when it is reached exactly |
+| Successful stop | Immediately after the frame completing the output, before any byte of the next req/resp chunk |
+| Zero-output frames | Allow while output is still needed, bounded by the cumulative compressed cap |
+| Error output | Return only an error; discard the whole output allocation, including completed prefixes |
+| Cancellation | The caller closes/discards the stream; resuming a partially consumed frame is unsupported |
+
+The 76,490-byte limit is a retained implementation restriction: the generic
+format permits larger compressed/skippable payloads. It is not silently lifted
+in this integration. Raw gossip uses the same length/decompression entries,
+retaining the caller's payload cap before allocation and rejecting trailing raw
+bytes. Nonminimal headers up to five bytes remain accepted; empty raw input is
+rejected, and `00` is a valid zero-length block.
+
+## Intentional differences from the old receive path
+
+Successful payloads and consumed bytes must be identical. Compression bytes,
+protocol caps and transport behavior remain unchanged. Failure differences are:
+
+- Validate frame header/type/size before reading a known-invalid body. The old
+  collector could read that body and report its truncation first.
+- Decode and verify CRC immediately per data frame. The old collector deferred
+  these checks until all declared output was collected. A corrupt earlier frame
+  now wins over later truncation/other errors and consumes fewer bytes.
+- Errors use stable short messages owned by this crate instead of snap's detailed
+  messages. Malformed data is `InvalidData`, native invariant failures are `Other`,
+  allocation failure is `OutOfMemory`, and actual I/O errors retain their kind.
+- The public raw length query rejects empty input; snap's query alone reports zero,
+  but its actual raw decoder also rejects it, so gossip acceptance does not change.
+- Allocate the capped output immediately after a valid first identifier. The old
+  reader allocated that output after collecting all compressed frames. The new
+  reader retains only the output plus one at-most-76,490-byte body and a 4 KiB
+  skip buffer, but an incomplete stream can hold its capped output earlier.
+  Existing req/resp timeouts and concurrent-stream limits remain the caller's.
+
+Failures provide no resumable next-chunk position. Callers must discard the
+stream, as existing req/resp error handling already does. No partial output is
+exposed. A fragmented or pending reader is allowed; there is no buffering beyond
+the exact current header/body. Skipped data uses a fixed scratch buffer.
+
+## Trust and Rust obligations
+
+Native contexts are 256-byte, eight-aligned local values. Rust borrows establish
+input/output/context disjointness and live, nonwrapping spans. Output is initialized
+before native writes, and no pointer is retained. The CRC table is private read-only
+assembly data, disjoint from Rust allocations and stacks; the linker must retain
+the producer's table bytes at its RIP-relative address. Producer CI checks linked
+C and Rust images; consumer CI checks the actual linked Rust image as well.
+
+The machine proofs do not prove this Rust frame state machine, allocator, I/O,
+FFI declarations, assembler/linker/loader or protocol specification. Rust owns
+these obligations explicitly. Pure checks receive Kani harnesses; native calls
+are never replaced by a Rust fallback or claimed to execute inside Kani. The old
+Rust framed reader is retained only as a test/benchmark oracle with its base pin.
+
+## Validation and delivery
+
+Use deterministic mutation fuzzing against the old raw/framed path, including
+fragmentation, Pending and I/O failures. Check successful consumption, sentinel
+bytes, all type classes, exact/exceeded caps, CRC failures, 65,536-byte blocks,
+invalid block tags and every truncation. Run real TCP/QUIC req/resp and gossip,
+and both directions with the pinned pre-replacement service. Compare the entire
+receive path (allocation, framing, CRC and decode included) before/after on the
+same workloads and host; report latency separately for small messages.
+
+Coverage stays at the existing 80% floor with no exclusions; producer ancestry
+can fail independently while the producer stack is unmerged. Consensus-spec
+vectors are not added. Independent review is assigned separately.
+
+The [receive performance and validation record](snappy-receive-performance.md)
+includes reproducible old/new service exchanges, complete receive-path timings,
+the isolated adapter comparison, and observed performance regressions.

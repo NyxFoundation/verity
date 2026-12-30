@@ -24,8 +24,8 @@ tags:
 
 ## Status (2026-12-31)
 
-Kani is adopted: eight crates with Verity-owned decision, arithmetic, or closed state-mutation
-logic carry 50 `#[cfg(kani)]` harnesses next to the code. It runs locally
+Kani is adopted: nine crates with Verity-owned decision, arithmetic, or closed state-mutation
+logic carry 54 `#[cfg(kani)]` harnesses next to the code. It runs locally
 (`cargo kani --workspace`), not in CI,
 by owner decision; the proofs are re-run on the branch that changes the code they cover and the
 result is stated in the PR. Because Verity is Rust-first, the state transition and fork choice are
@@ -205,8 +205,9 @@ path is later replaced by the proven Lean implementation.
 | chain / header | `header_checks_are_total_and_ordered`, `an_empty_registry_is_rejected_before_the_parent_check`, `the_first_successful_header_installs_the_block_slot` | Bounded ST-2 overlap for the first-header postcondition | One-validator and empty-registry models; hashing stubbed |
 | chain / attestation topology | `attestation_slots_are_topologically_ordered` | FC-3 overlap for slot ordering | Store lookup and ancestry halves remain outside this scalar harness |
 | chain / Gloas gossip | `gas_limit_target_has_exactly_one_compatible_limit_within_the_step` | No catalog proposition (beacon chain, not leanSpec) | Parent gas limit at most `u64::MAX / 2`, so the EIP-1559 step cannot overflow; target and candidate fully symbolic |
-| p2p / payload cap | `the_compressed_bound_covers_every_capped_payload`, `declared_payload_lengths_are_capped_before_allocation` | NET-2 overlap | External snappy decompression is not proved |
-| p2p / frames | `frames_are_classified_without_overrunning_the_payload` | NET-2 overlap for framed-size accounting | Payload capped at 8 bytes; compressed frames hand off to external snap |
+| p2p / payload cap | `the_compressed_bound_covers_every_capped_payload`, `declared_payload_lengths_are_capped_before_allocation` | NET-2 overlap | Raw decompression is covered by the pinned snappy-asm machine theorem |
+| snappy-sys / frames | `frames_are_classified_without_overrunning_the_payload`, `compressed_accounting_never_wraps_or_exceeds_the_cap` | NET-2 overlap for framed-size accounting | All type/usize inputs; exact header classification and nonwrapping compressed accounting; I/O and identifier-body validation remain tested Rust |
+| snappy-sys / native results | `every_valid_length_result_is_accepted`, `every_valid_scalar_result_is_accepted`, `every_complete_decode_result_is_accepted` | Rust FFI boundary, outside machine refinement | Real validators accept the producer postconditions; native calls are not substituted or executed |
 | p2p-sys / encoder result validation | `every_canonical_encoding_is_accepted` | Rust FFI boundary, outside machine refinement | All u64 canonical encodings and arbitrary unused bytes; real validator accepts the producer postcondition without native substitution |
 | db / keys | `slot_keys_order_like_slots`, `composite_keys_order_by_slot_first`, `integer_keys_read_back`, `root_keys_read_back`, `composite_keys_read_back`, `foreign_widths_are_refused` | No catalog proposition; Rust storage-layout obligations | Wrong-width input capped at 41 bytes, one beyond the widest key |
 | db / snapshots | `boundaries_are_crossed_exactly_by_forward_gaps` | No catalog proposition | All slot pairs; exact quotient characterization is asserted |

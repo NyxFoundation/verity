@@ -188,7 +188,8 @@ prometheus = { version = "0.14", default-features = false }
 futures = "0.3"
 
 # Snappy, in both of its formats. leanSpec uses the raw block format for gossip payloads and
-# the CRC-framed format for req/resp chunks; `snap` exposes both (`raw`, `read`/`write`).
+# the CRC-framed format for req/resp chunks. Production compression remains `snap`;
+# decompression and CRC use the pinned native primitives through `verity-snappy-sys`.
 snap = "1.1"
 
 # The HTTP client, for checkpoint sync and nothing else. `default-features = false` drops the
@@ -276,6 +277,7 @@ verity-crypto = { path = "crates/verity-crypto", version = "0.0.0" }
 verity-db = { path = "crates/verity-db", version = "0.0.0" }
 verity-p2p = { path = "crates/verity-p2p", version = "0.0.0" }
 verity-p2p-sys = { path = "crates/verity-p2p-sys", version = "0.0.0" }
+verity-snappy-sys = { path = "crates/verity-snappy-sys", version = "0.0.0" }
 verity-validator = { path = "crates/verity-validator", version = "0.0.0" }
 verity-metrics = { path = "crates/verity-metrics", version = "0.0.0" }
 verity-rpc = { path = "crates/verity-rpc", version = "0.0.0" }

@@ -1,0 +1,23 @@
+[package]
+name = "verity-snappy-sys"
+description = "Proven Snappy primitives and bounded asynchronous frame decoding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+links = "nyx_snappy_v1"
+
+[dependencies]
+futures.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+
+[dev-dependencies]
+snap.workspace = true
+
+[lints]
+workspace = true

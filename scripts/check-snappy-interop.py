@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Exchange real TCP/QUIC req/resp and gossip with the pinned old service.
+
+Extracts a read-only git archive into a temporary directory, copies only the
+public-API subprocess fixture into it, and builds both services with --locked.
+No old repository or worktree is modified. Run after fetching the base commit.
+"""
+
+import argparse
+import io
+import json
+import os
+from pathlib import Path
+import selectors
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = "16f84f7e10fd636fef4fbb554cb819afdc24a408"
+FIXTURES = ["crates/verity-p2p/examples/snappy_peer.rs",
+            "crates/verity-p2p/examples/snappy_receive.rs"]
+
+
+def build(root, target, destination, benchmark):
+    profile = ["--release"] if benchmark else []
+    subprocess.run(["cargo", "build", "--locked", "-p", "verity-p2p",
+                    "--example", "snappy_peer", "--example", "snappy_receive", *profile], cwd=root,
+                   env={**os.environ, "CARGO_TARGET_DIR": str(target)}, check=True)
+    examples = target / ("release" if benchmark else "debug") / "examples"
+    shutil.copyfile(examples / "snappy_peer", destination)
+    destination.chmod(0o755)
+    bench = destination.with_name(destination.name + "-receive")
+    shutil.copyfile(examples / "snappy_receive", bench)
+    bench.chmod(0o755)
+
+
+def measure(old, new):
+    for round_number, order in enumerate([[old, new], [new, old]]):
+        results = {}
+        for binary in order:
+            output = subprocess.check_output([str(binary.with_name(binary.name + "-receive"))], text=True)
+            results[binary.name] = [json.loads(line) for line in output.splitlines()]
+        for before, after in zip(results[old.name], results[new.name], strict=True):
+            identity = {key: before[key] for key in ["class", "size", "gossip"]}
+            assert identity == {key: after[key] for key in identity}
+            print(json.dumps({**identity, "round": round_number,
+                "ratio": before["min_ns"] / after["min_ns"],
+                "old": before, "new": after}), flush=True)
+
+
+def exchange(server_binary, client_binary, transport):
+    with tempfile.TemporaryFile(mode="w+") as errors:
+        server = subprocess.Popen([str(server_binary), "serve", transport],
+                                  stdout=subprocess.PIPE, stderr=errors, text=True)
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(server.stdout, selectors.EVENT_READ)
+                assert ready.select(60), "server did not listen"
+            address = server.stdout.readline().strip()
+            assert address.startswith("/ip4/127.0.0.1/"), address
+            client = subprocess.run([str(client_binary), "check", transport, address],
+                                    capture_output=True, text=True, timeout=90)
+            assert client.returncode == 0, client.stdout + client.stderr
+            assert "reqresp_and_gossip_passed" in client.stdout
+            print(f"{transport}: {server_binary.name} -> {client_binary.name}: {client.stdout.strip()}")
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+            errors.seek(0)
+            error = errors.read()
+            assert not error, error
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", type=Path, default=ROOT / "target")
+    parser.add_argument("--benchmark", action="store_true", help="release builds and public receive-path timings")
+    args = parser.parse_args()
+    archive = subprocess.check_output(["git", "archive", BASE], cwd=ROOT)
+    with tempfile.TemporaryDirectory(prefix="verity-snappy-interop-") as directory:
+        directory = Path(directory)
+        old = directory / "old-source"
+        old.mkdir()
+        with tarfile.open(fileobj=io.BytesIO(archive)) as source:
+            source.extractall(old, filter="data")
+        for fixture in FIXTURES:
+            (old / fixture).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / fixture, old / fixture)
+        old_binary, new_binary = directory / "old", directory / "new"
+        build(old, args.target.resolve(), old_binary, args.benchmark)
+        build(ROOT, args.target.resolve(), new_binary, args.benchmark)
+        for transport in ["tcp", "quic"]:
+            for server, client in [(old_binary, new_binary), (new_binary, old_binary)]:
+                exchange(server, client, transport)
+        if args.benchmark:
+            measure(old_binary, new_binary)
+
+
+if __name__ == "__main__":
+    main()

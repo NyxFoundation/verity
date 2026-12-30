@@ -1,0 +1,35 @@
+{
+  "repository": "https://github.com/NyxFoundation/snappy-asm",
+  "commit": "dcfb3271584471448f012afba24244064af65b55",
+  "target": "x86_64-unknown-linux-gnu",
+  "artifacts": {
+    "read-u24.s": {
+      "path": "asm/x86-64/generated/read-u24.s",
+      "sha256": "2dc2b01d6846c487419491fc05a04ef2c9fd913ea591c9158b3e8d9fc78cc788"
+    },
+    "write-u24.s": {
+      "path": "asm/x86-64/generated/write-u24.s",
+      "sha256": "1d5cd2b829e3903fbf90dc42f356b9537aaba14b51d501b39bd52725809a4a0e"
+    },
+    "masked-crc32c.s": {
+      "path": "asm/x86-64/generated/masked-crc32c.s",
+      "sha256": "abbb340994c5aec67f085d7d7e0ecc6b4a0203d8e2253b0ef91aea5d49eb842e"
+    },
+    "block-length.s": {
+      "path": "asm/x86-64/generated/block-length.s",
+      "sha256": "87cfe94679ec42721ba7fad9087e4cd5d1734be9abb57c552e524b7508bd7fc4"
+    },
+    "decompress-block.s": {
+      "path": "asm/x86-64/generated/decompress-block.s",
+      "sha256": "fa1d24be77055eb58196b240caa1b8949e7e9925a5be8d68ef887c2bb177293b"
+    },
+    "nyx_snappy.h": {
+      "path": "include/nyx_snappy.h",
+      "sha256": "e789a903252e16407496389d9fc6bc660b83a359b8a82a9ec83ac8952a629dc4"
+    },
+    "LICENSE": {
+      "path": "LICENSE",
+      "sha256": "4918fb7077042432b0751f9563bdf83106cbde5d42608af3c24b465339e1188c"
+    }
+  }
+}

@@ -59,7 +59,7 @@ toolchain and build cache live.
 ## Host build requirements
 
 Verity supports **Linux GNU x86-64 only** (`x86_64-unknown-linux-gnu`). The Kraken-based
-non-PQ p2p assembly backend requires this target; native arm64 Linux, macOS (Intel or Apple
+p2p and Snappy assembly backends require this target; native arm64 Linux, macOS (Intel or Apple
 silicon), and Linux musl builds are unsupported. There is no Rust backend for other targets.
 Cargo assembles the vendored source with the host toolchain and does not require Lean.
 
