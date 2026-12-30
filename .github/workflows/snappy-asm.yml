@@ -21,8 +21,6 @@ jobs:
 
   consumer:
     runs-on: ubuntu-24.04
-    env:
-      SNAPPY_CORPUS_DIR: ${{ runner.temp }}/snappy-receive-corpus
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -34,6 +32,8 @@ jobs:
           python3 scripts/check-snappy-vendor.py --upstream
       - name: Install the pinned Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
+      - name: Set the immutable benchmark corpus location
+        run: echo "SNAPPY_CORPUS_DIR=$RUNNER_TEMP/snappy-receive-corpus" >> "$GITHUB_ENV"
       - name: Make Lean invocations fail during consumer builds
         run: |
           mkdir -p "$RUNNER_TEMP/without-lean"
