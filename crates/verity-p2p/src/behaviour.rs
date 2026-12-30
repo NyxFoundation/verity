@@ -7,6 +7,7 @@ use crate::gossip;
 use crate::reqresp;
 use crate::reqresp::codec::Codec;
 use crate::reqresp::messages::Protocol;
+use crate::wake;
 
 /// Identify protocol-version string. leanSpec defines no identify protocol; this is
 /// interop plumbing — go-libp2p peers gate gossipsub GRAFT on an identify exchange, so
@@ -22,6 +23,8 @@ pub struct Behaviour {
     pub identify: identify::Behaviour,
     /// Gossip, at leanSpec's parameters.
     pub gossipsub: gossip::limits::Gossipsub,
+    /// Keeps gossip going when the older of two connections to a peer closes.
+    pub wake: wake::Behaviour,
     /// The status handshake.
     pub status: request_response::Behaviour<Codec>,
     /// Blocks by root.
@@ -39,6 +42,7 @@ impl Behaviour {
                     .with_agent_version(format!("verity/{}", env!("CARGO_PKG_VERSION"))),
             ),
             gossipsub: gossip::build_behaviour()?,
+            wake: wake::Behaviour,
             status: reqresp::build_behaviour(Protocol::Status),
             blocks_by_root: reqresp::build_behaviour(Protocol::BlocksByRoot),
             blocks_by_range: reqresp::build_behaviour(Protocol::BlocksByRange),
