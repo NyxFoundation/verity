@@ -1,6 +1,6 @@
 ---
 title: Verification Tooling Adoption Strategy
-last_updated: 2026-12-20
+last_updated: 2026-12-31
 tags:
   - verification
   - model-checking
@@ -22,10 +22,10 @@ tags:
 > this memo classifies each by **assurance strength** (how it explores state) and by
 > **zone** (where it applies). Those are the two axes the whole strategy hangs on.
 
-## Status (2026-10-14)
+## Status (2026-12-31)
 
-Kani is adopted: seven crates with Verity-owned decision, arithmetic, or closed state-mutation
-logic carry 51 `#[cfg(kani)]` harnesses next to the code. It runs locally
+Kani is adopted: eight crates with Verity-owned decision, arithmetic, or closed state-mutation
+logic carry 55 `#[cfg(kani)]` harnesses next to the code. It runs locally
 (`cargo kani --workspace`), not in CI,
 by owner decision; the proofs are re-run on the branch that changes the code they cover and the
 result is stated in the PR. Because Verity is Rust-first, the state transition and fork choice are
@@ -206,8 +206,9 @@ path is later replaced by the proven Lean implementation.
 | chain / attestation topology | `attestation_slots_are_topologically_ordered` | FC-3 overlap for slot ordering | Store lookup and ancestry halves remain outside this scalar harness |
 | chain / Gloas gossip | `gas_limit_target_has_exactly_one_compatible_limit_within_the_step` | No catalog proposition (beacon chain, not leanSpec) | Parent gas limit at most `u64::MAX / 2`, so the EIP-1559 step cannot overflow; target and candidate fully symbolic |
 | p2p / varint | `every_value_round_trips`, `decoding_is_total_and_bounded` | NET-2 overlap only for the length-prefix portion | Decoder input capped at 11 bytes, covering the 10-byte protocol maximum plus one |
-| p2p / payload cap | `the_compressed_bound_covers_every_capped_payload`, `declared_payload_lengths_are_capped_before_allocation` | NET-2 overlap | External snappy decompression is not proved |
-| p2p / frames | `frames_are_classified_without_overrunning_the_payload` | NET-2 overlap for framed-size accounting | Payload capped at 8 bytes; compressed frames hand off to external snap |
+| p2p / payload cap | `the_compressed_bound_covers_every_capped_payload`, `declared_payload_lengths_are_capped_before_allocation` | NET-2 overlap | Gossip/raw decompression is covered by the pinned snappy-asm theorem; Waggle retains its Rust decoder |
+| snappy-sys / frames | `frames_are_classified_without_overrunning_the_payload`, `compressed_accounting_never_wraps_or_exceeds_the_cap` | NET-2 overlap for framed-size accounting | All type/usize inputs; header classification and nonwrapping accounting; I/O remains tested Rust |
+| snappy-sys / native results | `every_valid_length_result_is_accepted`, `every_valid_scalar_result_is_accepted`, `every_complete_decode_result_is_accepted` | Rust FFI boundary, outside machine refinement | Real validators accept producer postconditions; native calls are not substituted or executed |
 | db / keys | `slot_keys_order_like_slots`, `composite_keys_order_by_slot_first`, `integer_keys_read_back`, `root_keys_read_back`, `composite_keys_read_back`, `foreign_widths_are_refused` | No catalog proposition; Rust storage-layout obligations | Wrong-width input capped at 41 bytes, one beyond the widest key |
 | db / snapshots | `boundaries_are_crossed_exactly_by_forward_gaps` | No catalog proposition | All slot pairs; exact quotient characterization is asserted |
 | db / commits and retention | `a_safe_target_update_is_part_of_the_tick_batch`, `canonical_switch_queues_deletes_before_puts`, `finalization_controls_tick_durability`, `proof_pruning_never_crosses_finalization` | Partial STOR-2 implementation obligation | Verity's batch construction, mutation order, durability choice, and prune boundary are checked; RocksDB's atomic write guarantee remains external |

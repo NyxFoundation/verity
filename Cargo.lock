@@ -7148,6 +7148,7 @@ dependencies = [
  "sha2",
  "snap",
  "tokio",
+ "verity-snappy-sys",
  "verity-types",
 ]
 
@@ -7168,6 +7169,15 @@ dependencies = [
  "verity-db",
  "verity-metrics",
  "verity-types",
+]
+
+[[package]]
+name = "verity-snappy-sys"
+version = "0.0.0"
+dependencies = [
+ "cc",
+ "futures",
+ "snap",
 ]
 
 [[package]]

@@ -38,7 +38,7 @@ Owner-ratified ground rules for the first Rust code. Do not re-open these withou
 - **Toolchain**: Rust edition 2024, resolver 3, latest stable pinned via `rust-toolchain.toml` (external floor: leanSig requires ≥1.87; no nightly needed).
 - **License**: MIT (Nyx Foundation copyright).
 - **Devnet**: always track the latest devnet generation; never hardcode a generation in docs or code comments.
-- **Verification harness**: introduced per `docs/design/model-check.md`'s tool-to-zone mapping, not on day one. Today (2026-10-14): proptest is scoped to the SSZ round trip in `verity-types`, and **Kani** supplies 51 bounded checks across seven crates with Verity-owned decision, arithmetic, and closed state-mutation logic (see **Kani** below). bolero, Loom, Shuttle and Miri are still to come.
+- **Verification harness**: introduced per `docs/design/model-check.md`'s tool-to-zone mapping, not on day one. Today (2026-10-14): proptest is scoped to the SSZ round trip in `verity-types`, and **Kani** supplies 55 bounded checks across eight crates with Verity-owned decision, arithmetic, and closed state-mutation logic (see **Kani** below). bolero, Loom, Shuttle and Miri are still to come.
 - Known caveat: leanSig internally depends on `ethereum_ssz`, so two SSZ implementations coexist transitively — harmless, but mind type conversions at the signature boundary.
 
 ## Kani (2026-10-14)

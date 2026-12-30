@@ -1,0 +1,81 @@
+name: Snappy assembly
+
+on:
+  pull_request:
+  push:
+    branches: [orb-devnet-1, pq-devnet-5]
+
+permissions:
+  contents: read
+
+jobs:
+  producer-ancestry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Require the pinned Snappy producer commit in master
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/check-snappy-vendor.py --ancestry
+
+  consumer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Verify provenance, exact upstream bytes and negative controls
+        run: |
+          python3 scripts/test-snappy-vendor.py
+          python3 scripts/check-snappy-vendor.py --upstream
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Set the immutable benchmark corpus location
+        run: echo "SNAPPY_CORPUS_DIR=$RUNNER_TEMP/snappy-receive-corpus" >> "$GITHUB_ENV"
+      - name: Make Lean invocations fail during consumer builds
+        run: |
+          mkdir -p "$RUNNER_TEMP/without-lean"
+          printf '#!/bin/sh\necho "Lean is not a Cargo build dependency" >&2\nexit 99\n' > "$RUNNER_TEMP/without-lean/lean"
+          cp "$RUNNER_TEMP/without-lean/lean" "$RUNNER_TEMP/without-lean/lake"
+          chmod +x "$RUNNER_TEMP/without-lean/lean" "$RUNNER_TEMP/without-lean/lake"
+          echo "$RUNNER_TEMP/without-lean" >> "$GITHUB_PATH"
+      - name: GCC FFI, framed/raw differential fuzzing and limits
+        env:
+          CC: gcc
+        run: |
+          cargo test --locked -p verity-snappy-sys
+          cargo run --locked -p verity-snappy-sys --example native_image
+          python3 scripts/check-snappy-image.py target/debug/examples/native_image
+      - name: Clang FFI, framing and actual linked-table checks
+        env:
+          CC: clang
+        run: |
+          cargo test --locked -p verity-snappy-sys
+          cargo run --locked -p verity-snappy-sys --example native_image
+          python3 scripts/check-snappy-image.py target/debug/examples/native_image
+      - name: Real TCP and QUIC req/resp and gossip
+        run: cargo test --locked -p verity-p2p --test two_nodes --test beacon_two_nodes --test snappy_caps
+      - name: Exchange with the pinned pre-replacement service in both directions
+        run: |
+          python3 scripts/test-snappy-speed.py
+          python3 scripts/check-snappy-interop.py --benchmark
+      - name: Keep the existing safe-boundary coverage floor
+        run: |
+          cargo install --locked cargo-llvm-cov --version 0.8.7
+          cargo llvm-cov --locked -p verity-snappy-sys --summary-only --fail-under-lines 80
+      - name: Record whole receive-path before and after performance
+        run: cargo run --locked --release -p verity-snappy-sys --example receive_bench
+
+  release-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Check the production release binary table and relocations
+        run: |
+          cargo build --locked --release -p verity
+          python3 scripts/check-snappy-image.py target/release/verity

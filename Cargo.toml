@@ -12,7 +12,7 @@ authors = ["Nyx Foundation"]
 
 # Lints are defined once here and inherited by every crate via `[lints] workspace = true`.
 # `unsafe_code` is denied workspace-wide; per docs/src/reference/architecture.md the only crate allowed to opt back
-# in is `verity-consensus-sys` (the FFI boundary), which will override this locally when it lands.
+# in are the explicit FFI boundaries, including `verity-snappy-sys` for native Snappy.
 [workspace.lints.rust]
 unsafe_code = "deny"
 # `cfg(kani)` is set by `cargo kani`, not by cargo, so it is unknown to the stable toolchain the
@@ -32,6 +32,9 @@ match_wildcard_for_single_variants = "warn"
 # Every external dependency is declared once here and inherited by members with
 # `workspace = true`, so a version appears in exactly one place in the tree.
 [workspace.dependencies]
+
+# Assemble pinned Snappy leaves without a Lean build dependency.
+cc = "1.4.4"
 
 # --- Post-quantum signatures ---------------------------------------------------------------
 # XMSS sign / verify per validator.
@@ -186,7 +189,8 @@ prometheus = { version = "0.14", default-features = false }
 futures = "0.3"
 
 # Snappy, in both of its formats. leanSpec uses the raw block format for gossip payloads and
-# the CRC-framed format for req/resp chunks; `snap` exposes both (`raw`, `read`/`write`).
+# the CRC-framed format for req/resp chunks. Compression and Waggle pieces remain Rust;
+# gossip/reqresp decompression uses the independent pinned native boundary.
 snap = "1.1"
 
 # The HTTP client, for checkpoint sync and nothing else. `default-features = false` drops the
@@ -275,6 +279,7 @@ verity-chain = { path = "crates/verity-chain", version = "0.0.0" }
 verity-crypto = { path = "crates/verity-crypto", version = "0.0.0" }
 verity-db = { path = "crates/verity-db", version = "0.0.0" }
 verity-p2p = { path = "crates/verity-p2p", version = "0.0.0" }
+verity-snappy-sys = { path = "crates/verity-snappy-sys", version = "0.0.0" }
 verity-validator = { path = "crates/verity-validator", version = "0.0.0" }
 verity-metrics = { path = "crates/verity-metrics", version = "0.0.0" }
 verity-rpc = { path = "crates/verity-rpc", version = "0.0.0" }

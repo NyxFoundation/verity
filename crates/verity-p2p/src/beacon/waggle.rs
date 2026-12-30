@@ -55,7 +55,7 @@ use verity_types::beacon::ForkDigest;
 use super::service::BeaconEvent;
 use super::topic::{GossipKind, GossipTopic};
 use crate::config::max_compressed_len;
-use crate::wire::snappy::{compress_block, decompress_block};
+use crate::wire::snappy::{compress_block, decompress_waggle_block as decompress_block};
 use crate::wire::varint::{decode_varint, read_varint, write_varint};
 
 /// The protocol ID.
