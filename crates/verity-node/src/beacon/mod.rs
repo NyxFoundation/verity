@@ -70,6 +70,7 @@ use verity_p2p::beacon::{
     GOODBYE_IRRELEVANT_NETWORK, GossipKind, MAX_REQUEST_BLOCKS, MessageId, MetaData, Request,
     Response, Status, StatusChannel, VERDICT_WINDOW,
 };
+use verity_p2p::gossip::limits::MAX_PUBLISH_MESSAGES;
 use verity_p2p::multiaddr::Protocol;
 use verity_p2p::{Multiaddr, PeerId, identity::Keypair};
 use verity_types::beacon::{ExecutionAddress, ForkDigest, SignedBeaconBlock};
@@ -140,6 +141,12 @@ const TARGET_PEERS: usize = 16;
 
 /// How long a discovered peer is left alone after a dial, answered or not.
 const REDIAL_AFTER: Duration = Duration::from_secs(60);
+
+/// How many network events may wait for the peer task: the burst the chain task's queue is
+/// sized for, and beside it the most messages one gossip RPC brings. An event over this is
+/// lost for good, because gossipsub has already counted its message as seen. What the chain
+/// task then has no room for is dropped at its own queue.
+const EVENT_BUFFER: usize = chain::QUEUE + MAX_PUBLISH_MESSAGES;
 
 /// How long a payload waits for its columns to arrive by gossip before the peer that
 /// forwarded it is asked for them: they are published alongside it.
@@ -421,8 +428,7 @@ impl BeaconNode {
         ];
         let mut network = BeaconConfig::new(config.keypair, listen, fork_digest);
         network.peers = config.peers;
-        // Room for the same burst the chain task's queue is sized for.
-        network.event_buffer = 2048;
+        network.event_buffer = EVENT_BUFFER;
         // Every attestation and sync-committee subnet — what an aggregator needs to hear,
         // and at devnet scale no burden — and the subnets of the columns kept.
         let (attestation_subnets, sync_subnets) = if izar {

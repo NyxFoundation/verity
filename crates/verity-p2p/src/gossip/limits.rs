@@ -17,7 +17,7 @@ use libp2p::gossipsub::{
 /// (`Config::max_control_messages_sent`), and go-libp2p-pubsub answers with all of them in
 /// one RPC, so a lower value cuts a peer off for an answer this node asked for.
 /// `max_transmit_size` bounds the RPC as a whole.
-const MAX_PUBLISH_MESSAGES: usize = 5_000;
+pub const MAX_PUBLISH_MESSAGES: usize = 5_000;
 
 /// The most bytes of subscriptions and control messages one gossip RPC may carry; an RPC
 /// over it closes the peer's stream.
@@ -48,6 +48,10 @@ const MAX_TOPIC_LEN: usize = 128;
 /// sent at once, to 4 peers over 50 Mbit/s and 12 over 1 Gbit/s: 512 drops some, 1,024 none.
 /// On Gloas and Heze 1,024 is the votes of some 32,000 validators; with more, a peer that
 /// falls behind loses some.
+///
+/// The answer to an `IWANT` waits here too, so one brings a peer 1,024 messages at most and
+/// the rest is dropped. Raise this again with the gossipsub release after 0.50.1, whose work
+/// per peer no longer grows with the queue in the same way.
 const SEND_QUEUE_LEN: usize = 1024;
 
 /// The gossipsub behaviour of both networks.
