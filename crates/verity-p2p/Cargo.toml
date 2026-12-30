@@ -38,6 +38,7 @@ sha2.workspace = true
 snap.workspace = true
 tokio.workspace = true
 verity-types.workspace = true
+verity-p2p-sys.workspace = true
 
 [dev-dependencies]
 serde.workspace = true

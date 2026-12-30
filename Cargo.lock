@@ -6423,7 +6423,15 @@ dependencies = [
  "sha2",
  "snap",
  "tokio",
+ "verity-p2p-sys",
  "verity-types",
+]
+
+[[package]]
+name = "verity-p2p-sys"
+version = "0.0.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

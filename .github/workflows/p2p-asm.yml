@@ -1,0 +1,39 @@
+name: P2P assembly
+
+on:
+  pull_request:
+  push:
+    branches: [orb-devnet-1]
+
+permissions:
+  contents: read
+
+jobs:
+  consumer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify vendor checksums and pinned producer files
+        run: python3 scripts/check-p2p-vendor.py --upstream
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Make Lean invocations fail during the consumer build
+        run: |
+          mkdir -p "$RUNNER_TEMP/without-lean"
+          printf '#!/bin/sh\necho "Lean is not a Cargo build dependency" >&2\nexit 99\n' > "$RUNNER_TEMP/without-lean/lean"
+          cp "$RUNNER_TEMP/without-lean/lean" "$RUNNER_TEMP/without-lean/lake"
+          chmod +x "$RUNNER_TEMP/without-lean/lean" "$RUNNER_TEMP/without-lean/lake"
+          echo "$RUNNER_TEMP/without-lean" >> "$GITHUB_PATH"
+      - name: Test native FFI and streaming framing without Lean
+        run: cargo test --locked -p verity-p2p-sys -p verity-p2p --lib
+      - name: Start TCP and QUIC services and exchange requests
+        run: cargo test --locked -p verity-p2p --test two_nodes --test beacon_two_nodes
+      - name: Check the safe FFI coverage
+        run: |
+          rustup component add llvm-tools-preview
+          cargo install --locked cargo-llvm-cov --version 0.8.7
+          cargo llvm-cov --locked -p verity-p2p-sys --summary-only --fail-under-lines 80
+      - name: Build the consumer without Lean
+        run: cargo build --locked -p verity-p2p

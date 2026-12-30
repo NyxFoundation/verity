@@ -9,8 +9,7 @@ use std::io;
 
 use futures::{AsyncRead, AsyncReadExt};
 
-/// Maximum encoded length of a `u64` varint.
-pub const MAX_VARINT_LEN: usize = 10;
+pub use verity_p2p_sys::{MAX_VARINT_LEN, decode_varint};
 
 /// Appends the LEB128 encoding of `value` to `out`.
 pub fn write_varint(out: &mut Vec<u8>, mut value: u64) {
@@ -33,52 +32,16 @@ pub async fn read_varint<T>(io: &mut T) -> io::Result<u64>
 where
     T: AsyncRead + Unpin + Send,
 {
-    let mut value: u64 = 0;
+    let mut bytes = [0_u8; MAX_VARINT_LEN];
     for index in 0..MAX_VARINT_LEN {
-        let mut byte = [0u8; 1];
-        io.read_exact(&mut byte).await?;
-        let group = u64::from(byte[0] & 0x7f);
-        // The tenth byte holds bits 63.. — anything beyond bit 63 overflows a u64.
-        if index == MAX_VARINT_LEN - 1 && group > 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "varint overflows u64",
-            ));
-        }
-        value |= group << (7 * index);
-        if byte[0] & 0x80 == 0 {
-            return Ok(value);
+        io.read_exact(&mut bytes[index..=index]).await?;
+        // Rust collects exactly one prefix. Assembly performs all value decoding
+        // and rejects overflow, including a continuation bit in the tenth byte.
+        if bytes[index] & 0x80 == 0 {
+            return decode_varint(&bytes[..=index]).map(|(value, _)| value);
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "varint longer than 10 bytes",
-    ))
-}
-
-/// Decodes one varint from the front of a byte slice, returning the value and the number
-/// of bytes consumed. Same strictness as [`read_varint`].
-pub fn decode_varint(bytes: &[u8]) -> io::Result<(u64, usize)> {
-    let mut value: u64 = 0;
-    for (index, byte) in bytes.iter().enumerate().take(MAX_VARINT_LEN) {
-        let group = u64::from(byte & 0x7f);
-        if index == MAX_VARINT_LEN - 1 && group > 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "varint overflows u64",
-            ));
-        }
-        value |= group << (7 * index);
-        if byte & 0x80 == 0 {
-            return Ok((value, index + 1));
-        }
-    }
-    let kind = if bytes.len() < MAX_VARINT_LEN {
-        io::ErrorKind::UnexpectedEof
-    } else {
-        io::ErrorKind::InvalidData
-    };
-    Err(io::Error::new(kind, "truncated or over-long varint"))
+    decode_varint(&bytes).map(|(value, _)| value)
 }
 
 #[cfg(test)]
@@ -114,39 +77,77 @@ mod tests {
         let err = decode_varint(&[0x80]).expect_err("truncated");
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
+
+    #[test]
+    fn should_leave_the_payload_unread_when_an_async_prefix_terminates() {
+        futures::executor::block_on(async {
+            for value in [0, 1, 127, 128, 300, u64::MAX] {
+                let mut bytes = Vec::new();
+                write_varint(&mut bytes, value);
+                let prefix_len = bytes.len();
+                bytes.extend([0xff, 0xaa]);
+                let mut reader = futures::io::Cursor::new(bytes);
+                assert_eq!(read_varint(&mut reader).await.unwrap(), value);
+                assert_eq!(reader.position(), prefix_len as u64);
+                let mut next = [0; 2];
+                reader.read_exact(&mut next).await.unwrap();
+                assert_eq!(next, [0xff, 0xaa]);
+            }
+        });
+    }
+
+    #[test]
+    fn should_preserve_error_kinds_and_read_bounds_when_async_prefixes_are_invalid() {
+        futures::executor::block_on(async {
+            for length in 0..10 {
+                let mut reader = futures::io::Cursor::new(vec![0x80; length]);
+                assert_eq!(
+                    read_varint(&mut reader).await.unwrap_err().kind(),
+                    io::ErrorKind::UnexpectedEof
+                );
+                assert_eq!(reader.position(), length as u64);
+            }
+            for last in [2, 127, 128, 129, 255] {
+                let mut bytes = vec![0xff; 9];
+                bytes.extend([last, 0x42]);
+                let mut reader = futures::io::Cursor::new(bytes);
+                assert_eq!(
+                    read_varint(&mut reader).await.unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(reader.position(), 10);
+            }
+        });
+    }
+
+    #[test]
+    fn should_accept_nonminimal_prefixes_when_reading_from_an_async_stream() {
+        futures::executor::block_on(async {
+            for length in 2..=10 {
+                let mut bytes = vec![0x80; length - 1];
+                bytes.extend([0, 0x42]);
+                let mut reader = futures::io::Cursor::new(bytes);
+                assert_eq!(read_varint(&mut reader).await.unwrap(), 0);
+                assert_eq!(reader.position(), length as u64);
+            }
+        });
+    }
 }
 
 #[cfg(kani)]
 mod harnesses {
-    use super::{MAX_VARINT_LEN, decode_varint, write_varint};
+    use super::{MAX_VARINT_LEN, write_varint};
 
-    /// Every `u64` survives a write and a strict read, in at most ten bytes.
+    /// The Rust encoder remains bounded. Decoder correctness is now covered by
+    /// p2p-asm's `decodeVarint_spec`; Kani cannot execute the native assembly FFI.
     #[kani::proof]
     #[kani::unwind(11)]
-    fn every_value_round_trips() {
+    fn every_encoded_value_is_bounded() {
         let value: u64 = kani::any();
         let mut encoded = Vec::new();
         write_varint(&mut encoded, value);
         assert!(!encoded.is_empty());
         assert!(encoded.len() <= MAX_VARINT_LEN);
-        let (decoded, consumed) = decode_varint(&encoded).expect("a written varint reads back");
-        assert!(decoded == value);
-        assert!(consumed == encoded.len());
-    }
-
-    /// Any byte sequence either decodes inside the ten-byte cap or is refused; nothing panics.
-    // Lean overlap: wire-prefix portion of NET-2. Future Lean-adoption deletion candidate.
-    #[kani::proof]
-    #[kani::unwind(13)]
-    fn decoding_is_total_and_bounded() {
-        let len: usize = kani::any();
-        kani::assume(len <= MAX_VARINT_LEN + 1);
-        let bytes: Vec<u8> = (0..len).map(|_| kani::any()).collect();
-        if let Ok((_, consumed)) = decode_varint(&bytes) {
-            assert!(consumed >= 1);
-            assert!(consumed <= MAX_VARINT_LEN);
-            assert!(consumed <= bytes.len());
-            assert!(bytes[consumed - 1] & 0x80 == 0);
-        }
+        assert!(encoded[encoded.len() - 1] & 0x80 == 0);
     }
 }

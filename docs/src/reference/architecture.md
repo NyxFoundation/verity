@@ -1,6 +1,6 @@
 ---
 title: Verity Architecture
-last_updated: 2026-09-11
+last_updated: 2026-12-30
 tags:
   - architecture
   - verification-boundary
@@ -153,8 +153,8 @@ enforces it rather than discipline. The invariant is stated over *guarantee leve
 identities, so it survives migration: if `hash_tree_root` moves into Verified Core, `verity-types` (Runtime Shell)
 calls inward to Verified Core for it — still `Runtime Shell → Verified Core`, still legal, with the export
 set growing but nothing starting to call outward. Names follow the existing `verity-*` convention
-(`verity-crypto`, `verity-metrics`); the sole exception is the FFI bindings crate, which follows its
-upstream Lean library name per Rust's `-sys` convention.
+(`verity-crypto`, `verity-metrics`); FFI bindings use Rust's `-sys` convention and
+identify their upstream capability boundary.
 
 **Crates Verity must build itself**
 
@@ -167,10 +167,15 @@ upstream Lean library name per Rust's `-sys` convention.
   [formal-leanSpec](https://github.com/NyxFoundation/formal-leanSpec) and consumed here as a static
   library: Verity Consensus is the compiled, exported subset of that repository's Lean model — the
   intended mechanism is a dedicated export target (`VerityConsensus`) holding the `@[export]`
-  wrappers over the model. Confines all `unsafe`. Named after that export target. It is the
+  wrappers over the model. Confines consensus FFI `unsafe`. Named after that export target. It is the
   swappable backend behind the
   [capability contracts](#capability-contracts): its exported function set is exactly *whatever Verified Core
   currently hosts*, and is expected to expand or contract as the frontier moves.
+- `verity-p2p-sys` — the non-PQ p2p assembly FFI boundary. It links pinned, proven
+  Linux GNU x86-64 u64 varint assembly and exposes a checked safe Rust API.
+  Its `ffi` module confines network assembly `unsafe`; Cargo needs no Lean runtime.
+  Networking I/O and unported protocol behaviour remain in Rust, as recorded in the
+  [Orbit assembly migration](../../design/orbit-p2p-asm.md).
 - `verity-chain` — the consensus decisions themselves: the state transition, fork choice,
   justification candidacy, proposer selection, block building, the slot-clock arithmetic, and the
   `ChainView` snapshot readers answer from. Pure functions over `verity-types` shapes — nothing

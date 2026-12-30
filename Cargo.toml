@@ -11,8 +11,8 @@ repository = "https://github.com/NyxFoundation/verity"
 authors = ["Nyx Foundation"]
 
 # Lints are defined once here and inherited by every crate via `[lints] workspace = true`.
-# `unsafe_code` is denied workspace-wide; per docs/src/reference/architecture.md the only crate allowed to opt back
-# in is `verity-consensus-sys` (the FFI boundary), which will override this locally when it lands.
+# `unsafe_code` is denied workspace-wide. Assembly FFI is confined to dedicated
+# `*-sys` modules: consensus and the p2p boundary in docs/design/orbit-p2p-asm.md.
 [workspace.lints.rust]
 unsafe_code = "deny"
 # `cfg(kani)` is set by `cargo kani`, not by cargo, so it is unknown to the stable toolchain the
@@ -32,6 +32,8 @@ match_wildcard_for_single_variants = "warn"
 # Every external dependency is declared once here and inherited by members with
 # `workspace = true`, so a version appears in exactly one place in the tree.
 [workspace.dependencies]
+
+cc = "1.4.4"
 
 # --- Post-quantum signatures ---------------------------------------------------------------
 # XMSS sign / verify per validator.
@@ -274,6 +276,7 @@ verity-chain = { path = "crates/verity-chain", version = "0.0.0" }
 verity-crypto = { path = "crates/verity-crypto", version = "0.0.0" }
 verity-db = { path = "crates/verity-db", version = "0.0.0" }
 verity-p2p = { path = "crates/verity-p2p", version = "0.0.0" }
+verity-p2p-sys = { path = "crates/verity-p2p-sys", version = "0.0.0" }
 verity-validator = { path = "crates/verity-validator", version = "0.0.0" }
 verity-metrics = { path = "crates/verity-metrics", version = "0.0.0" }
 verity-rpc = { path = "crates/verity-rpc", version = "0.0.0" }

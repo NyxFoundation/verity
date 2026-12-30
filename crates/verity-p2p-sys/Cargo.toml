@@ -1,0 +1,17 @@
+[package]
+name = "verity-p2p-sys"
+description = "Safe boundary to the proven non-PQ p2p x86-64 assembly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+links = "nyx_p2p_v1"
+
+[build-dependencies]
+cc.workspace = true
+
+[lints]
+workspace = true
