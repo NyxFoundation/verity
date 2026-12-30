@@ -12,16 +12,13 @@ use futures::{AsyncRead, AsyncReadExt};
 pub use verity_p2p_sys::{MAX_VARINT_LEN, decode_varint};
 
 /// Appends the LEB128 encoding of `value` to `out`.
-pub fn write_varint(out: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
-    }
+///
+/// Returns an error without appending if the native encoder violates its contract.
+pub fn write_varint(out: &mut Vec<u8>, value: u64) -> io::Result<()> {
+    let mut bytes = [0_u8; MAX_VARINT_LEN];
+    let count = verity_p2p_sys::encode_varint(value, &mut bytes)?;
+    out.extend_from_slice(&bytes[..count]);
+    Ok(())
 }
 
 /// Reads one varint from an async stream, one byte at a time.
@@ -49,10 +46,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn should_preserve_existing_output_when_appending_an_encoded_prefix() {
+        let mut bytes = vec![0x42, 0x80];
+        write_varint(&mut bytes, u64::MAX).unwrap();
+        assert_eq!(&bytes[..2], &[0x42, 0x80]);
+        assert_eq!(decode_varint(&bytes[2..]).unwrap(), (u64::MAX, 10));
+    }
+
+    #[test]
     fn should_round_trip_boundary_values_when_encoded_and_decoded() {
         for value in [0u64, 1, 127, 128, 300, 16383, 16384, u64::MAX - 1, u64::MAX] {
             let mut buf = Vec::new();
-            write_varint(&mut buf, value);
+            write_varint(&mut buf, value).unwrap();
             let (decoded, consumed) = decode_varint(&buf).expect("round trip");
             assert_eq!(decoded, value);
             assert_eq!(consumed, buf.len());
@@ -83,7 +88,7 @@ mod tests {
         futures::executor::block_on(async {
             for value in [0, 1, 127, 128, 300, u64::MAX] {
                 let mut bytes = Vec::new();
-                write_varint(&mut bytes, value);
+                write_varint(&mut bytes, value).unwrap();
                 let prefix_len = bytes.len();
                 bytes.extend([0xff, 0xaa]);
                 let mut reader = futures::io::Cursor::new(bytes);
@@ -131,23 +136,5 @@ mod tests {
                 assert_eq!(reader.position(), length as u64);
             }
         });
-    }
-}
-
-#[cfg(kani)]
-mod harnesses {
-    use super::{MAX_VARINT_LEN, write_varint};
-
-    /// The Rust encoder remains bounded. Decoder correctness is now covered by
-    /// p2p-asm's `decodeVarint_spec`; Kani cannot execute the native assembly FFI.
-    #[kani::proof]
-    #[kani::unwind(11)]
-    fn every_encoded_value_is_bounded() {
-        let value: u64 = kani::any();
-        let mut encoded = Vec::new();
-        write_varint(&mut encoded, value);
-        assert!(!encoded.is_empty());
-        assert!(encoded.len() <= MAX_VARINT_LEN);
-        assert!(encoded[encoded.len() - 1] & 0x80 == 0);
     }
 }

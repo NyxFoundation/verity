@@ -252,7 +252,7 @@ fn check_varint(fixture: &CodecFixture) -> Result<Outcome, String> {
     let expected_len = u64_field(&fixture.output, "byteLength")? as usize;
 
     let mut encoded = Vec::new();
-    write_varint(&mut encoded, value);
+    write_varint(&mut encoded, value).unwrap();
     if encoded != expected {
         return Err(format!(
             "varint({value}) = 0x{}, want 0x{}",
@@ -324,7 +324,7 @@ fn check_message_id(fixture: &CodecFixture) -> Result<Outcome, String> {
 /// Encodes one req/resp chunk payload the way the crate's codec does.
 fn encode_chunk(payload: &[u8]) -> Result<Vec<u8>, String> {
     let mut wire = Vec::new();
-    write_varint(&mut wire, payload.len() as u64);
+    write_varint(&mut wire, payload.len() as u64).unwrap();
     wire.extend_from_slice(&compress_framed(payload).map_err(|e| e.to_string())?);
     Ok(wire)
 }

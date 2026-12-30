@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "crates/verity-p2p-sys/vendor"
 PATHS = {
     "nyx_p2p_v1_decode_varint.s": "asm/x86-64/generated/nyx_p2p_v1_decode_varint.s",
+    "nyx_p2p_v1_encode_varint.s": "asm/x86-64/generated/nyx_p2p_v1_encode_varint.s",
     "nyx_p2p.h": "include/nyx_p2p.h",
 }
 

@@ -15,4 +15,14 @@ typedef struct { uint64_t x[32]; } nyx_p2p_context_v1;
 
 uint64_t nyx_p2p_v1_decode_varint(nyx_p2p_context_v1 *context);
 
+/* Input: x[10] is any u64; x[11] points to ten mapped, writable,
+ * nonwrapping bytes, disjoint from context, return address and code.
+ * Output: x[10] = 0; x[11] = encoded length (1..10); x[12] = 0.
+ * The shortest LEB128 representation is written at the original x[11].
+ * The remaining output bytes and every other context word are preserved.
+ * Returns zero; no input value can fail. Pointer validity and the fixed
+ * ten-byte capacity are caller preconditions, not runtime checks.
+ */
+uint64_t nyx_p2p_v1_encode_varint(nyx_p2p_context_v1 *context);
+
 #endif

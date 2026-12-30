@@ -107,7 +107,7 @@ impl request_response::Codec for Codec {
 /// Encodes one chunk payload: varint of the uncompressed length, then the framed bytes.
 pub(crate) fn encode_chunk_payload(payload: &[u8]) -> io::Result<Vec<u8>> {
     let mut wire = Vec::new();
-    write_varint(&mut wire, payload.len() as u64);
+    write_varint(&mut wire, payload.len() as u64)?;
     wire.extend_from_slice(&compress_framed(payload)?);
     Ok(wire)
 }
@@ -414,7 +414,7 @@ mod tests {
             // A Status request claiming 81 bytes: over the 80-byte cap, refused before
             // any frame is read.
             let mut wire = Vec::new();
-            write_varint(&mut wire, 81);
+            write_varint(&mut wire, 81).unwrap();
             let mut wire = Cursor::new(wire);
             let err = Codec
                 .read_request(&Protocol::Status, &mut wire)

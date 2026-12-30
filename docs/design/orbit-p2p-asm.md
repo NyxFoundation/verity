@@ -62,7 +62,7 @@ Beacon's Ping is an Ethereum req/resp protocol. Neither composed behaviour
 instantiates libp2p's `/ipfs/ping/1.0.0` behaviour. The latter exists in
 quic-asm and is not a replacement for beacon Ping. There are no active
 Kademlia, mDNS, relay or WOOF/Waggle behaviours in these entry points.
-The branch has no p2p-asm Cargo dependency or vendored p2p assembly.
+The inspected base has no p2p-asm Cargo dependency or vendored p2p assembly.
 
 ## Existing family assets and proof limits
 
@@ -153,8 +153,8 @@ consensus-spec vector archives to CI. Report baseline failures separately.
 
 The first consumer target is Linux GNU x86-64, the platform supported by
 the proven producer machinery. Other targets must fail explicitly while
-their implementations remain absent. Rust runtime, framing reads, varint
-encoding, Snappy, SSZ, libp2p/discv5, crypto, sync and consensus remain Rust.
+their implementations remain absent. After the encoder unit, Rust runtime,
+framing reads, Snappy, SSZ, libp2p/discv5, crypto, sync and consensus remain Rust.
 The PR must not describe these remaining components as verified assembly.
 
 ## First implementation and evidence
@@ -177,8 +177,8 @@ The shared async reader now collects at most ten bytes and invokes this
 decoder. The slice decoder is re-exported from the FFI crate, with no Rust
 production decoder left. The old decoder survives only as a differential
 test oracle. Kani's decoder harnesses are replaced by the producer's total
-machine theorem; the Rust encoder retains a Kani bound/termination-byte
-harness. Kani and Miri cannot execute native assembly, and no alternate
+machine theorem; at that first stage the Rust encoder retained a Kani
+bound/termination-byte harness. Kani and Miri cannot execute native assembly, and no alternate
 implementation is supplied to make those tools appear to cover the FFI.
 
 Local evidence at the initial producer/consumer implementation:
@@ -206,3 +206,79 @@ on the PRs; local results alone do not establish remote CI success.
 Pi `implementation_done` is not exposed in this session, so no panel reviewer
 started. The initial diff has no independent panel approval. This limitation
 and any later review findings must be reported separately from test success.
+
+## Second implementation: u64 varint encoding
+
+The owner selected integer writing, then frame length/CRC, then Snappy.
+The encoder producer is [p2p-asm PR #18](https://github.com/NyxFoundation/p2p-asm/pull/18),
+commit `377ebb03a302ef91289a1075ccac13d18e0af80b`, stacked on #17.
+The consumer stacks on Verity #99 and vendors both leaves and the header
+from that exact commit. Goldilocks-asm remains the only architecture reference.
+`nyx_p2p_v1_encode_varint` accepts any u64 in context word 10 and a ten-byte
+writable output pointer in word 11. It returns status zero, count 1–10 and
+reserved zero in words 10–12; other context words and the unused output tail
+are preserved. The ABI is documented in the producer encoder contract.
+
+`verity_p2p_sys::encode_varint` takes an exclusive fixed-size output array.
+It checks status, count and encoding shape before returning the length.
+`wire::write_varint` appends that prefix and propagates contract errors
+through the existing request/response `io::Result` path. It computes no
+varint digits in production. Allocation, async I/O and payload limits stay
+in Rust. The original Rust encoder survives only under `#[cfg(test)]`,
+providing an independent differential oracle for all u16 values, every u64
+bit boundary and 40,000 seeded random u64 values. Tests also cross-check the
+native decoder and unchanged output tail. There is no runtime fallback.
+
+The former `every_encoded_value_is_bounded` Kani harness is removed because
+its production implementation is now native assembly. It is replaced by
+the producer's total `Encode.encodeVarint_spec`, `encode_total`,
+`encode_minimal` and `encode_value` proofs. This covers all u64 values,
+exact bytes and length, termination, shortest encoding and value recovery,
+with separate machine memory/SysV obligations. No symbolic Rust substitute
+is used to imply that Kani checked native code. Remaining Kani harnesses
+cover only their existing Rust implementations; no exclusions or thresholds
+were changed.
+
+The producer audits 556 declarations against only Lean's three standard
+axioms and rejects all 16 negative controls. GCC and Clang each pass
+103,725 encoder differential cases and 392 guard-page cases, including
+ABI/context/tail checks; five intentionally corrupted encoders are rejected.
+The decoder regression and `lake test` also pass. Consumer CI verifies
+the pinned upstream bytes, builds with deliberately failing Lean executables
+on PATH, runs FFI/codec tests and live TCP/QUIC services, and retains the
+80% FFI line coverage gate. No consensus-spec vectors are added.
+
+Local consumer validation passes 56 p2p unit tests, seven FFI tests and six
+live TCP/QUIC tests. FFI coverage is 100% of 66 lines and 98 regions;
+formatting, Clippy for all targets/features in both changed crates, and
+changed-file pre-commit checks pass. The previously established workspace
+coverage/dependency-audit baseline failures remain separate from these checks.
+
+## Boundaries for the next frame and Snappy units
+
+The current `wire/snappy.rs` reads a one-byte frame type and a three-byte
+little-endian length. Data frames carry a four-byte masked CRC-32C over
+the **uncompressed** block. `snap` 1.1.2 owns CRC calculation/verification
+inside its private framing implementation; it exposes no checksum hook.
+Consequently, replacing CRC requires a Rust framing adapter around its raw
+block API, not merely calling a new checksum beside `FrameDecoder`.
+
+The recommended next proof boundary is pure u24 length reading/writing and
+masked CRC-32C leaves, with exact reads/writes, totality and memory/SysV
+refinement at the encoder's level. Rust would retain frame iteration,
+allocation, stream identifiers, type classification, compressed/output caps
+and exact stopping before the next req/resp chunk. The adapter must preserve
+skippable chunks, CRC errors, empty streams and the 65,536-byte data-block
+limit. This unit needs an explicit adapter acceptance contract; a checksum
+leaf alone does not prove the framing state machine.
+
+The pinned codec-asm RV64 Snappy encoder emits one literal, while its decoder
+handles literals and all copy forms, including overlapping copies. Its native
+comparison tests are not a machine refinement proof. Before replacing raw
+Snappy, choose the assurance scope explicitly: total decoder refinement must
+cover malformed blocks, offsets/overlap, lengths, capacities, errors and exact
+output; porting and differential tests alone cannot be called verified assembly.
+The literal-only encoder also changes compression ratio and output bytes
+relative to `snap`; recommend keeping compression in Rust until its performance
+and interoperability contract is agreed. No frame or Snappy code changes are
+included in the encoder unit.
