@@ -15,7 +15,10 @@ tags:
 This port starts directly from pq-devnet-5 commit
 `abdf7597eac67712b98f88bcd137b9b5def43d9b`. It does not import WOOF PRs
 #95, #96, #101 or #102 and does not update libp2p (still 0.56.0), cryptographic
-dependencies or the Rust toolchain (still 1.97.1).
+dependencies or the Rust toolchain version (still 1.97.1). The pinned toolchain
+now requests its `llvm-tools` component: the existing leanVM dependency needs
+`llvm-objcopy` even in workspace clippy, and a fresh CI runner otherwise fails
+before checking this integration. No dependency or native artifact changes.
 
 All 23 files under `crates/verity-snappy-sys` are byte-identical to Verity #104
 at `08a19489aa26fc34ca6e947e07c7dac1e37f43c2`, including tests, examples, the
