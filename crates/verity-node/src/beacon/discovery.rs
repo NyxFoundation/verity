@@ -14,8 +14,8 @@
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 
-use discv5::enr::{CombinedKey, EnrPublicKey as _, NodeId};
 use discv5::{ConfigBuilder, Discv5, ListenConfig};
+use enr::{CombinedKey, EnrPublicKey as _, NodeId};
 use verity_p2p::{Multiaddr, PeerId, identity};
 use verity_types::beacon::ForkDigest;
 
@@ -184,7 +184,7 @@ mod tests {
             .ip4(Ipv4Addr::new(10, 0, 0, 7))
             .tcp4(9000)
             .add_value("eth2", &eth2)
-            .build(&discv5::enr::CombinedKey::generate_secp256k1())
+            .build(&enr::CombinedKey::generate_secp256k1())
             .expect("a record");
         let (peer, dial) = dialable(&tcp_only, DIGEST).expect("dialable");
         assert_eq!(

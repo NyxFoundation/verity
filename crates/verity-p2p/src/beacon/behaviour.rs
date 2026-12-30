@@ -9,6 +9,7 @@ use super::codec::Codec;
 use super::messages::Protocol;
 use crate::config::{MAX_PAYLOAD_SIZE, RESP_TIMEOUT, max_compressed_len};
 use crate::gossip::message_id::compute_message_id;
+use crate::gossip::{MAX_CONTROL_MESSAGE_SIZE, MAX_PUBLISH_MESSAGES, anonymous_behaviour};
 
 /// Identify protocol-version string, as the beacon clients send it.
 const IDENTIFY_PROTOCOL_VERSION: &str = "eth2/1.0.0";
@@ -107,8 +108,9 @@ fn build_gossipsub() -> Result<gossipsub::Behaviour, &'static str> {
         .validate_messages()
         .message_id_fn(|message| compute_message_id(message.topic.as_str(), &message.data))
         .max_transmit_size(max_compressed_len(MAX_PAYLOAD_SIZE))
-        .max_messages_per_rpc(Some(500))
+        .max_publish_messages(MAX_PUBLISH_MESSAGES)
+        .max_control_message_size(MAX_CONTROL_MESSAGE_SIZE)
         .build()
         .map_err(|_| "invalid gossipsub configuration")?;
-    gossipsub::Behaviour::new(gossipsub::MessageAuthenticity::Anonymous, config)
+    anonymous_behaviour(config)
 }

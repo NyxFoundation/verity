@@ -117,7 +117,7 @@ impl EngineClient {
                 reason: "the JWT secret is not 32 bytes of hex".to_string(),
             })?;
         // reqwest is built without a TLS provider (see `sync::checkpoint`); `ring` is the one
-        // the process uses, and an install that already happened is success.
+        // the HTTP clients use, and an install that already happened is success.
         let _ = rustls::crypto::ring::default_provider().install_default();
         Ok(Self {
             url,
