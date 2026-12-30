@@ -1,6 +1,6 @@
 ---
 title: Orbit p2p assembly migration
-last_updated: 2026-12-30
+last_updated: 2026-12-31
 tags:
   - networking
   - assembly
@@ -38,7 +38,10 @@ PRs [p2p-asm #15](https://github.com/NyxFoundation/p2p-asm/pull/15),
 The p2p-asm implementation PR stacks on `feat/woof-topic-subscription-x64`;
 the Verity PR targets `orb-devnet-1`. Neither shared branch is pushed or merged.
 PR #97 separately upgrades libp2p 0.56 to 0.57 and discovery dependencies;
-the first leaf does not vendor or fork libp2p, so it does not need that migration.
+the first leaf does not vendor or fork libp2p. After #97 merged, this consumer
+branch incorporated `orb-devnet-1@334d2cec` (libp2p 0.57, discv5 0.12 and ENR
+0.14) and repeats dependency, native and live TCP/QUIC validation. The original
+inspection and initial evidence below are retained as historical baselines.
 
 ## What Verity actually executes
 
@@ -197,10 +200,12 @@ Local evidence at the initial producer/consumer implementation:
 | Formatting / Clippy | Changed crates, all targets/features, and changed-file pre-commit checks pass |
 | Dependency audit | Head and a pristine archive of `ea4a3b72` both produce the same 10 advisory and four yanked-package errors; bans/licenses/sources pass |
 
-The dependency lock diff only adds the FFI crate and its edge to the already
-locked `cc`; it changes no registry versions or pinned Git revisions.
-The independent libp2p/discovery migration in PR #97 owns the broader dependency
-updates. No advisory exclusions or coverage policies are changed here.
+The initial leaf's dependency lock diff added only the FFI crate and its edge
+to the already locked `cc`. The subsequent base merge includes the dependency
+updates from #97; the consumer adds no further dependency-version changes.
+No advisory exclusions or coverage policies are changed here. The initial
+dependency failures in the table above are historical; current results are
+recorded against the updated head on the PR.
 GitHub CI repeats the producer proof/native checks and consumer vendor,
 Lean-free build, FFI coverage and live network tests. CI results are recorded
 on the PRs; local results alone do not establish remote CI success.

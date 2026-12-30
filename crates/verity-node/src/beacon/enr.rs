@@ -12,7 +12,7 @@
 
 use std::net::Ipv4Addr;
 
-use discv5::enr::CombinedKey;
+use enr::CombinedKey;
 use verity_p2p::identity::Keypair;
 use verity_types::beacon::ForkDigest;
 
