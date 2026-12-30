@@ -19,7 +19,7 @@ The producer is [p2p-asm PR 20](https://github.com/NyxFoundation/p2p-asm/pull/20
 stacked on [PR 19](https://github.com/NyxFoundation/p2p-asm/pull/19),
 [PR 16](https://github.com/NyxFoundation/p2p-asm/pull/16) and
 [PR 15](https://github.com/NyxFoundation/p2p-asm/pull/15), provisional
-commit `14bc019d023d48b19e7824e2ac72acd790e4610f`. The consumer remains draft
+commit `63d3f627c6cef5ed7e2fdade7a6c064cb835fa61`. The consumer remains draft
 until the approved producer merge and final pin are complete.
 `crates/verity-consensus-sys/vendor/UPSTREAM.json` records the exact source paths
 and SHA-256 digests of all five assemblies, the ABI header and the producer
@@ -111,7 +111,7 @@ Silver's boundary-input behavior has not been measured.
 
 `ObjectPieces::encode` and `ObjectPieces::decode` now call the assembled codecs
 through `ObjectPiecesRef`, whose fields borrow opaque input bytes. The
-[fixed producer contract](https://github.com/NyxFoundation/p2p-asm/blob/14bc019d023d48b19e7824e2ac72acd790e4610f/docs/object-pieces-x64-contract.md)
+[fixed producer contract](https://github.com/NyxFoundation/p2p-asm/blob/63d3f627c6cef5ed7e2fdade7a6c064cb835fa61/docs/object-pieces-x64-contract.md)
 uses required LEN field 2 and optional LEN fields 3 and 4. The complete body is
 validated before the last top-level occurrence of each field is returned.
 Required-empty is valid, and absent optional values differ from present-empty.
@@ -192,9 +192,18 @@ successes and 28 inaccessible-memory rejections; official Go agrees on 6,957
 cases and four mutated encoders are rejected. All five entry points pin full
 expected types for total correctness, end-to-end and context-preservation
 theorems. Thirty deletion/weakening/vacuity controls fail and ten unchanged
-controls pass. The aggregate audit covers 4,398 declarations and checks that
-all 211 local x86-64/Waggle/WOOF Lean source modules are actually imported;
+controls pass. The aggregate audit covers 4,542 declarations and checks that
+all 216 local x86-64/Waggle/WOOF Lean source modules are actually imported;
 an orphan-source fixture and 44 injected axiom/proof-hole controls fail.
+Each entry also proves a concrete caller precondition and applies its actual
+`end_to_end` theorem. Replacing either decoder's data-frame definition with
+`False` still passes the unchanged type checks but fails these concrete examples.
+The aggregate audit is a test module, so importing the public library no longer
+imports a test executable's `main`. The producer derives expected `.s` membership
+from its emitter registry and rejects an extra assembly with a matching checksum.
+The contract also records the independent review's two upb differences: long
+nonminimal tag/LEN encodings and overflowing tenth-byte VARINT payloads.
+Official Go comparisons remain the automated third-party CI oracle.
 
 The Lean kernel, pinned Kraken instruction semantics and layout assumptions,
 printer, assembler, linker, hardware, and Rust FFI implementation remain trusted
@@ -211,6 +220,8 @@ python3 scripts/check-woof-vendor.py --upstream
 python3 scripts/check-woof-vendor.py --ancestry
 cargo test --locked -p verity-consensus-sys
 cargo test --locked -p verity-p2p --lib
+cargo test --locked -p verity-p2p --test waggle_subscription_wire
+cargo test --locked -p verity-p2p --test waggle_object_wire
 cargo test --locked -p verity-chain -p verity-node beacon::woof --lib
 cargo test --locked -p verity-node --test woof_asm_network
 cargo build --locked -p verity-node
@@ -236,6 +247,13 @@ assembly codecs on that path. Additional tests verify all optional presence
 combinations, raw/complete/compressed size bounds, overwritten invalid Snappy,
 malformed suffixes and continued stream reception after valid unknown fields. Signatures in this transport
 fixture are placeholders; it does not claim cross-client or cryptographic validation.
+A separate raw TCP peer injects thirteen independently constructed ObjectPieces
+bodies. Valid unknown wire types, overwritten malformed Snappy, empty optionals,
+incompressible maximum pieces and depth 100 deliver the exact expected fields
+and the following good frame. Missing object, malformed suffixes, overflowing
+LEN, depth 101, empty raw Snappy and oversized decompression declarations deliver
+nothing and close the stream. This exercises the real TCP/Noise/Yamux receive
+path; it does not add a production receive deadline or resource-budget policy.
 The existing workspace workflow also builds, lints, and measures coverage.
 
 The existing two dependency advisories and baseline workspace coverage deficit

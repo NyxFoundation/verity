@@ -44,6 +44,8 @@ jobs:
         run: cargo test --locked -p verity-p2p --lib
       - name: Compare raw TCP subscription frames with fixed wire bytes
         run: cargo test --locked -p verity-p2p --test waggle_subscription_wire
+      - name: Reject hostile ObjectPieces and continue valid frames over raw TCP
+        run: cargo test --locked -p verity-p2p --test waggle_object_wire
       - name: Exercise asm-backed proof chunks through WOOF delivery
         run: cargo test --locked -p verity-chain -p verity-node beacon::woof --lib
       - name: Start two TCP services with all five asm entry points
