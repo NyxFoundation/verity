@@ -229,7 +229,7 @@ the pin, or a new pin must receive producer validation before publication.
 
 The owner selected integer writing, then frame length/CRC, then Snappy.
 The encoder producer is [p2p-asm PR #18](https://github.com/NyxFoundation/p2p-asm/pull/18),
-commit `7a04edce78d5d5262787f4becae1cc12081f710d`, stacked on #17.
+commit `348a46ccd65e8f9c8113d1f89df7f54d0b882027`, stacked on #17.
 The [consumer PR #100](https://github.com/NyxFoundation/verity/pull/100)
 stacks on Verity #99 and vendors both leaves and the header
 from that exact commit. Goldilocks-asm remains the only architecture reference.
@@ -269,14 +269,18 @@ The inventory is 50 harnesses across eight crates. No exclusions or thresholds
 were changed. Both #99 and #100 are draft pending producer ancestry and the
 required producer/consumer merge order.
 
-The producer audits 614 declarations against only Lean's three standard
-axioms and rejects all 22 negative controls. The audit independently states
+The producer audits 637 declarations against only Lean's three standard
+axioms and rejects all 24 audit/kernel negative controls. The audit independently states
 the complete decoder and encoder machine theorem types and rejects deleted
 or weakened contracts. It applies both final theorems to concrete nonempty
 calls with constructed memory, register and layout states; negative controls
 recompile those witnesses against emptied call/frame predicates. The expected
-assembly inventory comes from the shared emitter entrypoint registry, with
-missing/extra artifact controls. This audit-only pin update leaves both assembly files
+assembly inventory comes from the shared emitter entrypoint registry, which
+equals the list of independently typed certificates for those exact Programs.
+Unproved entries, unregistered assembly sources and a false theorem inserted
+with kernel checking disabled are rejected. Lean's `leanchecker` replays the
+complete built non-PQ graph, imported codec helpers and audit applications.
+This audit-only pin update leaves both assembly files
 and the public header byte-for-byte unchanged. GCC and Clang each pass
 103,725 encoder differential cases and 392 guard-page cases, including
 ABI/context/tail checks; five intentionally corrupted encoders are rejected.
@@ -285,11 +289,15 @@ the pinned upstream bytes, builds with deliberately failing Lean executables
 on PATH, runs FFI/codec tests and live TCP/QUIC services, and retains the
 80% FFI line coverage gate. No consensus-spec vectors are added.
 
-Local consumer validation passes 56 p2p unit tests, seven FFI tests and six
-live TCP/QUIC tests. FFI coverage is 100% of 66 lines and 98 regions;
+After merging `orb-devnet-1` at `334d2cec` (libp2p 0.57), local consumer
+validation passes 62 p2p unit tests, seven FFI tests and ten live TCP/QUIC
+service and gossipsub-limit tests. FFI coverage is 100% of 66 lines and 98 regions;
 formatting, Clippy for all targets/features in both changed crates, and
 changed-file pre-commit checks pass. The previously established workspace
-coverage/dependency-audit baseline failures remain separate from these checks.
+coverage failure remains separate from these checks (64.21% against the
+unchanged 80% gate at consumer commit `820a224`). Dependency audit now passes
+with the updated base. Producer ancestry remains intentionally red while the
+producer stack is unmerged.
 
 ## Boundaries for the next frame and Snappy units
 
