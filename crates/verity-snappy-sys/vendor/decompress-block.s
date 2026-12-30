@@ -105,32 +105,32 @@ subq %rsi, %rax
 cmpq %r11, %rax
 jb .Lsnappy_block_malformed
 subq %r11, %r10
-.Lsnappy_block_literal64:
-cmpq $64, %r11
+.Lsnappy_block_literal128:
+cmpq $128, %r11
 jb .Lsnappy_block_literal8
-movq (%rsi), %rax
-movq %rax, (%r8)
-movq 8(%rsi), %rax
-movq %rax, 8(%r8)
-movq 16(%rsi), %rax
-movq %rax, 16(%r8)
-movq 24(%rsi), %rax
-movq %rax, 24(%r8)
-movq 32(%rsi), %rax
-movq %rax, 32(%r8)
-movq 40(%rsi), %rax
-movq %rax, 40(%r8)
-movq 48(%rsi), %rax
-movq %rax, 48(%r8)
-movq 56(%rsi), %rax
-movq %rax, 56(%r8)
-addq $64, %rsi
-addq $64, %r8
-subq $64, %r11
-jmp .Lsnappy_block_literal64
+movdqu (%rsi), %xmm0
+movdqu %xmm0, (%r8)
+movdqu 16(%rsi), %xmm0
+movdqu %xmm0, 16(%r8)
+movdqu 32(%rsi), %xmm0
+movdqu %xmm0, 32(%r8)
+movdqu 48(%rsi), %xmm0
+movdqu %xmm0, 48(%r8)
+movdqu 64(%rsi), %xmm0
+movdqu %xmm0, 64(%r8)
+movdqu 80(%rsi), %xmm0
+movdqu %xmm0, 80(%r8)
+movdqu 96(%rsi), %xmm0
+movdqu %xmm0, 96(%r8)
+movdqu 112(%rsi), %xmm0
+movdqu %xmm0, 112(%r8)
+addq $128, %rsi
+addq $128, %r8
+subq $128, %r11
+jmp .Lsnappy_block_literal128
 .Lsnappy_block_literal8:
-cmpq $8, %r11
-jb .Lsnappy_block_literal_tail
+cmpq $16, %r11
+jb .Lsnappy_block_literal_finish
 movq (%rsi), %rax
 movq %rax, (%r8)
 addq $8, %rsi
@@ -240,8 +240,8 @@ addq %rax, %rcx
 cmpq $8, %rcx
 jb .Lsnappy_block_copy_period
 .Lsnappy_block_copy8:
-cmpq $8, %r11
-jb .Lsnappy_block_copy_tail
+cmpq $16, %r11
+jb .Lsnappy_block_copy_finish
 movq %r8, %rax
 subq %rcx, %rax
 movq (%rax), %rax
@@ -303,5 +303,99 @@ movq $0, %r10
 movq $0, %r11
 movq $2, %rax
 jmp .Lsnappy_length_return
+.Lsnappy_block_literal_finish:
+cmpq $8, %r11
+jb .Lsnappy_block_literal_finish4
+movq (%rsi), %rax
+movq %rax, (%r8)
+addq %r11, %rsi
+addq %r11, %r8
+movq -8(%rsi), %rax
+movq %rax, -8(%r8)
+movq $0, %r11
+jmp .Lsnappy_block_loop
+.Lsnappy_block_literal_finish4:
+cmpq $4, %r11
+jb .Lsnappy_block_literal_finish2
+movl (%rsi), %eax
+movl %eax, (%r8)
+addq %r11, %rsi
+addq %r11, %r8
+movl -4(%rsi), %eax
+movl %eax, -4(%r8)
+movq $0, %r11
+jmp .Lsnappy_block_loop
+.Lsnappy_block_copy_finish:
+cmpq $8, %r11
+jb .Lsnappy_block_copy_finish4
+movq %r8, %rax
+subq %rcx, %rax
+movq (%rax), %rax
+movq %rax, (%r8)
+addq %r11, %r8
+movq %r8, %rax
+subq %rcx, %rax
+movq -8(%rax), %rax
+movq %rax, -8(%r8)
+movq $0, %r11
+jmp .Lsnappy_block_loop
+.Lsnappy_block_copy_finish4:
+cmpq $4, %r11
+jb .Lsnappy_block_copy_finish2
+movq %r8, %rax
+subq %rcx, %rax
+movl (%rax), %eax
+movl %eax, (%r8)
+addq %r11, %r8
+movq %r8, %rax
+subq %rcx, %rax
+movl -4(%rax), %eax
+movl %eax, -4(%r8)
+movq $0, %r11
+jmp .Lsnappy_block_loop
+.Lsnappy_block_literal_finish2:
+cmpq $2, %r11
+jb .Lsnappy_block_literal_one
+movzwq (%rsi), %rax
+movw %ax, (%r8)
+addq %r11, %rsi
+addq %r11, %r8
+movzwq -2(%rsi), %rax
+movw %ax, -2(%r8)
+movq $0, %r11
+jmp .Lsnappy_block_loop
+.Lsnappy_block_copy_finish2:
+cmpq $2, %r11
+jb .Lsnappy_block_copy_one
+movq %r8, %rax
+subq %rcx, %rax
+movzwq (%rax), %rax
+movw %ax, (%r8)
+addq %r11, %r8
+movq %r8, %rax
+subq %rcx, %rax
+movzwq -2(%rax), %rax
+movw %ax, -2(%r8)
+movq $0, %r11
+jmp .Lsnappy_block_loop
+.Lsnappy_block_literal_one:
+cmpq $0, %r11
+je .Lsnappy_block_loop
+movzbq (%rsi), %rax
+movb %al, (%r8)
+incq %rsi
+incq %r8
+movq $0, %r11
+jmp .Lsnappy_block_loop
+.Lsnappy_block_copy_one:
+cmpq $0, %r11
+je .Lsnappy_block_loop
+movq %r8, %rax
+subq %rcx, %rax
+movzbq (%rax), %rax
+movb %al, (%r8)
+incq %r8
+movq $0, %r11
+jmp .Lsnappy_block_loop
 .size nyx_snappy_v1_decompress_block, .-nyx_snappy_v1_decompress_block
 .section .note.GNU-stack,"",@progbits

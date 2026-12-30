@@ -1,5 +1,8 @@
 //! Benchmark the public response codec and both gossip receive decodes, unchanged
 //! when compiled against the pinned old and new service implementations.
+#[path = "../../../scripts/fixtures/snappy_corpus.rs"]
+mod corpus;
+
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -8,23 +11,6 @@ use libp2p::request_response::Codec as _;
 use verity_p2p::gossip::message_id::compute_message_id;
 use verity_p2p::wire::{snappy, varint};
 use verity_p2p::{Protocol, Response};
-
-fn payload(size: usize, class: &str) -> Vec<u8> {
-    let mut state = 0x123456789abcdef_u64;
-    let text = b"Snappy network payload with repeated fields and varying records. ";
-    (0..size)
-        .map(|i| match class {
-            "text" => text[i % text.len()],
-            "repeat7" => b"1234567"[i % 7],
-            _ => {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state as u8
-            }
-        })
-        .collect()
-}
 
 fn wire(data: &[u8], gossip: bool) -> Vec<u8> {
     if gossip {
@@ -57,36 +43,39 @@ fn receive(wire: &[u8], size: usize, gossip: bool) -> Vec<u8> {
     blocks.pop().unwrap()
 }
 
-fn measure(data: &[u8], class: &str, gossip: bool) {
-    let wire = wire(data, gossip);
-    assert_eq!(receive(&wire, data.len(), gossip), data);
-    let calls = (1024 * 1024 / data.len().max(1)).clamp(1, 100);
+fn measure(case: &corpus::Case, gossip: bool) {
+    let size = case.blocks[0].len();
+    let wires: Vec<_> = case.blocks.iter().map(|data| wire(data, gossip)).collect();
+    for (wire, data) in wires.iter().zip(&case.blocks) {
+        assert_eq!(receive(wire, size, gossip), *data);
+    }
+    let calls = (1024 * 1024 / size.max(1)).clamp(1, 100);
     let mut samples = Vec::new();
     for trial in 0..408 {
         let start = Instant::now();
-        for _ in 0..calls {
-            black_box(receive(black_box(&wire), data.len(), gossip));
+        for call in 0..calls {
+            let wire = &wires[(trial * calls + call) % wires.len()];
+            black_box(receive(black_box(wire), size, gossip));
         }
         if trial >= 8 {
             samples.push(start.elapsed().as_secs_f64() / calls as f64);
         }
     }
-    samples.sort_by(f64::total_cmp);
+    let mut sorted = samples.clone();
+    sorted.sort_by(f64::total_cmp);
     println!(
-        "{{\"class\":\"{class}\",\"size\":{},\"gossip\":{gossip},\"min_ns\":{},\"median_ns\":{}}}",
-        data.len(),
-        samples[0] * 1e9,
-        samples[200] * 1e9
+        "{{\"class\":\"{}\",\"size\":{size},\"gossip\":{gossip},\"blocks\":{},\"calls\":{calls},\"min_ns\":{},\"median_ns\":{},\"seconds\":{samples:?}}}",
+        case.name,
+        wires.len(),
+        sorted[0] * 1e9,
+        sorted[200] * 1e9
     );
 }
 
 fn main() {
-    for size in [80, 65536, 2 * 1024 * 1024] {
-        for class in ["random", "text", "repeat7"] {
-            let data = payload(size, class);
-            for gossip in [false, true] {
-                measure(&data, class, gossip);
-            }
+    for case in corpus::cases() {
+        for gossip in [false, true] {
+            measure(&case, gossip);
         }
     }
 }

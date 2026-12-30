@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/NyxFoundation/snappy-asm",
-  "commit": "dcfb3271584471448f012afba24244064af65b55",
+  "commit": "f6c139ab86eab559cd367b1e1ea2e1f575f23356",
   "target": "x86_64-unknown-linux-gnu",
   "artifacts": {
     "read-u24.s": {
@@ -21,7 +21,7 @@
     },
     "decompress-block.s": {
       "path": "asm/x86-64/generated/decompress-block.s",
-      "sha256": "fa1d24be77055eb58196b240caa1b8949e7e9925a5be8d68ef887c2bb177293b"
+      "sha256": "73304bfc43b3b3de30ed9a9dc2610e36624a762553a8b12277249f080887ad27"
     },
     "nyx_snappy.h": {
       "path": "include/nyx_snappy.h",

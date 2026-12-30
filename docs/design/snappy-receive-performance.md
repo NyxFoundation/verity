@@ -18,6 +18,8 @@ CPU-independent slicing table. This comparison retains the real old path,
 including its hardware dispatch; it is not the producer's software-only CRC gate.
 
 ```sh
+export SNAPPY_CORPUS_DIR=/tmp/verity-snappy-receive-corpus
+python3 scripts/check-snappy-corpus.py "$SNAPPY_CORPUS_DIR"
 python3 scripts/check-snappy-interop.py --benchmark
 cargo run --locked --release -p verity-snappy-sys --example receive_bench
 SNAPPY_FUZZ_CASES=500000 cargo test --locked --release -p verity-snappy-sys --test differential -- --nocapture
@@ -38,7 +40,20 @@ followed by the payload decode, as the service does. Networking scheduling and
 application consensus work are outside these timed sections; live exchanges above
 exercise the transport separately. The two binaries each take 400 samples after
 eight warmups; the second round reverses the binary order. Each sample batches
-up to 1 MiB/100 calls, with at least one call. Minima and medians are logged.
+up to 1 MiB/100 calls, with at least one call. Minima, medians and every raw
+sample are logged. Each class visits 64 different inputs sequentially, including
+across sample boundaries, with a full-pool uniqueness assertion. Compression is
+outside timing; every decoded payload is checked before timing.
+
+The shared std-only fixture is `scripts/fixtures/snappy_corpus.rs`. Google
+Snappy's Alice text and URL list are fetched at commit
+`946606459314e55d029c85f9a8c46f8809467f0f` and checked against fixed SHA-256
+values, then sampled at 4 KiB and 64 KiB. Synthetic inputs add signature-heavy
+SSZ-shaped 64 KiB/2 MiB signed blocks, 256-byte votes, 46 KiB columns, varied
+incompressible sizes and period-7 repetitions. Opaque signature/root bytes and
+field/padding patterns are generated locally; these are not captured traffic,
+consensus-spec vectors or valid signed consensus objects. The helper is a
+repository benchmark fixture; the production crate has no dependency on it.
 
 The isolated adapter benchmark keeps both readers in one executable and alternates
 old/new calls in each of 400 pairs after eight warmups, then reverses their order.
@@ -48,48 +63,65 @@ benchmarks with distinct code generation; their ratios must not be interchanged.
 
 ## Public receive path
 
+These measurements use snappy-asm `f6c139ab86eab559cd367b1e1ea2e1f575f23356`.
 Ratios are new throughput divided by old throughput (old latency / new latency),
-reported as first/second round. Larger is faster. Payload generation is fixed in
-`snappy_receive.rs`; random bytes use a deterministic test generator.
+reported as first/second round using minima. Larger is faster.
 
 | Bytes | Class | Req/resp ratio | Gossip ratio |
 | --- | --- | --- | --- |
-| 80 | random | 9.116/9.284 | 1.013/1.000 |
-| 80 | text | 9.086/9.134 | 1.008/1.001 |
-| 80 | repeat7 | 7.925/7.956 | 1.002/0.965 |
-| 65,536 | random | 1.933/1.853 | 0.990/0.967 |
-| 65,536 | text | 1.887/1.928 | 1.010/1.014 |
-| 65,536 | repeat7 | 1.217/1.245 | 0.846/0.841 |
-| 2,097,152 | random | 2.768/2.719 | 0.942/0.950 |
-| 2,097,152 | text | 0.586/0.580 | 1.002/1.034 |
-| 2,097,152 | repeat7 | 0.641/0.656 | 0.824/0.827 |
+| 4,096 | alice29.txt | 0.800/0.744 | 0.745/0.746 |
+| 65,536 | alice29.txt | 0.610/0.583 | 0.724/0.734 |
+| 4,096 | urls.10K | 1.156/1.186 | 0.976/0.963 |
+| 65,536 | urls.10K | 0.586/0.593 | 0.756/0.757 |
+| 65,536 | signed-block | 0.579/0.584 | 0.834/0.857 |
+| 2,097,152 | signed-block | 0.637/0.634 | 0.743/0.745 |
+| 256 | vote | 4.789/4.837 | 1.144/1.186 |
+| 47,104 | column-46k | 0.593/0.618 | 0.978/0.995 |
+| 80 | random | 6.232/6.535 | 0.957/0.995 |
+| 4,096 | random | 1.227/1.283 | 1.003/0.982 |
+| 65,536 | random | 0.589/0.607 | 0.985/0.984 |
+| 2,097,152 | random | 0.698/0.700 | 0.997/1.005 |
+| 65,536 | repeat7 | 0.664/0.658 | 0.850/0.822 |
+| 2,097,152 | repeat7 | 0.662/0.648 | 0.837/0.827 |
 
-## Isolated framed adapter
+## Isolated adapter
 
-| Bytes | Class | Framed ratio | New minimum latency, first round |
+The raw-block and framed modes include their own safe-boundary validation and
+allocation. The framed mode also includes Rust I/O and the proved software CRC.
+
+| Bytes | Class | Framed ratio | Raw-block ratio |
 | --- | --- | --- | --- |
-| 0 | random | 189.921/189.049 | 0.034 microseconds |
-| 80 | random | 10.882/11.016 | 0.100 microseconds |
-| 65,536 | random | 0.909/0.906 | 17.627 microseconds |
-| 65,536 | text | 0.564/0.564 | 18.195 microseconds |
-| 65,536 | repeat1 | 1.607/1.639 | 19.793 microseconds |
-| 65,536 | repeat3 | 0.718/0.715 | 46.568 microseconds |
-| 65,536 | repeat7 | 0.657/0.655 | 43.727 microseconds |
-| 2,097,152 | random | 0.628/0.628 | 605.950 microseconds |
-| 2,097,152 | text | 0.526/0.523 | 620.066 microseconds |
-| 2,097,152 | repeat1 | 1.536/1.572 | 655.532 microseconds |
-| 2,097,152 | repeat3 | 0.720/0.710 | 1487.644 microseconds |
-| 2,097,152 | repeat7 | 0.657/0.654 | 1407.544 microseconds |
+| 4,096 | alice29.txt | 0.789/0.791 | 0.569/0.565 |
+| 65,536 | alice29.txt | 0.600/0.606 | 0.613/0.624 |
+| 4,096 | urls.10K | 1.172/1.171 | 0.916/0.899 |
+| 65,536 | urls.10K | 0.589/0.584 | 0.624/0.615 |
+| 65,536 | signed-block | 0.579/0.574 | 0.621/0.620 |
+| 2,097,152 | signed-block | 0.624/0.626 | 0.613/0.608 |
+| 256 | vote | 5.927/5.888 | 1.467/1.476 |
+| 47,104 | column-46k | 0.597/0.595 | 0.836/0.820 |
+| 80 | random | 7.827/7.938 | 0.935/0.954 |
+| 4,096 | random | 1.248/1.254 | 0.894/0.893 |
+| 65,536 | random | 0.579/0.580 | 0.960/0.964 |
+| 2,097,152 | random | 0.683/0.688 | 0.976/1.006 |
+| 65,536 | repeat7 | 0.647/0.647 | 0.745/0.744 |
+| 2,097,152 | repeat7 | 0.641/0.642 | 0.743/0.743 |
 
-The final public-path minimum ratio was 0.580, and the isolated large-payload
-minimum was 0.523. These are measurements, not a universal speed guarantee.
-An earlier 100-pair adapter run measured 0.487 for 2 MiB text; the final run uses
-400 pairs and the factored body reader. Do not conceal that sensitivity or infer
-that every host/workload clears one-half. Compression and the error-prefix
-contract were not weakened. Large repeated text remains slower than the old
-path; eliminating collection/copy overhead especially helps small sections.
-No new consumer speed gate or relaxed producer gate is introduced: CI records
-both comparisons, and producer CI retains its existing relative thresholds.
+The minimum public-path ratio is 0.579; the minimum isolated ratio is
+0.565. These are measured comparisons, not a universal speed guarantee.
+The real old path retains snap's hardware CRC dispatch. Native raw-block and
+CRC producer acceptance use their separate documented gates; this integration
+adds no relaxed producer threshold or new consumer speed gate. Compression and
+the exact error-prefix guarantee remain unchanged.
+
+## Superseded measurements
+
+The earlier consumer at `85ca6b3`/producer `dcfb327` repeated one payload in
+each class and reported minima of 0.580 (public path) and 0.523 (isolated large
+payload), with an earlier 100-pair adapter run at 0.487. Producer review showed
+why repeated inputs can train branch prediction and overstate performance.
+Those numbers are retained as historical observations, not acceptance evidence;
+the varied-input tables above supersede them. No failure was removed by lowering
+a threshold or excluding a workload.
 
 ## Verification results
 

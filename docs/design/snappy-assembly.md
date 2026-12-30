@@ -18,13 +18,21 @@ only the former, stacked on #100. The latter awaits separate authorization after
 review. Compression remains the existing Rust `snap` implementation.
 
 The producer is NyxFoundation/snappy-asm at
-`dcfb3271584471448f012afba24244064af65b55` (PR #3, stacked on #2).
+`f6c139ab86eab559cd367b1e1ea2e1f575f23356` (PR #3, stacked on #2).
 Its u24, masked CRC-32C, raw length and block routines have all-input Kraken
 machine refinement, including rejection, termination, memory and SysV return.
 Cargo assembles exact vendored `.s` without Lean. The manifest records source
 paths and SHA-256 digests; upstream byte checks and authenticated master ancestry
 checks are separate jobs. The consumer stays draft until producer ancestry and
 the preceding consumer PRs are resolved. No merge or threshold change is made.
+
+The pinned block decoder includes proved bounded first/last 8-/4-/2-byte tails,
+direct singleton completion and baseline SSE2 literal groups. It preserves the
+same all-input, exact error-prefix, memory and SysV contracts. Producer
+[CI at this pin](https://github.com/NyxFoundation/snappy-asm/actions/runs/52841944493)
+passes every proof/audit/native check and all 66 varied-corpus speed conditions
+without retry (minimum 0.515951 of snap). SSE2 is part of the x86-64 target;
+there is no optional feature dispatch or Rust decompression fallback.
 
 ## Framed reader contract
 

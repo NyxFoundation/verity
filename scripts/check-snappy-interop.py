@@ -20,7 +20,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "16f84f7e10fd636fef4fbb554cb819afdc24a408"
 FIXTURES = ["crates/verity-p2p/examples/snappy_peer.rs",
-            "crates/verity-p2p/examples/snappy_receive.rs"]
+            "crates/verity-p2p/examples/snappy_receive.rs",
+            "scripts/fixtures/snappy_corpus.rs"]
 
 
 def build(root, target, destination, benchmark):
@@ -36,11 +37,12 @@ def build(root, target, destination, benchmark):
     bench.chmod(0o755)
 
 
-def measure(old, new):
+def measure(old, new, corpus):
     for round_number, order in enumerate([[old, new], [new, old]]):
         results = {}
         for binary in order:
-            output = subprocess.check_output([str(binary.with_name(binary.name + "-receive"))], text=True)
+            output = subprocess.check_output([str(binary.with_name(binary.name + "-receive"))],
+                env={**os.environ, "SNAPPY_CORPUS_DIR": str(corpus)}, text=True)
             results[binary.name] = [json.loads(line) for line in output.splitlines()]
         for before, after in zip(results[old.name], results[new.name], strict=True):
             identity = {key: before[key] for key in ["class", "size", "gossip"]}
@@ -99,7 +101,10 @@ def main():
             for server, client in [(old_binary, new_binary), (new_binary, old_binary)]:
                 exchange(server, client, transport)
         if args.benchmark:
-            measure(old_binary, new_binary)
+            corpus = Path(os.environ.get("SNAPPY_CORPUS_DIR", directory / "corpus")).resolve()
+            subprocess.run(["python3", str(ROOT / "scripts/check-snappy-corpus.py"),
+                            str(corpus)], check=True)
+            measure(old_binary, new_binary, corpus)
 
 
 if __name__ == "__main__":
