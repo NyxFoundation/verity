@@ -224,7 +224,7 @@ the pin, or a new pin must receive producer validation before publication.
 
 The owner selected integer writing, then frame length/CRC, then Snappy.
 The encoder producer is [p2p-asm PR #18](https://github.com/NyxFoundation/p2p-asm/pull/18),
-commit `8dcd5b6d534f982a99a671715b11f73d3e942cdd`, stacked on #17.
+commit `dc1974aa4ac2ced2bcf4860cd487f8821ed68aa0`, stacked on #17.
 The [consumer PR #100](https://github.com/NyxFoundation/verity/pull/100)
 stacks on Verity #99 and vendors both leaves and the header
 from that exact commit. Goldilocks-asm remains the only architecture reference.
@@ -265,7 +265,10 @@ were changed. Both #99 and #100 are draft pending producer ancestry and the
 required producer/consumer merge order.
 
 The producer audits 575 declarations against only Lean's three standard
-axioms and rejects all 16 negative controls. GCC and Clang each pass
+axioms and rejects all 20 negative controls. The audit independently states
+the complete decoder and encoder machine theorem types and rejects deleted
+or weakened contracts. This audit-only pin update leaves both assembly files
+and the public header byte-for-byte unchanged. GCC and Clang each pass
 103,725 encoder differential cases and 392 guard-page cases, including
 ABI/context/tail checks; five intentionally corrupted encoders are rejected.
 The decoder regression and `lake test` also pass. Consumer CI verifies

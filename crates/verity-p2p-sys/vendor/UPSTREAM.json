@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/NyxFoundation/p2p-asm",
-  "commit": "8dcd5b6d534f982a99a671715b11f73d3e942cdd",
+  "commit": "dc1974aa4ac2ced2bcf4860cd487f8821ed68aa0",
   "target": "x86_64-unknown-linux-gnu",
   "artifacts": {
     "nyx_p2p_v1_decode_varint.s": {
