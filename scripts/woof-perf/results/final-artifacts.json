@@ -1,0 +1,78 @@
+[
+  {
+    "id": 18308090277,
+    "name": "woof-perf-ubuntu-22.04-1",
+    "size_in_bytes": 316039,
+    "url": "https://api.github.com/repos/NyxFoundation/verity/actions/artifacts/18308090277",
+    "archive_download_url": "https://api.github.com/repos/NyxFoundation/verity/actions/artifacts/18308090277/zip",
+    "expired": false,
+    "created_at": "2026-12-31T05:47:32Z",
+    "expires_at": "2027-03-31T05:27:30Z",
+    "updated_at": "2026-12-31T05:47:32Z",
+    "digest": "sha256:e50c64ca8fe3fc240825f285315355715e9d19a8e56636ed80e59de0af52fb28",
+    "workflow_run": {
+      "id": 52908638179,
+      "repository_id": 1222082482,
+      "head_repository_id": 1222082482,
+      "head_branch": "bench/woof-bulk-copy-cost-v2",
+      "head_sha": "b29814a6c808aee21a587496d13b8d78a39520df"
+    }
+  },
+  {
+    "id": 18306909944,
+    "name": "woof-perf-ubuntu-24.04-1",
+    "size_in_bytes": 314768,
+    "url": "https://api.github.com/repos/NyxFoundation/verity/actions/artifacts/18306909944",
+    "archive_download_url": "https://api.github.com/repos/NyxFoundation/verity/actions/artifacts/18306909944/zip",
+    "expired": false,
+    "created_at": "2026-12-31T05:42:02Z",
+    "expires_at": "2027-03-31T05:27:30Z",
+    "updated_at": "2026-12-31T05:42:02Z",
+    "digest": "sha256:c8394337a63f0f69c91c8df9ea70e9bbdb7b41f7f02b5ba5d353efe5fee1701c",
+    "workflow_run": {
+      "id": 52908638179,
+      "repository_id": 1222082482,
+      "head_repository_id": 1222082482,
+      "head_branch": "bench/woof-bulk-copy-cost-v2",
+      "head_sha": "b29814a6c808aee21a587496d13b8d78a39520df"
+    }
+  },
+  {
+    "id": 18306858842,
+    "name": "woof-perf-ubuntu-22.04-2",
+    "size_in_bytes": 314980,
+    "url": "https://api.github.com/repos/NyxFoundation/verity/actions/artifacts/18306858842",
+    "archive_download_url": "https://api.github.com/repos/NyxFoundation/verity/actions/artifacts/18306858842/zip",
+    "expired": false,
+    "created_at": "2026-12-31T05:47:24Z",
+    "expires_at": "2027-03-31T05:27:30Z",
+    "updated_at": "2026-12-31T05:47:24Z",
+    "digest": "sha256:4ac3486f4302c8eede4df85e5018bd9e272473a67e35272fc5381664eb26896d",
+    "workflow_run": {
+      "id": 52908638179,
+      "repository_id": 1222082482,
+      "head_repository_id": 1222082482,
+      "head_branch": "bench/woof-bulk-copy-cost-v2",
+      "head_sha": "b29814a6c808aee21a587496d13b8d78a39520df"
+    }
+  },
+  {
+    "id": 18306549750,
+    "name": "woof-perf-ubuntu-24.04-2",
+    "size_in_bytes": 313908,
+    "url": "https://api.github.com/repos/NyxFoundation/verity/actions/artifacts/18306549750",
+    "archive_download_url": "https://api.github.com/repos/NyxFoundation/verity/actions/artifacts/18306549750/zip",
+    "expired": false,
+    "created_at": "2026-12-31T05:41:52Z",
+    "expires_at": "2027-03-31T05:27:30Z",
+    "updated_at": "2026-12-31T05:41:52Z",
+    "digest": "sha256:0a2f37f393e5985e19a42589de34bf3535101dd7361268ccd9cca44a0df776ca",
+    "workflow_run": {
+      "id": 52908638179,
+      "repository_id": 1222082482,
+      "head_repository_id": 1222082482,
+      "head_branch": "bench/woof-bulk-copy-cost-v2",
+      "head_sha": "b29814a6c808aee21a587496d13b8d78a39520df"
+    }
+  }
+]
