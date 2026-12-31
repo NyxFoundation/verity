@@ -1,6 +1,6 @@
 ---
 title: Izar
-last_updated: 2026-12-31
+last_updated: 2027-01-01
 tags:
   - izar
   - heze
@@ -277,3 +277,6 @@ connected.
 - Upgrade a Heze state (decision 4).
 - Include attester slashings in its blocks, or order votes by reward (decision 5).
 - Derive keys from a mnemonic, or read a keystore.
+- Keep gossip going with a peer that has more than one connection: it can stop, with Prysm
+  until the peer has disconnected (#98). [Gloas Interop](gloas-interop.md#what-stages-1-to-4-do-not-do)
+  describes this known limit.

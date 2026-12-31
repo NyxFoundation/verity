@@ -1,6 +1,6 @@
 ---
 title: Gloas Interop
-last_updated: 2026-12-30
+last_updated: 2027-01-01
 tags:
   - gloas
   - networking
@@ -777,6 +777,23 @@ reconstruction and no blobs fetched from the engine: a column comes from gossip 
 peer, or the payload waits. No unfinalized chain state persisted: the slashing-protection
 record and, with a data directory, the finalized chain are what is written to disk. No proposer re-orgs (decision 10). No builder of its own:
 bids are taken, never made.
+
+**Gossip with a peer can stop when it has more than one connection** (#98). This is a known
+limit, left as it is by decision (2027-01-01):
+
+- When the older connection closes, gossipsub 0.50.1 sends nothing more until something
+  wakes the other, which the `Ping` of every 30 s does: 22 s in the tests. When it dies
+  without closing, on TCP, it took up to two minutes.
+- A go-libp2p-pubsub peer, as Prysm is, forgets what this node is subscribed to when a
+  gossip stream closes, and gossipsub tells it once only. Such a peer is then not heard
+  again before every connection to it has closed. With two live connections under load,
+  gossip with it can stop in both directions.
+- `publish` succeeds all the while, the peer stays connected, and nothing in the log shows
+  it. A node that hears no gossip from a connected Prysm peer is the sign. Restarting the
+  node, or closing every connection to the peer, cures it.
+
+Two connections are ordinary: both sides dialed, or the peer came back before its old
+connection had timed out. The issue says what was tried and what it brought.
 
 Stages 3 and 4 were taken out of the order this document first planned — duties,
 aggregation and relay arrived before the consensus-spec tests and the port of the lean
