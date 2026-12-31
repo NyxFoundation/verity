@@ -29,6 +29,7 @@ use crate::behaviour::{Behaviour, BehaviourEvent};
 use crate::config::{MAX_PAYLOAD_SIZE, NetworkConfig};
 use crate::error::{BuildError, CommandError, PublishError, RequestError};
 use crate::gossip::topic::{GossipKind, GossipTopic};
+use crate::liveness;
 use crate::reqresp::messages::{Protocol, Request, Response};
 use crate::wire::snappy::{compress_block, decompress_block};
 
@@ -707,6 +708,16 @@ impl Service {
                     direction: Direction::Inbound,
                     failure: ConnectFailure::of_listen(&error),
                 });
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Liveness(liveness::Event {
+                peer,
+                connection,
+                alive,
+            })) => {
+                self.swarm
+                    .behaviour_mut()
+                    .gossipsub
+                    .set_alive(peer, connection, alive);
             }
             SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(gossipsub::Event::Message {
                 message,
