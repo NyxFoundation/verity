@@ -35,15 +35,25 @@ entry: padding and placement, with identical instruction/table bytes. Producer
 CI compares GCC/Clang PIE and shared images against that exact reviewed commit.
 [CI at this pin](https://github.com/NyxFoundation/snappy-asm/actions/runs/52851548300)
 passes proof/audit/native checks, but its expanded multi-runner speed sampling
-finds failures on Intel 6975P-C (16/100-byte incompressible inputs) and less than
-5% margin on some EPYC 9V74 samples under the former all-size 0.5 gate.
+finds failures on Intel 6975P-C and Xeon Platinum 8573C, and less than 5%
+margin on some EPYC 9V74 samples under the former all-size 0.5 gate.
+8573C reaches only 0.308299 overall and 0.491788 for inputs >=4 KiB;
+the [performance record](snappy-receive-performance.md) retains the CPU table.
 The owner subsequently approved a 0.4 ratio for decoded inputs >=4 KiB and
-at most 50 ns added latency per call for smaller inputs. The public Verity
-receive comparison applies the same limits; workloads are unchanged and the
-earlier failures remain documented. Full context initialization is retained;
+50 ns added latency per call for smaller producer inputs. Verity now tightens
+its public receive limit to **25 ns** for smaller inputs; the producer's
+50 ns contract is unchanged. Workloads and the large-input 0.4 limit are
+unchanged, and the earlier failures remain documented. Full context initialization is retained;
 the partial-initialization experiment was explicitly rejected.
 SSE2 is part of the x86-64 target;
 there is no optional feature dispatch or Rust decompression fallback.
+
+Only the producer's block benchmark detects the reviewed copy-loop regression:
+the consumer's public-path ratio still passes when copy is reduced to one byte
+at a time. Check the producer CI for the exact native artifacts before repinning;
+consumer success alone is insufficient. The pinned `157f67e` artifacts pass at
+producer `24d3386` under the revised policy. The performance record also explains
+the short req/resp latency-difference blind spot.
 
 ## Framed reader contract
 

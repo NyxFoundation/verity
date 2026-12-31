@@ -75,7 +75,10 @@ def measure(old, new, corpus):
             if not accepted:
                 failures.append({**identity, "round": round_number, "added_ns": added_ns,
                                  "ratio": before["min_ns"] / after["min_ns"]})
-    assert not failures, f"Public receive gate (>=4096 bytes: ratio >=0.4; smaller: added <=50 ns): {failures}"
+    assert not failures, (
+        f"Public receive gate (>={SIZE_BOUNDARY} bytes: ratio >={MIN_RATIO}; "
+        f"smaller: added <={MAX_ADDED_NS} ns): {failures}"
+    )
 
 
 def exchange(server_binary, client_binary, transport):

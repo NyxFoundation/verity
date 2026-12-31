@@ -51,7 +51,7 @@ outside timing; every decoded payload is checked before timing.
 The owner approved an explicit public receive-path gate on 2026-12-31:
 for decoded payloads of at least 4,096 bytes, new/old throughput must reach
 0.4 in both rounds; for smaller payloads, new minus old latency must be at
-most 50 ns per call. The checker records the signed addition, ratio and
+most **25 ns per call**, tightened from 50 ns after final review. The checker records the signed addition, ratio and
 verdict for every class/round. This replaces record-only consumer comparisons;
 the producer previously enforced an all-size 0.5 ratio and failed on some
 Intel CPUs. Those failed measurements remain documented in the producer PR.
@@ -60,6 +60,41 @@ isolated adapter remains a separate diagnostic benchmark, not this public gate.
 The current minimums and added latencies, including the CPU model, are emitted
 by the CI checker. The partial-context-initialization proposal is rejected;
 all native contexts retain full initialization and the unsafe boundary is unchanged.
+
+The 25 ns consumer limit uses the approximately **8.7 ns** measured addition
+cited in the owner's decision as its sizing reference: it leaves about 16 ns
+of runner noise allowance (nearly three times that reference), while rejecting
+the review's +35 ns delayed-entry case that passed 50 ns. This changes the
+acceptance policy, not the implementation speed. The producer remains at 50 ns;
+its historical cross-CPU maximum below is a separate measurement population.
+
+Historical producer CI under the former all-size **0.5** gate (15 jobs, initial
+and retry measurements included) is retained here to make the failures explicit:
+
+| CPU | Jobs | Minimum ratio >=4 KiB | Maximum addition <4 KiB | Minimum all-size ratio | Former gate result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| EPYC 9V74 | 4 | 0.508936 | 8.21 ns | 0.508936 | Pass; only 1.79% minimum margin |
+| EPYC 7763 | 2 | 0.547272 | 6.42 ns | 0.547272 | Pass |
+| EPYC 9V45 | 3 | 0.541649 | 5.67 ns | 0.541649 | Pass |
+| Xeon 6975P-C | 4 | 0.526475 | 8.74 ns | 0.425443 | Fail on short inputs; later job passes |
+| Xeon Platinum 8573C | 2 | 0.491788 | 15.07 ns | 0.308299 | Fail on short inputs and lcet10 64 KiB |
+
+The [producer record](https://github.com/NyxFoundation/snappy-asm/blob/feat/block-decompression-x64/docs/design/block-performance.md)
+links the underlying runs. These are producer measurements, not Verity timings;
+the old failures are not reclassified as passes under their original contract.
+
+The two benchmarks cover different regressions. Final independent review found
+that byte-at-a-time copy still passes Verity (ratio 0.415) but fails the producer
+block gate (0.307). **Only snappy-asm's gate detects that copy degradation**;
+before changing the native pin, require the producer CI for identical artifacts,
+including its varied-block benchmark. The current `157f67e` artifacts pass at
+`24d3386`; no producer changes accompany this consumer follow-up.
+
+The latency-difference gate also has a known small req/resp blind spot: replacing
+the old per-call snap buffers makes the native path about 915 ns faster in the
+review measurement. A substantial regression can consume that headroom and
+still pass even the tightened 25 ns difference. This gate is not an absolute
+latency bound; no new absolute req/resp limit is introduced in this follow-up.
 
 The shared std-only fixture is `scripts/fixtures/snappy_corpus.rs`. Google
 Snappy's Alice text and URL list are fetched at commit
