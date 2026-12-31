@@ -11,6 +11,7 @@ use super::topic::TOPIC_PREFIX;
 use crate::config::{MAX_PAYLOAD_SIZE, RESP_TIMEOUT, max_compressed_len};
 use crate::gossip::limits::{Gossipsub, anonymous_behaviour};
 use crate::gossip::message_id::compute_message_id;
+use crate::liveness;
 
 /// Identify protocol-version string, as the beacon clients send it.
 const IDENTIFY_PROTOCOL_VERSION: &str = "eth2/1.0.0";
@@ -23,6 +24,8 @@ pub struct Behaviour {
     pub identify: identify::Behaviour,
     /// Gossip, with the application's validation gating every forward.
     pub gossipsub: Gossipsub,
+    /// Whether an older connection to a peer still answers.
+    pub liveness: liveness::Behaviour,
     /// The status handshake.
     pub status: request_response::Behaviour<Codec>,
     /// Parting reasons.
@@ -54,6 +57,7 @@ impl Behaviour {
                     .with_agent_version(format!("verity/{}", env!("CARGO_PKG_VERSION"))),
             ),
             gossipsub: build_gossipsub()?,
+            liveness: liveness::Behaviour::default(),
             status: build_reqresp(Protocol::Status, ProtocolSupport::Full),
             goodbye: build_reqresp(Protocol::Goodbye, ProtocolSupport::Full),
             ping: build_reqresp(Protocol::Ping, ProtocolSupport::Full),
