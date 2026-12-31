@@ -1,6 +1,7 @@
 name: WOOF performance comparison
 on:
-  workflow_dispatch:
+  push:
+    branches: [bench/woof-bulk-copy-cost-v2]
 permissions:
   contents: read
 jobs:
