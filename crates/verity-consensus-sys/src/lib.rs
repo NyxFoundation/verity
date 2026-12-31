@@ -44,30 +44,10 @@ impl std::error::Error for ProofChunksError {}
 /// Return exactly 64 borrowed slices, with short and empty tails preserved.
 ///
 /// # Errors
-/// Rejects proofs over 1 MiB, ABI rejection, or inconsistent output descriptors.
+/// Rejects proofs over 1 MiB, ABI rejection, or inconsistent result metadata.
 pub fn compute_proof_chunks(proof: &[u8]) -> Result<[&[u8]; PROOF_CHUNKS], ProofChunksError> {
     if proof.len() > MAX_PROOF_BYTES {
         return Err(ProofChunksError::ProofTooLarge);
     }
-    let spans = ffi::compute(proof)?;
-    let mut chunks = [&[][..]; PROOF_CHUNKS];
-    let mut next = 0;
-    for (chunk, span) in chunks.iter_mut().zip(spans) {
-        let start = usize::try_from(span.offset).map_err(|_| ProofChunksError::InvalidOutput)?;
-        let length = usize::try_from(span.length).map_err(|_| ProofChunksError::InvalidOutput)?;
-        let end = start
-            .checked_add(length)
-            .ok_or(ProofChunksError::InvalidOutput)?;
-        if start != next || length > proof.len().div_ceil(PROOF_CHUNKS) {
-            return Err(ProofChunksError::InvalidOutput);
-        }
-        *chunk = proof
-            .get(start..end)
-            .ok_or(ProofChunksError::InvalidOutput)?;
-        next = end;
-    }
-    if next != proof.len() {
-        return Err(ProofChunksError::InvalidOutput);
-    }
-    Ok(chunks)
+    ffi::compute_slices(proof)
 }

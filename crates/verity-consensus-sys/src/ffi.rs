@@ -111,8 +111,9 @@ fn validate_subscription_result(
     }
 }
 
+#[inline]
 pub(super) fn compute(proof: &[u8]) -> Result<[Span; PROOF_CHUNKS], ProofChunksError> {
-    let mut spans = [Span::default(); PROOF_CHUNKS];
+    let mut spans = std::mem::MaybeUninit::<[Span; PROOF_CHUNKS]>::uninit();
     let mut context = Context { words: [0; 32] };
     context.words[0] = 1;
     context.words[10] = proof.as_ptr() as u64;
@@ -126,7 +127,26 @@ pub(super) fn compute(proof: &[u8]) -> Result<[Span; PROOF_CHUNKS], ProofChunksE
     // pointers. The linked artifact's provenance/checksum are enforced by CI.
     let status = unsafe { nyx_woof_v1_compute_proof_chunks(&mut context) };
     validate_result(&context, status, proof.len())?;
-    Ok(spans)
+    // SAFETY: ProofChunks.end_to_end establishes that success initializes all
+    // 64 offset/length descriptors. No output is read on any rejected call.
+    Ok(unsafe { spans.assume_init() })
+}
+
+pub(super) fn compute_slices(proof: &[u8]) -> Result<[&[u8]; PROOF_CHUNKS], ProofChunksError> {
+    let spans = compute(proof)?;
+    Ok(std::array::from_fn(|index| {
+        let span = spans[index];
+        let start = span.offset as usize;
+        let end = start + span.length as usize;
+        // SAFETY: The pinned ProofChunks.end_to_end theorem connects every
+        // successful descriptor to the specification: start <= end <= proof.len(),
+        // including the empty tail. Linux x86-64 usize and the ABI words are both
+        // 64 bits. The borrow keeps the exact source allocation live. These bounds
+        // are proved for all accepted inputs, rather than rechecked 64 times here.
+        // CI checks the final theorem type, its inhabited preconditions, native
+        // differential cases and the linked artifact's checksum/provenance.
+        unsafe { proof.get_unchecked(start..end) }
+    }))
 }
 
 fn validate_result(context: &Context, status: u64, length: usize) -> Result<(), ProofChunksError> {

@@ -19,7 +19,11 @@ fn should_match_original_rust_slices_when_lengths_cover_boundaries_and_random_ca
     for length in lengths {
         let input = &proof[..length];
         let chunks = compute_proof_chunks(input).unwrap();
-        assert_eq!(chunks.as_slice(), rust_reference(input));
+        let expected = rust_reference(input);
+        assert_eq!(chunks.as_slice(), expected);
+        for (actual, reference) in chunks.iter().zip(expected) {
+            assert_eq!(actual.as_ptr(), reference.as_ptr());
+        }
         assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), length);
     }
 }
