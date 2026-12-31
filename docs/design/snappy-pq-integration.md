@@ -68,10 +68,14 @@ This port neither merges nor rewrites those branches.
 
 | PR | Shared files or concern | Resolution to preserve when combining |
 | --- | --- | --- |
-| #95 | Root Cargo.toml/lockfile, CONTRIBUTING host requirements | Retain both independent sys crates; deduplicate the identical cc 1.4.4 declaration and combine host wording. Do not alter third-party pins or audit exclusions. |
+| #95 | Root Cargo.toml/lockfile, CONTRIBUTING host requirements, rust-toolchain.toml | Retain both independent sys crates; deduplicate the identical cc 1.4.4 declaration and combine host wording. Keep one LLVM tools component spelling (`llvm-tools` or `llvm-tools-preview`) in the unchanged Rust version. Do not alter third-party pins or audit exclusions. |
 | #96 | p2p Cargo.toml/lockfile; Waggle import vicinity | Keep both sys dependencies and the Rust Waggle Snappy alias. Its subscription/varint adoption is outside this port. |
 | #101 | p2p Cargo.toml/lockfile; Waggle changes | Preserve the Rust pieces decoder while subscription encoding changes independently. |
 | #102 | The same Waggle Snappy import and ObjectPieces decode vicinity | Resolve the import explicitly: keep `decompress_waggle_block as decompress_block` until the later pieces decision. Do not replace #102's native protobuf decoder or its budget checks. |
+
+#96, #101 and #102 include the lower WOOF PRs and inherit #95's
+`rust-toolchain.toml` conflict: `llvm-tools` versus `llvm-tools-preview`.
+Retain one spelling, not both, without changing the pinned Rust version.
 
 The native namespaces and vendor directories are separate (`nyx_snappy_*`
 versus `nyx_woof_*`, snappy-sys versus consensus-sys). This PR adds no WOOF
@@ -89,7 +93,9 @@ limits, stalled-stream RSS, tag-based and multi-frame differential cases are
 required, as on orbit. Existing Waggle tests must also pass on the retained Rust path.
 
 The approved public receive gate is ratio >=0.4 for decoded inputs >=4 KiB,
-and new minus old latency <=50 ns per call for smaller inputs. Both rounds
+and new minus old latency <=25 ns per call for smaller inputs (tightened from
+50 ns after review; the producer remains at 50 ns). The measured reference and
+noise allowance are in [the shared history](snappy-receive-performance.md). Both rounds
 record every raw sample and verdict. This explicitly replaces the producer's
 former all-size 0.5 gate, which failed on some Intel CPUs and left narrow
 EPYC 9V74 margins; [the producer measurement record](https://github.com/NyxFoundation/snappy-asm/blob/feat/block-decompression-x64/docs/design/block-performance.md)

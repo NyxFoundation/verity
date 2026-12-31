@@ -3,7 +3,7 @@ import math
 
 SIZE_BOUNDARY = 4096
 MIN_RATIO = 0.4
-MAX_ADDED_NS = 50.0
+MAX_ADDED_NS = 25.0
 
 
 def accepts(size, native_ns, reference_ns):
