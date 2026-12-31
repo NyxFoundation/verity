@@ -19,7 +19,7 @@ done
 (cd "$experiment/asm" && cargo build --release --locked -p verity-p2p --example woof_micro)
 taskset -c "$cpu" "$CARGO_TARGET_DIR/release/examples/woof_micro" > "$evidence/micro.csv"
 # Alternate complete process runs. Builds are entirely outside timed regions.
-for round in $(seq 0 19); do
+for round in $(seq 0 99); do
   if (( round % 2 == 0 )); then variants='rust asm'; else variants='asm rust'; fi
   for variant in $variants; do
     taskset -c "$cpu" "$evidence/network-$variant" --ignored --nocapture --test-threads=1 > "$evidence/network-$variant-$round.txt"

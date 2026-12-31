@@ -75,11 +75,12 @@ fn bench_chunks() {
             || chunks(black_box(&b)),
             || compute_proof_chunks(black_box(&b)).unwrap(),
         );
+        let mut spans = std::mem::MaybeUninit::uninit();
         compare(
             "chunks_ffi",
             size,
             || chunks(black_box(&b)),
-            || ffi::compute(black_box(&b)).unwrap(),
+            || ffi::compute(black_box(&b), &mut spans).map(|s| black_box(s).len()).unwrap(),
         );
     }
 }
@@ -114,7 +115,7 @@ fn bench_topics() {
                     .to_vec()
             },
         );
-        let mut out = vec![0; wire.len()];
+        let mut out = vec![std::mem::MaybeUninit::new(0); wire.len()];
         compare(
             "topic_encode_ffi",
             size,
@@ -155,7 +156,7 @@ fn bench_objects() {
             || decode_objects(black_box(&wire)),
             || owned(decode_object_pieces(black_box(&wire)).unwrap()),
         );
-        let mut out = vec![0; wire.len()];
+        let mut out = vec![std::mem::MaybeUninit::new(0); wire.len()];
         compare(
             "objects_encode_ffi",
             size,

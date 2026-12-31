@@ -29,6 +29,8 @@ Borrowing and normalized owned results are separate rows. Original lazy chunk
 slices are materialized to the same 64-view array as the new safe API. FFI rows
 reuse the actual FFI source, avoid output allocation where possible, and include
 context/scratch setup and metadata checks; they are not pure instruction timings.
+The chunk FFI diagnostic now borrows a caller-owned descriptor array; the public
+comparison still materializes the same 64-slice result on both sides.
 The old encoder in those diagnostic FFI rows still allocates: use the public API
 rows for the equal-output comparison, and the new public/FFI delta only as a cost
 indicator rather than an additive decomposition.
@@ -42,16 +44,20 @@ real network latency are outside this measurement. The harness calls the actual
 split/transport/decode/branch-check/join implementations, but does not invoke the
 node's Tracker/WoofHandle/ChainHandle task or its chain validation. NETWORK excludes
 connection setup; COLD starts before service creation and includes connection/subscription.
-Both validate exact reconstructed messages. Twenty separate process runs alternate
+Both validate exact reconstructed messages. One hundred separate process runs alternate
 Rust/asm order. The first two samples of each size/process are excluded. Inner
-samples form a process median; bootstrap intervals use these twenty block medians
+samples form a process median; bootstrap intervals use these hundred block medians
 and are descriptive, not a universal no-regression guarantee on shared runners.
 `PHASE` records split and join timings for diagnosis; its small stdout overhead
 is included equally in the enclosing path timing. Never interpret noise as proof
 of equal speed. Actual CPU models, not runner OS labels, determine hardware diversity.
 
-The twenty-block sample count and unchanged bootstrap procedure are fixed before
-the optimization measurement; the previous four-block experiment was exploratory.
+The first optimized revision used 20 blocks and failed the 1-MiB upper-bound gate
+on two AMD EPYC 9V74 runners despite median ratios below 1.01. That failed run is
+retained as evidence (52905748830). After removing output zeroing and intermediate
+descriptor-array copies, the next independent run fixes 100 blocks in advance.
+The original 1.02 threshold and bootstrap procedure are unchanged; additional
+blocks address the wider process-to-process spread on those runners.
 A failed threshold is a failed result, including noisy or inconclusive runs.
 
 After this workflow exists on the default branch, use the Actions UI or

@@ -76,7 +76,7 @@ def network_summary(path):
     groups = {}
     for variant in ["rust", "asm"]:
         files = sorted(path.glob(f"network-{variant}-*.txt"))
-        assert len(files) == 20, f"missing process blocks: {path}/{variant}"
+        assert len(files) == 100, f"missing process blocks: {path}/{variant}"
         for file in files:
             # One process median is one block; inner samples are not independent.
             for key, values in read_network(file).items():

@@ -1,5 +1,7 @@
 //! The only unsafe code in the WOOF integration.
 
+use std::mem::MaybeUninit;
+
 use super::{
     ObjectPiecesError, ObjectPiecesRef, PROOF_CHUNKS, ProofChunksError, TopicEncodingError,
     TopicSubscriptionError,
@@ -33,9 +35,26 @@ unsafe extern "C" {
     fn nyx_woof_v1_decode_object_pieces(context: *mut Context) -> u64;
 }
 
+pub(super) fn encode_subscription_allocated(
+    bytes: &[u8],
+    length: usize,
+) -> Result<Vec<u8>, TopicEncodingError> {
+    let mut output = Vec::<u8>::new();
+    output
+        .try_reserve_exact(length)
+        .map_err(|_| TopicEncodingError::AllocationFailed)?;
+    encode_subscription(bytes, &mut output.spare_capacity_mut()[..length])?;
+    // SAFETY: The encoder final theorem initializes the complete successful body.
+    // The FFI result check requires the written length to equal this exact length;
+    // no length is published on rejection. The allocation is live and disjoint
+    // from the borrowed inputs, and unused capacity remains outside the Vec length.
+    unsafe { output.set_len(length) };
+    Ok(output)
+}
+
 pub(super) fn encode_subscription(
     bytes: &[u8],
-    output: &mut [u8],
+    output: &mut [MaybeUninit<u8>],
 ) -> Result<(), TopicEncodingError> {
     let mut context = Context { words: [0; 32] };
     context.words[0] = 1;
@@ -112,8 +131,10 @@ fn validate_subscription_result(
 }
 
 #[inline]
-pub(super) fn compute(proof: &[u8]) -> Result<[Span; PROOF_CHUNKS], ProofChunksError> {
-    let mut spans = std::mem::MaybeUninit::<[Span; PROOF_CHUNKS]>::uninit();
+pub(super) fn compute<'a>(
+    proof: &[u8],
+    spans: &'a mut MaybeUninit<[Span; PROOF_CHUNKS]>,
+) -> Result<&'a [Span; PROOF_CHUNKS], ProofChunksError> {
     let mut context = Context { words: [0; 32] };
     context.words[0] = 1;
     context.words[10] = proof.as_ptr() as u64;
@@ -129,11 +150,12 @@ pub(super) fn compute(proof: &[u8]) -> Result<[Span; PROOF_CHUNKS], ProofChunksE
     validate_result(&context, status, proof.len())?;
     // SAFETY: ProofChunks.end_to_end establishes that success initializes all
     // 64 offset/length descriptors. No output is read on any rejected call.
-    Ok(unsafe { spans.assume_init() })
+    Ok(unsafe { spans.assume_init_ref() })
 }
 
 pub(super) fn compute_slices(proof: &[u8]) -> Result<[&[u8]; PROOF_CHUNKS], ProofChunksError> {
-    let spans = compute(proof)?;
+    let mut storage = MaybeUninit::uninit();
+    let spans = compute(proof, &mut storage)?;
     Ok(std::array::from_fn(|index| {
         let span = spans[index];
         let start = span.offset as usize;
@@ -165,9 +187,26 @@ fn validate_result(context: &Context, status: u64, length: usize) -> Result<(), 
     }
 }
 
+pub(super) fn encode_objects_allocated(
+    value: ObjectPiecesRef<'_>,
+    length: usize,
+) -> Result<Vec<u8>, ObjectPiecesError> {
+    let mut output = Vec::<u8>::new();
+    output
+        .try_reserve_exact(length)
+        .map_err(|_| ObjectPiecesError::AllocationFailed)?;
+    encode_objects(value, &mut output.spare_capacity_mut()[..length])?;
+    // SAFETY: The encoder final theorem initializes the complete successful body.
+    // The FFI result check requires the written length to equal this exact length;
+    // no length is published on rejection. The allocation is live and disjoint
+    // from the borrowed inputs, and unused capacity remains outside the Vec length.
+    unsafe { output.set_len(length) };
+    Ok(output)
+}
+
 pub(super) fn encode_objects(
     value: ObjectPiecesRef<'_>,
-    output: &mut [u8],
+    output: &mut [MaybeUninit<u8>],
 ) -> Result<(), ObjectPiecesError> {
     let mut context = Context { words: [0; 32] };
     context.words[0] = 1;
@@ -259,18 +298,41 @@ fn validate_objects_result(
 mod tests {
     use super::*;
     #[test]
+    fn should_not_publish_uninitialized_tail_when_the_allocated_length_is_wrong() {
+        assert_eq!(
+            encode_subscription_allocated(b"ok", 5),
+            Err(TopicEncodingError::InvalidOutput)
+        );
+        let value = ObjectPiecesRef {
+            object_id: b"ok",
+            metadata: None,
+            pieces: None,
+        };
+        assert_eq!(
+            encode_objects_allocated(value, 5),
+            Err(ObjectPiecesError::InvalidOutput)
+        );
+        assert_eq!(
+            encode_objects_allocated(value, 3),
+            Err(ObjectPiecesError::AbiRejected)
+        );
+    }
+
+    #[test]
     fn should_preserve_object_encoding_output_when_capacity_is_insufficient() {
         let value = ObjectPiecesRef {
             object_id: b"ok",
             metadata: Some(b""),
             pieces: None,
         };
-        let mut output = [0xa5; 5];
+        let mut output = [MaybeUninit::new(0xa5); 5];
         assert_eq!(
             encode_objects(value, &mut output),
             Err(ObjectPiecesError::AbiRejected)
         );
-        assert_eq!(output, [0xa5; 5]);
+        // SAFETY: Every byte was initialized above, and rejection preserves it.
+        let initialized = output.map(|byte| unsafe { byte.assume_init() });
+        assert_eq!(initialized, [0xa5; 5]);
     }
 
     #[test]
@@ -358,12 +420,14 @@ mod tests {
 
     #[test]
     fn should_preserve_output_when_the_encoder_rejects_insufficient_capacity() {
-        let mut output = [0xA5; 3];
+        let mut output = [MaybeUninit::new(0xA5); 3];
         assert_eq!(
             encode_subscription(b"ok", &mut output),
             Err(TopicEncodingError::AbiRejected)
         );
-        assert_eq!(output, [0xA5; 3]);
+        // SAFETY: Every byte was initialized above, and rejection preserves it.
+        let initialized = output.map(|byte| unsafe { byte.assume_init() });
+        assert_eq!(initialized, [0xA5; 3]);
     }
 
     #[test]
@@ -451,7 +515,10 @@ mod tests {
     #[test]
     fn should_report_the_native_length_error_when_the_raw_call_is_oversized() {
         assert!(matches!(
-            compute(&vec![0; super::super::MAX_PROOF_BYTES + 1]),
+            compute(
+                &vec![0; super::super::MAX_PROOF_BYTES + 1],
+                &mut MaybeUninit::uninit(),
+            ),
             Err(ProofChunksError::ProofTooLarge)
         ));
     }
