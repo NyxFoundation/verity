@@ -789,8 +789,10 @@ limit, left as it is by decision (2027-01-01):
   again before every connection to it has closed. With two live connections under load,
   gossip with it can stop in both directions.
 - `publish` succeeds all the while, the peer stays connected, and nothing in the log shows
-  it. A node that hears no gossip from a connected Prysm peer is the sign. Restarting the
-  node, or closing every connection to the peer, cures it.
+  it. A node that hears no gossip from a connected Prysm peer is the sign.
+- Closing every connection to the peer and connecting again cures it, and so does stopping
+  the node for 45 s. Started again at once after a kill, over QUIC, it did not hear the go
+  peer: the peer still held the old connection.
 
 Two connections are ordinary: both sides dialed, or the peer came back before its old
 connection had timed out. The issue says what was tried and what it brought.
