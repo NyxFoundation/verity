@@ -1,0 +1,51 @@
+# WOOF performance experiment
+
+This directory measures existing implementations; it changes no production code.
+The Rust source snapshot is `abdf7597eac67712b98f88bcd137b9b5def43d9b`, before
+any of the five assembly replacements. The assembly snapshot is
+`78faa891ac22a4c272e58f4b0c5f49402ba37dc6` (#95/#96/#101/#102 stacked).
+Both use Rust 1.97.1, the default release profile and their committed lockfiles.
+Minor registry dependency updates between the commits remain an end-to-end
+comparison confound; the microbenchmark isolates the old algorithms in the same
+binary and dependency graph. No SSZ dependency or optimized replacement is added.
+The workflow checks successful measurement and reconstruction, not a speed
+threshold; a green run can contain performance regressions.
+
+Run `python3 scripts/woof-perf/prepare.py /tmp/new-experiment`, then
+`scripts/woof-perf/run.sh /tmp/new-experiment /tmp/new-evidence` and
+`python3 scripts/woof-perf/analyze.py /tmp/new-evidence`.
+Use a new directory for each preparation. CPU affinity is pinned to the first
+available CPU; model, compiler, kernel, affinity and load are recorded. Builds
+finish before timing starts. The two network binaries are copied after their
+builds so a shared Cargo target directory cannot overwrite the earlier binary.
+
+Microbenchmarks assert equal results on canonical jointly valid inputs first.
+They report 25 alternating paired blocks, after calibration/warmup. Original
+protobuf field parsing and topic codecs are extracted from the baseline; the
+ObjectPieces microbenchmark omits Snappy in both variants to isolate protobuf.
+Borrowing and normalized owned results are separate rows. Original lazy chunk
+slices are materialized to the same 64-view array as the new safe API. FFI rows
+reuse the actual FFI source, avoid output allocation where possible, and include
+context/scratch setup and metadata checks; they are not pure instruction timings.
+The old encoder in those diagnostic FFI rows still allocates: use the public API
+rows for the equal-output comparison, and the new public/FFI delta only as a cost
+indicator rather than an additive decomposition.
+
+Network measurements exercise actual loopback TCP/Noise/Yamux services, Waggle,
+Snappy, SSZ, splitting, Merkle branch checks and typed reconstruction. All 64
+chunks are transferred sequentially. Inputs are empty, 65 bytes and 1 MiB of
+seeded incompressible bytes. The signatures/proof are synthetic transport
+fixtures; cryptographic signature/proof verification, multi-hop scheduling and
+real network latency are outside this measurement. The harness calls the actual
+split/transport/decode/branch-check/join implementations, but does not invoke the
+node's Tracker/WoofHandle/ChainHandle task or its chain validation. NETWORK excludes
+connection setup; COLD starts before service creation and includes connection/subscription.
+Both validate exact reconstructed messages. Four separate process runs alternate
+Rust/asm order. The first two samples of each size/process are excluded. Inner
+samples form a process median; bootstrap intervals use these four block medians
+and are descriptive, not a universal no-regression guarantee on shared runners.
+`PHASE` records split and join timings for diagnosis; its small stdout overhead
+is included equally in the enclosing path timing. Never interpret noise as proof
+of equal speed. Actual CPU models, not runner OS labels, determine hardware diversity.
+
+Measured results: [2026-12-31 report](RESULTS.md).
