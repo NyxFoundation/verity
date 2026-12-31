@@ -201,7 +201,8 @@ it is on, moves there (`BeaconHandle::rejoin`): the channels of the old digest a
 and the new ones joined, `MetaData`'s number goes up, the record's `eth2`, `nfd`,
 `attnets` are signed again and `syncnets` removed where the fork has no sync committee,
 and `Status` and discovery go by the new digest. A node no longer has to be restarted
-across a fork. The specification's two epochs of both forks' channels are not kept: the
+across a fork, except that its Waggle subscriptions can be lost in the move ("What is not
+done"). The specification's two epochs of both forks' channels are not kept: the
 move is at the fork's first slot.
 
 A follower joins `compute_subscribed_subnets` — two of 64 by its record's identifier,
@@ -475,9 +476,22 @@ registration whose target is another validator has zero material and is taken as
   request for a chunk the peer announced — are not checked, and an `AggregateID` is not
   held to the aggregation committees before its header. Pushes do not prefer the peer
   with the fewest pending messages.
-- **A Waggle subscription is made once per peer**, when its first connection opens. When
-  that connection closes and another to the same peer stays, or the peer resets the
-  stream, it is not made again, and the peer's aggregates stop until it reconnects.
+- **A lost Waggle subscription is not made again** (#107). The stream is opened with a
+  peer's first connection and at a fork, and the peer's aggregates stop with it until every
+  connection to the peer has closed and one is made anew. It is lost when
+  - the connection it is on closes and another to the same peer stays. On libp2p 0.57
+    gossip to and from the peer, the votes included, stops at the same moment (#98), until
+    something wakes the connection that is left: the `Ping` of every 30 s does. On 0.56
+    the votes went on;
+  - the peer moves to the fork after this node, and so refuses a digest it is not on yet;
+  - several peers subscribe to one node at once: `libp2p-stream` holds one stream for the
+    caller and drops the next.
+
+  The last two come together at a fork. Fix this before a devnet that crosses into this
+  one.
+- **What peers say on Waggle waits without a bound** between the event buffer and the WOOF
+  task (`WoofHandle`), which validates one header at a time. A peer that sends faster than
+  that makes the queue grow.
 - **The Waggle draft is tentative.** Which end writes on a stream and how a message is
   framed are not in it; a later revision, or a later Silver, may settle either the
   other way (`verity_p2p::beacon::waggle`, "Which end writes").
