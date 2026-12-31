@@ -368,6 +368,10 @@ The fork after Heze, on top of the Heze node and in the same modules. The design
     this repository's 2,264 where the EIP's text says 2,404.
   - **`libp2p-stream` is pinned `=0.5.0-alpha`**: the release on libp2p 0.57's swarm.
     Another one brings a second swarm: move it with libp2p.
+  - **The stream a node subscribes with is opened again when it ends**, after 0.5 s and then
+    ever longer (`waggle::subscribe`). A subscription is refused in passing at every fork,
+    by the peer that has not moved yet, and dropped when several arrive at once. Do not
+    read a reset as a fault of the peer's.
   - Seen on the devnet, both ways: Verity verifies Silver's aggregates, and Silver logs
     Verity's whole (`aggregate from segments … received=64`). To check again:
     `RUST_LOG=info,verity_node::beacon::woof=debug` prints `aggregate pushed` and

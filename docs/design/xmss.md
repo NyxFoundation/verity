@@ -201,8 +201,7 @@ it is on, moves there (`BeaconHandle::rejoin`): the channels of the old digest a
 and the new ones joined, `MetaData`'s number goes up, the record's `eth2`, `nfd`,
 `attnets` are signed again and `syncnets` removed where the fork has no sync committee,
 and `Status` and discovery go by the new digest. A node no longer has to be restarted
-across a fork, except that its Waggle subscriptions can be lost in the move ("What is not
-done"). The specification's two epochs of both forks' channels are not kept: the
+across a fork. The specification's two epochs of both forks' channels are not kept: the
 move is at the fork's first slot.
 
 A follower joins `compute_subscribed_subnets` — two of 64 by its record's identifier,
@@ -247,6 +246,12 @@ joins it nor publishes on it — and is on the Waggle topic of the same name
   is decompressed. Neither the direction nor the framing is in the draft; both are what
   the devnet's other client does (below). Streams are `libp2p-stream` 0.5.0-alpha —
   the release on the swarm libp2p 0.57 brings; Waggle has no behaviour upstream.
+  A subscription lasts as long as its stream, and a stream ends for reasons that pass: its
+  connection closed while another to the peer stays, the peer has not moved to the fork
+  yet and refuses the new digest, or it dropped the stream because several arrived at
+  once. So the stream is opened again when it ends, after half a second to a second, and
+  after twice as long each time it ends again, up to 32 to 64 seconds. That bounds what a
+  peer that never accepts can cost, and what this node costs it.
 - **One task tracks and decides** (`verity_node::beacon::woof`). Per aggregate: the
   header, the chunks held, and per peer what it holds, what it was sent and what it was
   told. Its own aggregate is pushed, each chunk to two subscribed peers spread over all
@@ -400,6 +405,20 @@ Verity follower without keys or engine, peered with both.
   accepted every one. All 34 of its blocks were canonical, head and finality (epoch 2)
   were Silver's, and no stream or connection was lost.
 
+- **Across a change of fork digest** (2026-12-31, the same generation, `BLOB_SCHEDULE`
+  entries at epochs 2 and 4 put into the consensus configuration alone: the package cannot
+  start a network that crosses into this fork). A validating Verity with 64 keys and a
+  following one, beside two Silver nodes, slots 6 to 177. Both moved at the first slot of
+  each epoch. At the second change the follower was first and its subscription refused; it
+  was made again a second later. Aggregates went on between the two Verity nodes and from
+  Silver to both, and finality (epoch 3) was the same on all four.
+- **Silver does not subscribe again after such a change.** It accepts subscriptions to the
+  new topic and makes none, so it receives no aggregate any more, from the other Silver
+  node either. Whether it does at the fork itself is not known.
+- The follower was then killed and started again with its key, inside the ten seconds its
+  old QUIC connection takes to fail. The other Verity node subscribed at it again when that
+  connection was gone, and aggregates arrived from it from the next slot on.
+
 ## Compared with the specification again
 
 2026-12-22, the same commit (`4aa9b2e5`; neither the branch nor Silver's had moved). Every
@@ -476,19 +495,6 @@ registration whose target is another validator has zero material and is taken as
   request for a chunk the peer announced — are not checked, and an `AggregateID` is not
   held to the aggregation committees before its header. Pushes do not prefer the peer
   with the fewest pending messages.
-- **A lost Waggle subscription is not made again** (#107). The stream is opened with a
-  peer's first connection and at a fork, and the peer's aggregates stop with it until every
-  connection to the peer has closed and one is made anew. It is lost when
-  - the connection it is on closes and another to the same peer stays. On libp2p 0.57
-    gossip to and from the peer, the votes included, stops at the same moment (#98), until
-    something wakes the connection that is left: the `Ping` of every 30 s does. On 0.56
-    the votes went on;
-  - the peer moves to the fork after this node, and so refuses a digest it is not on yet;
-  - several peers subscribe to one node at once: `libp2p-stream` holds one stream for the
-    caller and drops the next.
-
-  The last two come together at a fork. Fix this before a devnet that crosses into this
-  one.
 - **What peers say on Waggle waits without a bound** between the event buffer and the WOOF
   task (`WoofHandle`), which validates one header at a time. A peer that sends faster than
   that makes the queue grow.

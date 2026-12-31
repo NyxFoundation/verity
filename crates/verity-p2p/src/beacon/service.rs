@@ -667,7 +667,7 @@ impl Service {
                 cause,
                 ..
             } => {
-                self.waggle.close(&peer_id);
+                self.waggle.disconnected(&peer_id);
                 self.emit_control(BeaconEvent::PeerDisconnected {
                     peer: peer_id,
                     direction: Direction::of(&endpoint),
@@ -707,6 +707,10 @@ impl Service {
                     .behaviour_mut()
                     .gossipsub
                     .set_alive(peer, connection, alive);
+                // Its subscription may be on the connection that no longer answers.
+                if !alive {
+                    self.waggle.open(peer);
+                }
             }
             SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(gossipsub::Event::Message {
                 propagation_source,

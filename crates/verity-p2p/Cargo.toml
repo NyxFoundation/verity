@@ -34,6 +34,7 @@ libssz.workspace = true
 libssz-derive.workspace = true
 libssz-merkle.workspace = true
 libssz-types.workspace = true
+rand.workspace = true
 sha2.workspace = true
 snap.workspace = true
 tokio.workspace = true
