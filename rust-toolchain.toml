@@ -2,5 +2,6 @@
 # (cf. mdBook 0.4.40). Bump deliberately; CI installs whatever is pinned here.
 [toolchain]
 channel = "1.97.1"
-components = ["rustfmt", "clippy"]
+# leanVM's vendored assembly build also needs llvm-objcopy, including in Docker.
+components = ["rustfmt", "clippy", "llvm-tools-preview"]
 profile = "minimal"
