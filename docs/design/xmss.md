@@ -1,6 +1,6 @@
 ---
 title: leanXMSS on the beacon chain
-last_updated: 2026-12-23
+last_updated: 2026-12-31
 tags:
   - xmss
   - waggle
@@ -244,8 +244,8 @@ joins it nor publishes on it — and is on the Waggle topic of the same name
   for a peer on the stream *that peer* opened; it reads on both. Messages are length-
   prefixed protobuf, `pieces` Snappy-compressed and held to the EIP's limits before it
   is decompressed. Neither the direction nor the framing is in the draft; both are what
-  the devnet's other client does (below). Streams are `libp2p-stream` 0.4.0-alpha —
-  the release on the swarm libp2p 0.56 brings; Waggle has no behaviour upstream.
+  the devnet's other client does (below). Streams are `libp2p-stream` 0.5.0-alpha —
+  the release on the swarm libp2p 0.57 brings; Waggle has no behaviour upstream.
 - **One task tracks and decides** (`verity_node::beacon::woof`). Per aggregate: the
   header, the chunks held, and per peer what it holds, what it was sent and what it was
   told. Its own aggregate is pushed, each chunk to two subscribed peers spread over all
@@ -390,7 +390,14 @@ Verity follower without keys or engine, peered with both.
   Silver's, proposed three blocks, and finality advanced (justified 211, finalized 209).
   Whether a Silver proposer then *used* a Verity aggregate is not shown by this: Silver
   includes the votes it heard on the subnets either way.
-- Between two Verity nodes the path is tested both ways (`beacon_two_nodes.rs`).
+- Between two Verity nodes the path is tested both ways (`beacon_two_nodes.rs`), and the
+  whole task over real sockets (`woof/network_tests.rs`): pushed, relayed, reconstructed.
+- **Again on libp2p 0.57** (2026-12-31, a fresh enclave, Silver at `a180a1f0`, on Linux and
+  so without the UDP relay): Verity took the 64 validators of the third Silver node at slot
+  14 and ran to slot 132, peered with the other two over QUIC. Both Silver nodes
+  reconstructed all 58 of the aggregates it pushed; it reconstructed 85 of theirs and
+  accepted every one. All 34 of its blocks were canonical, head and finality (epoch 2)
+  were Silver's, and no stream or connection was lost.
 
 ## Compared with the specification again
 
@@ -468,6 +475,9 @@ registration whose target is another validator has zero material and is taken as
   request for a chunk the peer announced — are not checked, and an `AggregateID` is not
   held to the aggregation committees before its header. Pushes do not prefer the peer
   with the fewest pending messages.
+- **A Waggle subscription is made once per peer**, when its first connection opens. When
+  that connection closes and another to the same peer stays, or the peer resets the
+  stream, it is not made again, and the peer's aggregates stop until it reconnects.
 - **The Waggle draft is tentative.** Which end writes on a stream and how a message is
   framed are not in it; a later revision, or a later Silver, may settle either the
   other way (`verity_p2p::beacon::waggle`, "Which end writes").

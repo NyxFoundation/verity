@@ -58,7 +58,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use discv5::enr::EnrKey as _;
+use ::enr::EnrKey as _;
 use libssz::{SszDecode, SszEncode};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
@@ -72,6 +72,7 @@ use verity_p2p::beacon::{
     GOODBYE_IRRELEVANT_NETWORK, GossipKind, MAX_REQUEST_BLOCKS, MessageId, MetaData, Request,
     Response, Status, StatusChannel, VERDICT_WINDOW,
 };
+use verity_p2p::gossip::limits::MAX_PUBLISH_MESSAGES;
 use verity_p2p::multiaddr::Protocol;
 use verity_p2p::{Multiaddr, PeerId, identity::Keypair};
 use verity_types::beacon::{Epoch, ExecutionAddress, ForkDigest, SignedBeaconBlock};
@@ -143,6 +144,12 @@ const TARGET_PEERS: usize = 16;
 
 /// How long a discovered peer is left alone after a dial, answered or not.
 const REDIAL_AFTER: Duration = Duration::from_secs(60);
+
+/// How many network events may wait for the peer task: the burst the chain task's queue is
+/// sized for, and beside it the most messages one gossip RPC brings. An event over this is
+/// lost for good, because gossipsub has already counted its message as seen. What the chain
+/// task then has no room for is dropped at its own queue.
+const EVENT_BUFFER: usize = chain::QUEUE + MAX_PUBLISH_MESSAGES;
 
 /// How long a payload waits for its columns to arrive by gossip before the peer that
 /// forwarded it is asked for them: they are published alongside it.
@@ -396,7 +403,7 @@ impl BeaconNode {
         };
         // The record's identifier is its key's, so it is known before the record is
         // made — and the subnets the record names follow from it.
-        let node_id: Bytes32 = discv5::enr::NodeId::from(
+        let node_id: Bytes32 = ::enr::NodeId::from(
             enr::record_key(&config.keypair)
                 .map_err(unsupported("ENR"))?
                 .public(),
@@ -441,8 +448,7 @@ impl BeaconNode {
         let update_key = enr::record_key(&config.keypair).map_err(unsupported("ENR"))?;
         let mut network = BeaconConfig::new(config.keypair, listen, fork_digest);
         network.peers = config.peers;
-        // Room for the same burst the chain task's queue is sized for.
-        network.event_buffer = 2048;
+        network.event_buffer = EVENT_BUFFER;
         network.topics = joined.topics.clone();
         network.waggle = joined.waggle.clone();
         network.metadata = joined.metadata.clone();

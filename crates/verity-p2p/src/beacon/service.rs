@@ -571,7 +571,8 @@ impl Service {
         for kind in &topics {
             if moved || !self.topics.contains(kind) {
                 let topic = GossipTopic::new(*kind, fork_digest);
-                // Refused only by a subscription filter, and none is set.
+                // Refused only by the topic filter, which allows every topic of this network
+                // (`gossip::limits`).
                 let _ = gossipsub.subscribe(&IdentTopic::new(topic.to_string()));
             }
         }

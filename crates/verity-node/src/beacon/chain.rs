@@ -76,7 +76,7 @@ use super::engine::EngineClient;
 /// further (the lean node's channel ③): a node that cannot keep up re-syncs by range.
 /// Sized for the burst a slot brings at its attestation deadline, when every sync-committee
 /// member's message and every attester's vote arrive together.
-const QUEUE: usize = 2048;
+pub(super) const QUEUE: usize = 2048;
 
 /// Envelopes kept while their block, or the columns of its blobs, are still on their way:
 /// a payload is gossiped within the same instant as its block and its columns, and can
@@ -820,6 +820,42 @@ pub fn spawn(
         },
         tokio::task::spawn_blocking(move || task.run()),
     )
+}
+
+#[cfg(test)]
+impl ChainHandle {
+    /// A handle with no chain behind it: every gossip message is accepted, and handed to
+    /// the caller. Another command is left unanswered.
+    pub(super) fn accepting() -> (Self, mpsc::UnboundedReceiver<Gossip>) {
+        let (commands, mut queue) = mpsc::channel(QUEUE);
+        let (accepted, messages) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(command) = queue.recv().await {
+                if let Command::Gossip(message, reply) = command {
+                    let _ = accepted.send(*message);
+                    let _ = reply.send(Ok(()));
+                }
+            }
+        });
+        let (_, view) = watch::channel(ChainView {
+            head: Head {
+                root: ZERO_HASH,
+                slot: Slot(0),
+                payload_status: PayloadStatus::Empty,
+            },
+            justified: Checkpoint::default(),
+            finalized: Checkpoint::default(),
+            finalized_slot: Slot(0),
+            served_from: Slot(0),
+            optimistic: false,
+        });
+        let handle = Self {
+            commands,
+            view,
+            custody: Arc::from(Vec::new()),
+        };
+        (handle, messages)
+    }
 }
 
 /// The wall clock, read in slots.
