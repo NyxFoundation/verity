@@ -510,7 +510,9 @@ registration whose target is another validator has zero material and is taken as
     every connection to it has closed. With two live connections under load, gossip with
     it can stop in both directions.
   - `publish` succeeds all the while. The log warns `one of several connections to a peer
-    closed`. Restarting the node, or closing every connection to the peer, cures it.
+    closed`. Closing every connection to the peer and connecting again cures it, and so
+    does stopping the node for 45 s. Started again at once after a kill, over QUIC, it did
+    not hear the go peer: the peer still held the old connection.
   - Waggle goes on: its subscriptions are made again.
 - **What peers say on Waggle waits without a bound** between the event buffer and the WOOF
   task (`WoofHandle`), which validates one header at a time. A peer that sends faster than
