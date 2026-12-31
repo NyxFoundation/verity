@@ -80,6 +80,11 @@ const RENEW_AFTER: Duration = Duration::from_millis(500);
 /// The longest that wait grows by doubling. A stream that lasted this long starts it over.
 const RENEW_AFTER_MAX: Duration = Duration::from_secs(32);
 
+/// How long a subscription may bring nothing before it is made again: three slots. A
+/// subscriber is told of an aggregate in nearly every slot, and TCP takes many minutes to
+/// find a connection dead. Nothing is lost when the peer was only quiet.
+const QUIET: Duration = Duration::from_secs(36);
+
 /// `ObjectPieces`: what is said about one object. `pieces` is uncompressed here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectPieces {
@@ -202,14 +207,16 @@ async fn read_frame<T: AsyncRead + Unpin + Send>(io: &mut T) -> io::Result<Vec<u
     Ok(body)
 }
 
-/// Reads `ObjectPieces` until the stream ends or says something malformed, which ends it.
+/// Reads `ObjectPieces` until the stream ends, says something malformed, which ends it, or
+/// brings no message for as long as `patience`.
 async fn read_pieces<T: AsyncRead + Unpin + Send>(
     mut io: T,
     source: PeerId,
     kind: GossipKind,
     events: mpsc::Sender<BeaconEvent>,
+    patience: Duration,
 ) {
-    while let Ok(body) = read_frame(&mut io).await {
+    while let Ok(Ok(body)) = tokio::time::timeout(patience, read_frame(&mut io)).await {
         let Ok(message) = ObjectPieces::decode(&body) else {
             return;
         };
@@ -222,8 +229,8 @@ async fn read_pieces<T: AsyncRead + Unpin + Send>(
     }
 }
 
-/// Keeps this node subscribed to `kind` at `peer`: opens a stream, reads it to its end, and
-/// opens another.
+/// Keeps this node subscribed to `kind` at `peer`: opens a stream, reads it to its end or
+/// until it was [`QUIET`], and opens another.
 ///
 /// A stream ends for reasons that pass — its connection closed while another to the peer
 /// stays, the peer has not moved to this fork yet, or it dropped the stream because several
@@ -245,7 +252,7 @@ async fn subscribe(
         if let Ok(mut stream) = control.open_stream(peer, PROTOCOL).await
             && write_frame(&mut stream, &subscription).await.is_ok()
         {
-            read_pieces(stream, peer, kind, events.clone()).await;
+            read_pieces(stream, peer, kind, events.clone(), QUIET).await;
         }
         wait = next_wait(wait, started.elapsed());
         // Spread, so that peers dropped together do not come back together.
@@ -370,7 +377,8 @@ impl Waggle {
                 }
             };
             tokio::select! {
-                () = read_pieces(read, peer, kind, events) => {}
+                // A subscriber need not say anything.
+                () = read_pieces(read, peer, kind, events, Duration::MAX) => {}
                 () = writing => {}
             }
             // A later stream of the same peer and channel has taken the place: it stays.
@@ -441,6 +449,8 @@ impl Waggle {
 
 #[cfg(test)]
 mod tests {
+    use futures::{StreamExt, TryStreamExt};
+
     use super::*;
 
     #[test]
@@ -454,6 +464,36 @@ mod tests {
         let doubled = [500, 1000, 2000, 4000, 8000, 16_000, 32_000, 32_000];
         assert_eq!(millis, doubled);
         assert_eq!(next_wait(RENEW_AFTER_MAX, RENEW_AFTER_MAX), RENEW_AFTER);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn should_give_a_subscription_up_when_it_was_quiet_for_three_slots() {
+        let message = ObjectPieces {
+            object_id: vec![1],
+            metadata: None,
+            pieces: None,
+        };
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &message.encode()).await.unwrap();
+        let slot = Duration::from_secs(12);
+        // Five messages, one every second slot, and then nothing.
+        let frames = futures::stream::repeat(frame)
+            .take(5)
+            .then(async |frame| {
+                tokio::time::sleep(2 * slot).await;
+                Ok::<_, io::Error>(frame)
+            })
+            .chain(futures::stream::pending());
+        let stream = Box::pin(frames).into_async_read();
+        let (events, mut heard) = mpsc::channel(8);
+        let kind = GossipKind::AggregateAndProof;
+        let started = Instant::now();
+        read_pieces(stream, PeerId::random(), kind, events, QUIET).await;
+        assert_eq!(
+            started.elapsed().as_secs(),
+            (5 * 2 * slot + QUIET).as_secs()
+        );
+        assert_eq!(std::iter::from_fn(|| heard.try_recv().ok()).count(), 5);
     }
 
     #[tokio::test]

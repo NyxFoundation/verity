@@ -303,6 +303,30 @@ async fn should_ask_a_peer_that_refuses_less_and_less_often() {
     assert!((3..=5).contains(&asked), "asked {asked} times in 10 s");
 }
 
+/// A peer that keeps the stream and says nothing on it may be gone, on a connection that
+/// did not close.
+#[tokio::test]
+async fn should_subscribe_again_after_three_slots_without_a_message() {
+    let node = node(TCP).await;
+    let mut peer = raw_peer();
+    let mut incoming = peer
+        .behaviour()
+        .new_control()
+        .accept(WAGGLE)
+        .expect("the only acceptor");
+    connect(&mut peer, &node).await;
+    tokio::spawn(async move {
+        loop {
+            peer.select_next_some().await;
+        }
+    });
+    let _first = incoming.next().await.expect("a subscription");
+    let quiet = tokio::time::Instant::now();
+    let again = timeout(Duration::from_secs(45), incoming.next()).await;
+    assert!(matches!(again, Ok(Some(_))), "not subscribed again");
+    assert!(quiet.elapsed() > Duration::from_secs(35), "too early");
+}
+
 /// Opening a stream to a peer that is gone would dial it.
 #[tokio::test]
 async fn should_leave_a_peer_alone_once_it_has_disconnected() {
