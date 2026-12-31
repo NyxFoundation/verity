@@ -7455,6 +7455,8 @@ dependencies = [
  "sha2 0.10.9",
  "snap",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "verity-types",
 ]
 
