@@ -7,11 +7,9 @@
 //! [`anonymous_behaviour`] is the one way to a behaviour.
 
 use libp2p::gossipsub::{
-    Behaviour, ConfigBuilder, MaxCountSubscriptionFilter, MessageAuthenticity, TopicHash,
-    TopicSubscriptionFilter,
+    Behaviour, ConfigBuilder, IdentityTransform, MaxCountSubscriptionFilter, MessageAuthenticity,
+    TopicHash, TopicSubscriptionFilter,
 };
-
-use super::one_stream;
 
 /// The most messages one gossip RPC may publish; an RPC over it closes the peer's stream.
 ///
@@ -59,7 +57,7 @@ const MAX_TOPIC_LEN: usize = 128;
 const SEND_QUEUE_LEN: usize = 1024;
 
 /// The gossipsub behaviour of both networks.
-pub type Gossipsub = one_stream::Behaviour;
+pub type Gossipsub = Behaviour<IdentityTransform, MaxCountSubscriptionFilter<TopicFilter>>;
 
 /// Keeps a subscription only when it names a topic of this network, `/{prefix}/…`, in at
 /// most [`MAX_TOPIC_LEN`] bytes. The others in the same RPC are kept: a peer may be on
@@ -98,7 +96,6 @@ pub(crate) fn anonymous_behaviour(
             max_subscriptions_per_request: MAX_PEER_TOPICS,
         },
     )
-    .map(one_stream::Behaviour::new)
 }
 
 fn limited(config: &mut ConfigBuilder) -> &mut ConfigBuilder {

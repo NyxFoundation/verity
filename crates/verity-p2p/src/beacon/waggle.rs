@@ -239,7 +239,7 @@ async fn subscribe(
     subscription: Vec<u8>,
     events: mpsc::Sender<BeaconEvent>,
 ) {
-    let mut wait = RENEW_AFTER;
+    let mut wait = Duration::ZERO;
     loop {
         let started = Instant::now();
         if let Ok(mut stream) = control.open_stream(peer, PROTOCOL).await
@@ -247,13 +247,18 @@ async fn subscribe(
         {
             read_pieces(stream, peer, kind, events.clone()).await;
         }
-        if started.elapsed() >= RENEW_AFTER_MAX {
-            wait = RENEW_AFTER;
-        }
+        wait = next_wait(wait, started.elapsed());
         // Spread, so that peers dropped together do not come back together.
         tokio::time::sleep(wait.mul_f64(rand::random_range(1.0..2.0))).await;
-        wait = (wait * 2).min(RENEW_AFTER_MAX);
     }
+}
+
+/// The wait after a stream that `lasted` so long, when the one before it was `former`.
+fn next_wait(former: Duration, lasted: Duration) -> Duration {
+    if lasted >= RENEW_AFTER_MAX {
+        return RENEW_AFTER;
+    }
+    (former * 2).clamp(RENEW_AFTER, RENEW_AFTER_MAX)
 }
 
 /// What is written to each subscribed peer, with the number of the stream it goes on.
@@ -437,6 +442,41 @@ impl Waggle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_wait_twice_as_long_each_time_until_a_stream_lasted() {
+        let short = Duration::from_secs(1);
+        let mut waits = vec![next_wait(Duration::ZERO, short)];
+        for _ in 0..7 {
+            waits.push(next_wait(waits[waits.len() - 1], short));
+        }
+        let millis: Vec<_> = waits.iter().map(Duration::as_millis).collect();
+        let doubled = [500, 1000, 2000, 4000, 8000, 16_000, 32_000, 32_000];
+        assert_eq!(millis, doubled);
+        assert_eq!(next_wait(RENEW_AFTER_MAX, RENEW_AFTER_MAX), RENEW_AFTER);
+    }
+
+    #[tokio::test]
+    async fn should_replace_the_subscription_at_a_peer_when_it_is_made_again() {
+        let control = libp2p_stream::Behaviour::new().new_control();
+        let (events, _events) = mpsc::channel(1);
+        let (control_events, _control_events) = mpsc::unbounded_channel();
+        let kinds = vec![GossipKind::AggregateAndProof];
+        let mut waggle = Waggle::new(control, kinds, [1; 4], events, control_events).unwrap();
+        let peer = PeerId::random();
+        waggle.open(peer);
+        let former = waggle.opened[&peer][0].clone();
+        waggle.open(peer);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !former.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the former subscription goes on");
+        assert_eq!(waggle.opened[&peer].len(), 1);
+        assert!(!waggle.opened[&peer][0].is_finished());
+    }
 
     #[test]
     fn should_encode_the_two_messages_as_the_schema_numbers_their_fields() {

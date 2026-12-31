@@ -100,7 +100,6 @@ pub mod behaviour;
 pub mod config;
 pub mod error;
 pub mod gossip;
-pub mod liveness;
 pub mod reqresp;
 pub mod service;
 pub mod wire;

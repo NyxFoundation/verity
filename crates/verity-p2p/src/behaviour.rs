@@ -4,7 +4,6 @@ use libp2p::swarm::NetworkBehaviour;
 use libp2p::{identify, identity, request_response};
 
 use crate::gossip;
-use crate::liveness;
 use crate::reqresp;
 use crate::reqresp::codec::Codec;
 use crate::reqresp::messages::Protocol;
@@ -23,8 +22,6 @@ pub struct Behaviour {
     pub identify: identify::Behaviour,
     /// Gossip, at leanSpec's parameters.
     pub gossipsub: gossip::limits::Gossipsub,
-    /// Whether an older connection to a peer still answers.
-    pub liveness: liveness::Behaviour,
     /// The status handshake.
     pub status: request_response::Behaviour<Codec>,
     /// Blocks by root.
@@ -42,7 +39,6 @@ impl Behaviour {
                     .with_agent_version(format!("verity/{}", env!("CARGO_PKG_VERSION"))),
             ),
             gossipsub: gossip::build_behaviour()?,
-            liveness: liveness::Behaviour::default(),
             status: reqresp::build_behaviour(Protocol::Status),
             blocks_by_root: reqresp::build_behaviour(Protocol::BlocksByRoot),
             blocks_by_range: reqresp::build_behaviour(Protocol::BlocksByRange),

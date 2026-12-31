@@ -3,7 +3,6 @@
 
 pub mod limits;
 pub mod message_id;
-pub mod one_stream;
 pub mod topic;
 
 use std::time::Duration;
