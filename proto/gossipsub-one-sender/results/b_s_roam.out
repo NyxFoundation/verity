@@ -1,0 +1,8 @@
+('base', 'tcp', 'tcp', 100) node->go at end 5 / 5  go->node at end 0 / 5  go noticed [[32.5], [31.8], [31.1], [30.4], [39.9]] n->go gap [56.0, 91.0, 91.0, 52.0, 91.0]
+('base', 'tcp', 'tcp', 4000) node->go at end 5 / 5  go->node at end 0 / 5  go noticed [[32.5], [31.8], [31.1], [30.4], [39.9]] n->go gap [53.0, 57.0, 53.0, 51.0, 53.0]
+('base', 'tcp', 'quic', 100) node->go at end 4 / 5  go->node at end 0 / 5  go noticed [[32.5], [31.8], [31.1], [30.4], [39.9]] n->go gap [1.0, 53.0, 54.0, 51.0, 101.0]
+('base', 'tcp', 'quic', 4000) node->go at end 3 / 5  go->node at end 0 / 5  go noticed [[32.5], [31.8], [31.1], [30.4], [39.9]] n->go gap [53.0, 101.0, 54.0, 101.0, 50.0]
+('base', 'quic', 'quic', 100) node->go at end 5 / 5  go->node at end 0 / 5  go noticed [[10.0], [10.0], [10.0], [10.0], [10.0]] n->go gap [23.0, 22.0, 22.0, 21.0, 20.0]
+('base', 'quic', 'quic', 4000) node->go at end 5 / 5  go->node at end 0 / 5  go noticed [[12.0], [11.3], [10.6], [13.9], [13.2]] n->go gap [11.0, 10.0, 10.0, 13.0, 12.0]
+('base', 'quic', 'tcp', 100) node->go at end 5 / 5  go->node at end 0 / 5  go noticed [[10.0], [10.0], [10.0], [10.0], [10.0]] n->go gap [23.0, 1.0, 22.0, 21.0, 20.0]
+('base', 'quic', 'tcp', 4000) node->go at end 5 / 5  go->node at end 0 / 5  go noticed [[12.0], [11.3], [10.6], [13.9], [13.2]] n->go gap [11.0, 10.0, 10.0, 13.0, 12.0]

@@ -1,0 +1,8 @@
+base go rate 700000 two=0: n->p 1693/9236 gap (6.0, 43.0) | p->n 449/449 gap (0, 0) 1i1o conns 1
+base go rate 700000 two=1: n->p 307/2332 gap (74.0, 1.0) | p->n 75/449 gap (74.0, 0.9) 0i0o/0i0o conns 1
+base go rate 1300000 two=0: n->p 3431/9305 gap (4.0, 63.0) | p->n 449/449 gap (0, 0) 1i1o conns 1
+base go rate 1300000 two=1: n->p 737/2356 gap (74.0, 1.0) | p->n 75/449 gap (74.0, 0.9) 0i0o/0i0o conns 1
+base base rate 700000 two=0: n->p 1679/9305 gap (6.0, 12.0) | p->n 450/450 gap (1.0, 34.0) None conns 1
+base base rate 700000 two=1: n->p 5228/9305 gap (8.0, 48.0) | p->n 450/450 gap (0, 0) None conns 1
+base base rate 1300000 two=0: n->p 4034/9305 gap (5.0, 16.0) | p->n 450/450 gap (0, 0) None conns 1
+base base rate 1300000 two=1: n->p 8472/9305 gap (1.0, 73.0) | p->n 450/450 gap (0, 0) None conns 1

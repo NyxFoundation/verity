@@ -1,0 +1,6 @@
+fix seed 1.0: p->n at end True gap (17.0, 16.5) (last op at 206) go: respawn 0 max-backoff 0 open-err 0 dup-in 1 already 12 streams 0i1o/0i0o/0i0o/1i0o/0i0o/0i0o
+fix seed 1.1: p->n at end True gap (17.0, 16.5) (last op at 206) go: respawn 0 max-backoff 0 open-err 0 dup-in 1 already 12 streams 0i1o/0i0o/0i0o/1i0o/0i0o/0i0o
+fix seed 1.2: p->n at end True gap (17.0, 16.5) (last op at 206) go: respawn 0 max-backoff 0 open-err 0 dup-in 2 already 12 streams 0i1o/0i0o/0i0o/1i0o/0i0o/0i0o
+fix seed 1.3: p->n at end True gap (17.0, 16.5) (last op at 206) go: respawn 0 max-backoff 0 open-err 0 dup-in 1 already 12 streams 0i1o/0i0o/0i0o/1i0o/0i0o/0i0o
+fix seed 1.4: p->n at end True gap (17.0, 16.5) (last op at 206) go: respawn 0 max-backoff 0 open-err 0 dup-in 1 already 12 streams 0i1o/0i0o/0i0o/1i0o/0i0o/0i0o
+fix seed 1.5: p->n at end True gap (17.0, 16.5) (last op at 206) go: respawn 0 max-backoff 0 open-err 0 dup-in 1 already 12 streams 0i1o/0i0o/0i0o/1i0o/0i0o/0i0o

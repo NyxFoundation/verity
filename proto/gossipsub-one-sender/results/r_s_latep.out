@@ -1,0 +1,6 @@
+fix   tcp pubsub 4s late, second connection after it=1: n->p 641 pub 650 err 0 | p->n 649 pub 640 0i0o/1i1o
+fix   tcp pubsub 4s late, second connection after it=0: n->p 0 pub 0 err 650 | p->n 0 pub 640 0i0o
+fix   tcp pubsub 0s late, second connection after it=1: n->p 650 pub 650 err 0 | p->n 649 pub 649 1i1o/0i0o
+fix   quic pubsub 4s late, second connection after it=1: n->p 641 pub 650 err 0 | p->n 649 pub 640 0i0o/1i1o
+fix   quic pubsub 4s late, second connection after it=0: n->p 0 pub 0 err 650 | p->n 0 pub 640 0i0o
+fix   quic pubsub 0s late, second connection after it=1: n->p 650 pub 650 err 0 | p->n 649 pub 649 1i1o/0i0o

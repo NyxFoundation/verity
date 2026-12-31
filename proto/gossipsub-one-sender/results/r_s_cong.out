@@ -1,0 +1,8 @@
+fix go rate 700000 two=0: n->p 1695/9236 gap (6.0, 43.0) | p->n 449/449 gap (0, 0) 1i1o conns 1
+fix go rate 700000 two=1: n->p 1697/9236 gap (6.0, 43.0) | p->n 449/449 gap (0, 0) 1i1o/0i0o conns 1
+fix go rate 1300000 two=0: n->p 3493/9305 gap (4.0, 71.0) | p->n 449/449 gap (0, 0) 1i1o conns 1
+fix go rate 1300000 two=1: n->p 3471/9305 gap (4.0, 71.0) | p->n 449/449 gap (0, 0) 1i1o/0i0o conns 1
+fix fix rate 700000 two=0: n->p 1741/9305 gap (8.0, 3.0) | p->n 450/450 gap (1.0, 28.0) None conns 1
+fix fix rate 700000 two=1: n->p 1636/9305 gap (7.0, 4.0) | p->n 450/450 gap (1.0, 62.0) None conns 1
+fix fix rate 1300000 two=0: n->p 3814/9305 gap (4.0, 62.0) | p->n 450/450 gap (0, 0) None conns 1
+fix fix rate 1300000 two=1: n->p 4025/9305 gap (4.0, 54.0) | p->n 450/450 gap (0, 0) None conns 1

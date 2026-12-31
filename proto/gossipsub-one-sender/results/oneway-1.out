@@ -1,0 +1,16 @@
+packets to peer lost on the older: ('base', 'go', 'tcp') n->p gap 52.0 True | p->n gap 119.0 False
+packets from peer lost on the older: ('base', 'go', 'tcp') n->p gap 52.0 True | p->n gap 119.0 False
+packets to peer lost on the older: ('base', 'go', 'quic') n->p gap 22.0 True | p->n gap 109.0 False
+packets from peer lost on the older: ('base', 'go', 'quic') n->p gap 9.0 True | p->n gap 119.0 False
+packets to peer lost on the older: ('base', 'base', 'tcp') n->p gap 112.0 True | p->n gap 112.0 True
+packets from peer lost on the older: ('base', 'base', 'tcp') n->p gap 1.0 True | p->n gap 23.0 True
+packets to peer lost on the older: ('base', 'base', 'quic') n->p gap 22.0 True | p->n gap 13.0 True
+packets from peer lost on the older: ('base', 'base', 'quic') n->p gap 0 True | p->n gap 20.0 True
+packets to peer lost on the older: ('fix', 'go', 'tcp') n->p gap 13.0 True | p->n gap 31.0 True
+packets from peer lost on the older: ('fix', 'go', 'tcp') n->p gap 13.0 True | p->n gap 31.0 True
+packets to peer lost on the older: ('fix', 'go', 'quic') n->p gap 20.0 True | p->n gap 10.0 True
+packets from peer lost on the older: ('fix', 'go', 'quic') n->p gap 0 True | p->n gap 19.0 True
+packets to peer lost on the older: ('fix', 'base', 'tcp') n->p gap 13.0 True | p->n gap 22.0 True
+packets from peer lost on the older: ('fix', 'base', 'tcp') n->p gap 13.0 True | p->n gap 23.0 True
+packets to peer lost on the older: ('fix', 'base', 'quic') n->p gap 18.0 True | p->n gap 9.0 True
+packets from peer lost on the older: ('fix', 'base', 'quic') n->p gap 0 True | p->n gap 11.0 True

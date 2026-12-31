@@ -1,0 +1,8 @@
+('base', 'tcp', 'tcp', 'after') Waggle heard again after s (dialer, dialed): [(None, None), (None, None), (None, None), (None, None), (None, None), (None, None)]
+('base', 'tcp', 'quic', 'after') Waggle heard again after s (dialer, dialed): [(None, None), (None, None), (None, None), (None, None), (None, None), (None, None)]
+('base', 'tcp', 'tcp', 'before') Waggle heard again after s (dialer, dialed): [(None, None), (None, None), (None, None), (None, None), (None, None), (None, None)]
+('base', 'tcp', 'quic', 'before') Waggle heard again after s (dialer, dialed): [(None, None), (None, None), (None, None), (None, None), (None, None), (None, None)]
+('fix', 'tcp', 'tcp', 'after') Waggle heard again after s (dialer, dialed): [(None, None), (None, None), (None, None), (None, None), (None, None), (None, None)]
+('fix', 'tcp', 'quic', 'after') Waggle heard again after s (dialer, dialed): [(None, None), (None, None), (None, None), (None, None), (None, None), (None, None)]
+('fix', 'tcp', 'tcp', 'before') Waggle heard again after s (dialer, dialed): [(None, None), (None, None), (None, None), (None, None), (None, None), (None, None)]
+('fix', 'tcp', 'quic', 'before') Waggle heard again after s (dialer, dialed): [(None, None), (None, None), (None, None), (None, None), (None, None), (None, None)]

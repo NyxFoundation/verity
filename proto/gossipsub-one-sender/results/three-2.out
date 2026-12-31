@@ -1,0 +1,12 @@
+3 connections, (0, 2) die: base go   n->p gap 0 end=True | p->n gap 99.0 end=False
+3 connections, (0, 2) die: fix  go   n->p gap 20.0 end=True | p->n gap 39.0 end=True
+3 connections, (0, 2) die: base base n->p gap 99.0 end=False | p->n gap 99.0 end=False
+3 connections, (0, 2) die: fix  base n->p gap 20.0 end=True | p->n gap 25.0 end=True
+3 connections, (0, 1) die: base go   n->p gap 99.0 end=False | p->n gap 99.0 end=False
+3 connections, (0, 1) die: fix  go   n->p gap 10.0 end=True | p->n gap 39.0 end=True
+3 connections, (0, 1) die: base base n->p gap 99.0 end=False | p->n gap 99.0 end=False
+3 connections, (0, 1) die: fix  base n->p gap 10.0 end=True | p->n gap 42.0 end=True
+3 connections, (1, 2) die: base go   n->p gap 99.0 end=False | p->n gap 99.0 end=False
+3 connections, (1, 2) die: fix  go   n->p gap 0 end=True | p->n gap 0 end=True
+3 connections, (1, 2) die: base base n->p gap 0 end=True | p->n gap 0 end=True
+3 connections, (1, 2) die: fix  base n->p gap 0 end=True | p->n gap 0 end=True

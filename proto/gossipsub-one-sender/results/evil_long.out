@@ -1,0 +1,4 @@
+30 peers, never read, churn every 1.05 s: base rss MB every 60 s [10, 28, 30, 31, 32, 33, 34, 35, 36, 37, 38] last 38 cpu 26.0s
+30 peers, never read, churn every 1.05 s: fix rss MB every 60 s [11, 27, 35, 49, 53, 54, 55, 55, 56, 57, 59] last 59 cpu 20.0s
+30 peers, never read, churnopen every 1.05 s: base rss MB every 60 s [10, 26, 29, 30, 32, 33, 33, 34, 35, 36, 37] last 37 cpu 26.4s
+30 peers, never read, churnopen every 1.05 s: fix rss MB every 60 s [11, 27, 35, 49, 53, 54, 55, 56, 57, 58, 59] last 59 cpu 19.7s

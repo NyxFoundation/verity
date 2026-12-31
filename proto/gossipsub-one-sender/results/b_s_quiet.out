@@ -1,0 +1,8 @@
+base go tcp+tcp ping=0 publishing_before=0: 1i1o/0i0o after newer closed gap (0, 0) end=True heard 400 pub 400 err 0
+base go tcp+tcp ping=0 publishing_before=1: 1i1o/0i0o after newer closed gap (0, 0) end=True heard 710 pub 710 err 0
+base go tcp+quic ping=0 publishing_before=0: 1i1o/0i0o after newer closed gap (0, 0) end=True heard 400 pub 400 err 0
+base go tcp+quic ping=0 publishing_before=1: 1i1o/0i0o after newer closed gap (0, 0) end=True heard 790 pub 790 err 0
+base base tcp+tcp ping=0 publishing_before=0:  after newer closed gap (0, 0) end=True heard 400 pub 400 err 0
+base base tcp+tcp ping=0 publishing_before=1:  after newer closed gap (0, 0) end=True heard 710 pub 710 err 0
+base base tcp+quic ping=0 publishing_before=0:  after newer closed gap (0, 0) end=True heard 400 pub 400 err 0
+base base tcp+quic ping=0 publishing_before=1:  after newer closed gap (0, 0) end=True heard 790 pub 790 err 0

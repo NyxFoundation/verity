@@ -1,0 +1,18 @@
+base go   rate  400000 two=1: n->p   233 gap (97.0, 3.0) all-gap (96.0, 4.0) | p->n 75/574 gap (99.0, 0.9) end=False 0i0o/0i0o
+prev go   rate  400000 two=1: n->p  1345 gap (5.0, 80.0) all-gap (0, 0) | p->n 574/574 gap (0, 0) end=True 1i1o/0i0o
+fix  go   rate  400000 two=1: n->p  1348 gap (5.0, 59.0) all-gap (0, 0) | p->n 574/574 gap (0, 0) end=True 1i1o/0i0o
+base base rate  400000 two=1: n->p  2464 gap (8.0, 37.0) all-gap (0, 0) | p->n 575/575 gap (2.0, 78.0) end=True 
+prev base rate  400000 two=1: n->p  1288 gap (11.0, 8.0) all-gap (0, 0) | p->n 570/575 gap (2.0, 55.0) end=True 
+fix  base rate  400000 two=1: n->p  1332 gap (11.0, 8.0) all-gap (0, 0) | p->n 575/575 gap (3.0, 79.0) end=True 
+base go   rate  200000 two=1: n->p   185 gap (93.0, 7.0) all-gap (93.0, 7.0) | p->n 75/574 gap (99.0, 0.9) end=False 0i0o/0i0o
+prev go   rate  200000 two=1: n->p   746 gap (10.0, 84.0) all-gap (1.0, 72.0) | p->n 574/574 gap (0, 0) end=True 1i1o/0i0o
+fix  go   rate  200000 two=1: n->p   746 gap (10.0, 84.0) all-gap (1.0, 72.0) | p->n 574/574 gap (0, 0) end=True 1i1o/0i0o
+base base rate  200000 two=1: n->p  1453 gap (10.0, 70.0) all-gap (0, 0) | p->n 575/575 gap (8.0, 79.0) end=True 
+prev base rate  200000 two=1: n->p   665 gap (18.0, 46.0) all-gap (0, 0) | p->n 575/575 gap (6.0, 46.0) end=True 
+fix  base rate  200000 two=1: n->p   653 gap (20.0, 46.0) all-gap (0, 0) | p->n 575/575 gap (5.0, 46.0) end=True 
+base go   rate  100000 two=1: n->p   112 gap (97.0, 3.0) all-gap (86.0, 14.0) | p->n 75/574 gap (99.0, 1.0) end=False 0i0o/0i0o
+prev go   rate  100000 two=1: n->p   422 gap (10.0, 73.0) all-gap (1.0, 46.0) | p->n 574/574 gap (0, 0) end=True 1i1o/0i0o
+fix  go   rate  100000 two=1: n->p   420 gap (10.0, 62.0) all-gap (0, 0) | p->n 574/574 gap (0, 0) end=True 1i1o/0i0o
+base base rate  100000 two=1: n->p   652 gap (16.0, 84.0) all-gap (0, 0) | p->n 575/575 gap (4.0, 77.0) end=True 
+prev base rate  100000 two=1: n->p   338 gap (33.0, 67.0) all-gap (1.0, 67.0) | p->n 575/575 gap (0, 0) end=True 
+fix  base rate  100000 two=1: n->p   364 gap (31.0, 68.0) all-gap (1.0, 0.0) | p->n 575/570 gap (1.0, 77.0) end=True 

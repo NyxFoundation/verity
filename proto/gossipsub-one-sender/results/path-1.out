@@ -1,0 +1,48 @@
+base peer=go   tcp+tcp older close : node->peer longest gap  22.0s flowing_at_end=True | peer->node gap  74.0s flowing_at_end=False | conns 1 1 1i1o
+base peer=go   tcp+tcp older silent: node->peer longest gap  52.0s flowing_at_end=True | peer->node gap  74.0s flowing_at_end=False | conns 1 1 1i1o
+base peer=go   tcp+tcp newer close : node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 1i1o
+base peer=go   tcp+tcp newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 1i1o
+base peer=go   tcp+quic older close : node->peer longest gap     0s flowing_at_end=True | peer->node gap  74.0s flowing_at_end=False | conns 1 1 1i1o
+base peer=go   tcp+quic older silent: node->peer longest gap  74.0s flowing_at_end=False | peer->node gap  74.0s flowing_at_end=False | conns 1 1 0i1o
+base peer=go   tcp+quic newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 1i1o
+base peer=go   quic+tcp older silent: node->peer longest gap  22.0s flowing_at_end=True | peer->node gap  74.0s flowing_at_end=False | conns 1 1 1i1o
+base peer=go   quic+tcp newer close : node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 1i1o
+base peer=go   quic+tcp newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 1i1o
+base peer=go   quic+quic older silent: node->peer longest gap  22.0s flowing_at_end=True | peer->node gap  74.0s flowing_at_end=False | conns 1 1 1i1o
+base peer=go   quic+quic newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 1i1o
+base peer=base tcp+tcp older close : node->peer longest gap  22.0s flowing_at_end=True | peer->node gap  22.0s flowing_at_end=True | conns 1 1 
+base peer=base tcp+tcp older silent: node->peer longest gap  74.0s flowing_at_end=False | peer->node gap  74.0s flowing_at_end=False | conns 1 1 
+base peer=base tcp+tcp newer close : node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 
+base peer=base tcp+tcp newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 
+base peer=base tcp+quic older close : node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 
+base peer=base tcp+quic older silent: node->peer longest gap  52.0s flowing_at_end=True | peer->node gap  74.0s flowing_at_end=False | conns 1 1 
+base peer=base tcp+quic newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 
+base peer=base quic+tcp older silent: node->peer longest gap  22.0s flowing_at_end=True | peer->node gap  22.0s flowing_at_end=True | conns 1 1 
+base peer=base quic+tcp newer close : node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 
+base peer=base quic+tcp newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 
+base peer=base quic+quic older silent: node->peer longest gap  22.0s flowing_at_end=True | peer->node gap  22.0s flowing_at_end=True | conns 1 1 
+base peer=base quic+quic newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 
+fix  peer=go   tcp+tcp older close : node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 1i1o
+fix  peer=go   tcp+tcp older silent: node->peer longest gap   9.0s flowing_at_end=True | peer->node gap  31.0s flowing_at_end=True | conns 1 1 1i1o
+fix  peer=go   tcp+tcp newer close : node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 1i1o
+fix  peer=go   tcp+tcp newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 1i1o
+fix  peer=go   tcp+quic older close : node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 1i1o
+fix  peer=go   tcp+quic older silent: node->peer longest gap   9.0s flowing_at_end=True | peer->node gap  31.0s flowing_at_end=True | conns 1 1 1i1o
+fix  peer=go   tcp+quic newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 1i1o
+fix  peer=go   quic+tcp older silent: node->peer longest gap   9.0s flowing_at_end=True | peer->node gap   9.0s flowing_at_end=True | conns 1 1 1i1o
+fix  peer=go   quic+tcp newer close : node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 1i1o
+fix  peer=go   quic+tcp newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 1i1o
+fix  peer=go   quic+quic older silent: node->peer longest gap   9.0s flowing_at_end=True | peer->node gap   9.0s flowing_at_end=True | conns 1 1 1i1o
+fix  peer=go   quic+quic newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 1i1o
+fix  peer=fix  tcp+tcp older close : node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 
+fix  peer=fix  tcp+tcp older silent: node->peer longest gap   9.0s flowing_at_end=True | peer->node gap   9.0s flowing_at_end=True | conns 1 1 
+fix  peer=fix  tcp+tcp newer close : node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 
+fix  peer=fix  tcp+tcp newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 
+fix  peer=fix  tcp+quic older close : node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 
+fix  peer=fix  tcp+quic older silent: node->peer longest gap   9.0s flowing_at_end=True | peer->node gap   9.0s flowing_at_end=True | conns 1 1 
+fix  peer=fix  tcp+quic newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 
+fix  peer=fix  quic+tcp older silent: node->peer longest gap   9.0s flowing_at_end=True | peer->node gap   9.0s flowing_at_end=True | conns 1 1 
+fix  peer=fix  quic+tcp newer close : node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 
+fix  peer=fix  quic+tcp newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 
+fix  peer=fix  quic+quic older silent: node->peer longest gap   9.0s flowing_at_end=True | peer->node gap   9.0s flowing_at_end=True | conns 1 1 
+fix  peer=fix  quic+quic newer silent: node->peer longest gap     0s flowing_at_end=True | peer->node gap     0s flowing_at_end=True | conns 1 1 

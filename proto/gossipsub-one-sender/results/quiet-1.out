@@ -1,0 +1,8 @@
+quiet peer speaks up behind a full 400000 B/s: base go   p->n 0/449 gap (89.0, 1.0) end=False
+quiet peer speaks up behind a full 400000 B/s: fix  go   p->n 449/449 gap (0, 0) end=True
+quiet peer speaks up behind a full 400000 B/s: base base p->n 450/450 gap (3.0, 21.0) end=True
+quiet peer speaks up behind a full 400000 B/s: fix  base p->n 450/450 gap (0, 0) end=True
+quiet peer speaks up behind a full 100000 B/s: base go   p->n 0/449 gap (89.0, 1.0) end=False
+quiet peer speaks up behind a full 100000 B/s: fix  go   p->n 449/449 gap (0, 0) end=True
+quiet peer speaks up behind a full 100000 B/s: base base p->n 450/450 gap (5.0, 42.0) end=True
+quiet peer speaks up behind a full 100000 B/s: fix  base p->n 450/450 gap (0, 0) end=True

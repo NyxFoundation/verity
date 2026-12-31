@@ -1,0 +1,6 @@
+seed 0 prev: 36 changes, n->p longest gap (7.0, 92.5) end=True p->n (7.0, 92.5) end=True waggle end [True, True] heard 31140/34420+0err; 0 full disconnects
+seed 1 prev: 36 changes, n->p longest gap (5.0, 248.5) end=True p->n (7.0, 248.5) end=True waggle end [True, True] heard 31982/34410+0err; 0 full disconnects
+seed 2 prev: 36 changes, n->p longest gap (3.0, 66.5) end=True p->n (7.0, 125.5) end=True waggle end [True, True] heard 32789/34815+0err; 0 full disconnects
+seed 3 prev: 37 changes, n->p longest gap (5.0, 150.5) end=True p->n (0, 0) end=True waggle end [True, True] heard 33348/35240+0err; 0 full disconnects
+seed 4 prev: 42 changes, n->p longest gap (0, 0) end=True p->n (0, 0) end=True waggle end [True, True] heard 32678/34420+0err; 0 full disconnects
+seed 5 prev: 51 changes, n->p longest gap (9.0, 147.5) end=True p->n (9.0, 147.5) end=True waggle end [True, True] heard 30495/34400+0err; 0 full disconnects

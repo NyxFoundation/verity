@@ -1,0 +1,1129 @@
+diff --git a/crates/verity-p2p/tests/second_connection/main.rs b/crates/verity-p2p/tests/second_connection/main.rs
+new file mode 100644
+index 0000000..9b50ac0
+--- /dev/null
++++ b/crates/verity-p2p/tests/second_connection/main.rs
+@@ -0,0 +1,474 @@
++//! Gossip to and from a peer with more than one connection.
++//!
++//! Two kinds of peer, because each hides what the other shows. A rust-libp2p one accepts a
++//! gossip stream on every connection and never forgets, so it never shows that the node
++//! opened too many or left something unsaid. The other does as go-libp2p-pubsub does.
++
++mod peer;
++mod relay;
++
++use std::sync::Arc;
++use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
++use std::time::Duration;
++
++use libp2p::core::Multiaddr;
++use tokio::time::{sleep, timeout};
++use verity_p2p::beacon::GossipKind::{Attestation, BeaconBlock, DataColumnSidecar};
++use verity_p2p::beacon::{self, BeaconConfig, BeaconEvent, BeaconHandle, Request};
++use verity_p2p::identity::Keypair;
++use verity_p2p::{NetworkConfig, NetworkEvent, PublishError, identity};
++use verity_types::config::GOSSIP_DIGEST;
++
++use self::peer::{Habits, Kind, Peer, STAGE_TIMEOUT, Which};
++use self::relay::Relay;
++
++const FORK_DIGEST: [u8; 4] = [0x25, 0x4f, 0xa0, 0xbf];
++const TCP: &str = "/ip4/127.0.0.1/tcp/0";
++const QUIC: &str = "/ip4/127.0.0.1/udp/0/quic-v1";
++
++/// Long enough for both sides to go quiet, so that nothing but the node itself can wake
++/// the connection that is left.
++const QUIET: Duration = Duration::from_secs(1);
++
++/// How soon a message arrives that nothing holds up. Below the time between two looks, so
++/// that one of them cannot be what brought it.
++const PROMPTLY: Duration = Duration::from_secs(2);
++
++/// How often the node looks at the connections it sends on, and a little more.
++const A_LOOK: Duration = Duration::from_secs(6);
++
++/// The longest the node takes to notice that a connection died: a look every five seconds,
++/// and ten to answer.
++const NOTICED: Duration = Duration::from_secs(16);
++
++struct Node {
++    handle: BeaconHandle,
++    address: Multiaddr,
++    /// Messages received.
++    heard: Arc<AtomicUsize>,
++    /// The seed of the next message, so that none is a duplicate. The tests that publish
++    /// by themselves use smaller ones.
++    published: AtomicU32,
++}
++
++async fn beacon_node(listen: &str) -> Node {
++    let mut config = BeaconConfig::new(
++        identity::Keypair::generate_secp256k1(),
++        vec![listen.parse().expect("multiaddr")],
++        FORK_DIGEST,
++    );
++    let columns = (0..COLUMNS).map(DataColumnSidecar);
++    config.topics.extend(columns);
++    config.topics.push(Attestation(0));
++    let (handle, mut events, _task) = beacon::spawn(config).await.expect("a node");
++    let Some(BeaconEvent::NewListenAddr(address)) = events.recv().await else {
++        panic!("the first event is the listen address");
++    };
++    let heard = Arc::<AtomicUsize>::default();
++    let count = Arc::clone(&heard);
++    tokio::spawn(async move {
++        while let Some(event) = events.recv().await {
++            let message = matches!(event, BeaconEvent::Gossip { .. });
++            count.fetch_add(usize::from(message), Ordering::Relaxed);
++        }
++    });
++    Node {
++        handle,
++        address,
++        heard,
++        published: AtomicU32::new(10_000),
++    }
++}
++
++fn topic(kind: beacon::GossipKind) -> String {
++    beacon::GossipTopic::new(kind, FORK_DIGEST).to_string()
++}
++
++/// `len` bytes that do not compress, different for every `seed`.
++fn noise(seed: u32, len: usize) -> Vec<u8> {
++    let mut state = seed.wrapping_mul(0x9e37_79b9) | 1;
++    let words = std::iter::repeat_with(|| {
++        state ^= state << 13;
++        state ^= state >> 17;
++        state ^= state << 5;
++        state.to_le_bytes()
++    });
++    words.flatten().take(len).collect()
++}
++
++impl Node {
++    fn peer_with(&self, kind: Kind, key: Keypair, on: &[beacon::GossipKind]) -> Peer {
++        let topics: Vec<_> = on.iter().copied().map(topic).collect();
++        Peer::new(kind, key, self.handle.local_peer_id(), &topics)
++    }
++
++    fn peer(&self, kind: Kind) -> Peer {
++        self.peer_with(kind, Keypair::generate_ed25519(), &[BeaconBlock])
++    }
++
++    /// Publishes once the peer's subscription has arrived.
++    async fn publish(&self, kind: beacon::GossipKind, payload: Vec<u8>) {
++        timeout(STAGE_TIMEOUT, async {
++            loop {
++                match self.handle.publish(kind, payload.clone()).await {
++                    Err(PublishError::InsufficientPeers) => {
++                        sleep(Duration::from_millis(20)).await;
++                    }
++                    result => return result.expect("the peer is subscribed"),
++                }
++            }
++        })
++        .await
++        .expect("the peer never subscribed");
++    }
++
++    /// Publishes some messages, and the peer hears all of them.
++    async fn is_heard_by(&self, peer: &Peer, when: &str) {
++        let before = peer.heard();
++        for _ in 0..MESSAGES {
++            let seed = self.published.fetch_add(1, Ordering::Relaxed);
++            self.publish(BeaconBlock, noise(seed, 64)).await;
++        }
++        let all = before + MESSAGES as usize;
++        peer.hears(all, PROMPTLY, when).await;
++    }
++
++    /// The peer publishes until the node hears one. It publishes nothing while it does not
++    /// know that the node is subscribed.
++    async fn hears(&self, peer: &Peer, when: &str) {
++        let before = self.heard.load(Ordering::Relaxed);
++        let heard = timeout(PROMPTLY, async {
++            let mut payload = u32::try_from(before).expect("few messages") * 1000;
++            while self.heard.load(Ordering::Relaxed) == before {
++                payload += 1;
++                peer.publish(&topic(BeaconBlock), payload);
++                sleep(Duration::from_millis(50)).await;
++            }
++        });
++        assert!(heard.await.is_ok(), "{when}: the node hears nothing");
++    }
++}
++
++const ROUNDS: u32 = 5;
++const MESSAGES: u32 = 10;
++
++/// Opens a second connection and closes one of the two, over and over. What is published
++/// after each arrives whole, in both directions.
++async fn go_on_when_one_closes(listen: &str, kind: Kind, which: Which) {
++    let node = beacon_node(listen).await;
++    let peer = node.peer(kind);
++    peer.connect(&node.address).await;
++    node.is_heard_by(&peer, "one connection").await;
++    for round in 0..ROUNDS {
++        peer.connect(&node.address).await;
++        sleep(QUIET).await;
++        peer.close(which).await;
++        sleep(QUIET).await;
++        let when = format!("{listen}, {kind:?}, {which:?} closed, round {round}");
++        node.is_heard_by(&peer, &when).await;
++        if matches!(kind, Kind::GoLike(_)) {
++            node.hears(&peer, &when).await;
++        }
++    }
++}
++
++#[tokio::test]
++async fn should_go_on_when_the_older_connection_closes_over_tcp() {
++    go_on_when_one_closes(TCP, Kind::Rust, Which::Older).await;
++    go_on_when_one_closes(TCP, Kind::GO_LIKE, Which::Older).await;
++}
++
++#[tokio::test]
++async fn should_go_on_when_the_older_connection_closes_over_quic() {
++    go_on_when_one_closes(QUIC, Kind::Rust, Which::Older).await;
++    go_on_when_one_closes(QUIC, Kind::GO_LIKE, Which::Older).await;
++}
++
++#[tokio::test]
++async fn should_go_on_when_the_newer_connection_closes_over_tcp() {
++    go_on_when_one_closes(TCP, Kind::Rust, Which::Newer).await;
++    go_on_when_one_closes(TCP, Kind::GO_LIKE, Which::Newer).await;
++}
++
++#[tokio::test]
++async fn should_go_on_when_the_newer_connection_closes_over_quic() {
++    go_on_when_one_closes(QUIC, Kind::Rust, Which::Newer).await;
++    go_on_when_one_closes(QUIC, Kind::GO_LIKE, Which::Newer).await;
++}
++
++/// Of three connections the oldest closes and two stay.
++#[tokio::test]
++async fn should_go_on_when_two_connections_are_left() {
++    let node = beacon_node(TCP).await;
++    let peer = node.peer(Kind::GO_LIKE);
++    for _ in 0..3 {
++        peer.connect(&node.address).await;
++    }
++    node.is_heard_by(&peer, "three connections").await;
++    peer.close(Which::Older).await;
++    sleep(QUIET).await;
++    node.is_heard_by(&peer, "two connections").await;
++    node.hears(&peer, "two connections").await;
++}
++
++const COLUMNS: u8 = 128;
++const VOTES: u32 = 256;
++
++/// A proposal and a slot's votes, over and over, to a peer with two live connections, while
++/// requests go out on both. A request makes its connection look at the send queue, which is
++/// when gossipsub by itself opens a second stream.
++async fn carry_slots_over_two_connections(listen: &str, kind: Kind) {
++    let node = beacon_node(listen).await;
++    let mut on = vec![BeaconBlock, Attestation(0)];
++    on.extend((0..COLUMNS).map(DataColumnSidecar));
++    let peer = node.peer_with(kind, Keypair::generate_ed25519(), &on);
++    peer.connect(&node.address).await;
++    peer.connect(&node.address).await;
++    let last = DataColumnSidecar(COLUMNS - 1);
++    for (seed, kind) in (0..).zip([BeaconBlock, Attestation(0), last]) {
++        node.publish(kind, noise(seed, 64)).await;
++    }
++    peer.hears(3, STAGE_TIMEOUT, "before the first slot").await;
++
++    // The peer speaks no such protocol: its refusal wakes the connection as an answer would.
++    let (asking, id) = (node.handle.clone(), peer.id);
++    let requests = tokio::spawn(async move {
++        loop {
++            let _ = asking.request(id, Request::Ping(1)).await;
++            sleep(Duration::from_millis(20)).await;
++        }
++    });
++    let mut sent = 3;
++    for slot in 0..4 {
++        let mut slot_of = vec![(BeaconBlock, 100_000)];
++        slot_of.extend((0..COLUMNS).map(|column| (DataColumnSidecar(column), 46_000)));
++        slot_of.extend((0..VOTES).map(|_| (Attestation(0), 2_400)));
++        for (kind, len) in slot_of {
++            node.publish(kind, noise(sent, len)).await;
++            sent += 1;
++        }
++        let when = format!("{listen}, {kind:?}, slot {slot}");
++        peer.hears(sent as usize, STAGE_TIMEOUT, &when).await;
++    }
++    requests.abort();
++    assert_eq!(peer.replaced(), 0);
++}
++
++#[tokio::test]
++async fn should_carry_proposals_and_votes_over_two_live_connections_over_tcp() {
++    carry_slots_over_two_connections(TCP, Kind::Rust).await;
++    carry_slots_over_two_connections(TCP, Kind::GO_LIKE).await;
++}
++
++#[tokio::test]
++async fn should_carry_proposals_and_votes_over_two_live_connections_over_quic() {
++    carry_slots_over_two_connections(QUIC, Kind::Rust).await;
++    carry_slots_over_two_connections(QUIC, Kind::GO_LIKE).await;
++}
++
++/// The peer vanished and came back on another connection. The older one does not close,
++/// which on TCP it would not for many minutes.
++#[tokio::test]
++async fn should_move_to_the_newer_connection_when_the_older_is_dead() {
++    let node = beacon_node(TCP).await;
++    let peer = node.peer(Kind::GO_LIKE);
++    let relay = Relay::to(&node.address);
++    peer.connect(&relay.address).await;
++    node.is_heard_by(&peer, "one connection").await;
++    relay.fall_silent();
++    peer.connect(&node.address).await;
++    sleep(NOTICED).await;
++    node.is_heard_by(&peer, "the older is dead").await;
++}
++
++/// Both connections were up for a while when the path of the older dies.
++#[tokio::test]
++async fn should_move_to_the_newer_connection_when_the_older_dies_later() {
++    let node = beacon_node(TCP).await;
++    let peer = node.peer(Kind::GO_LIKE);
++    let relay = Relay::to(&node.address);
++    // The relay makes the first connection the slower: it has to be there before the second.
++    peer.connect(&relay.address).await;
++    node.is_heard_by(&peer, "one connection").await;
++    peer.connect(&node.address).await;
++    sleep(QUIET).await;
++    node.is_heard_by(&peer, "two connections").await;
++    relay.fall_silent();
++    sleep(NOTICED).await;
++    node.is_heard_by(&peer, "the older died").await;
++}
++
++/// What the node sends on one connection takes longer than an answer may, behind much that
++/// waits. The connection is not dead, and the peer goes on sending on it.
++#[tokio::test]
++async fn should_go_on_hearing_a_peer_whose_answers_are_late() {
++    let node = beacon_node(TCP).await;
++    let peer = node.peer(Kind::GO_LIKE);
++    let relay = Relay::to(&node.address);
++    peer.connect(&relay.address).await;
++    node.is_heard_by(&peer, "one connection").await;
++    peer.connect(&node.address).await;
++    sleep(QUIET).await;
++    relay.hold_to_peer(true);
++    for second in 0..20 {
++        node.hears(&peer, &format!("second {second} of silence"))
++            .await;
++        sleep(QUIET).await;
++    }
++    relay.hold_to_peer(false);
++    sleep(QUIET).await;
++    node.is_heard_by(&peer, "the answers came").await;
++}
++
++/// The peer was killed and started again. It is a new process with the old key, and knows
++/// nothing: what the node says before it has given the dead connection up is lost.
++#[tokio::test]
++async fn should_reach_and_hear_a_peer_that_was_started_again() {
++    let node = beacon_node(TCP).await;
++    let key = Keypair::generate_ed25519();
++    let killed = node.peer_with(Kind::GO_LIKE, key.clone(), &[BeaconBlock]);
++    let relay = Relay::to(&node.address);
++    killed.connect(&relay.address).await;
++    node.is_heard_by(&killed, "before").await;
++    relay.fall_silent();
++    let peer = node.peer_with(Kind::GO_LIKE, key, &[BeaconBlock]);
++    peer.connect(&node.address).await;
++    sleep(NOTICED).await;
++    node.is_heard_by(&peer, "started again").await;
++    node.hears(&peer, "started again").await;
++}
++
++/// Gossipsub gives a connection up for good when the peer refuses gossip on it.
++#[tokio::test]
++async fn should_use_another_connection_when_gossip_is_refused_on_the_first() {
++    let node = beacon_node(TCP).await;
++    let peer = node.peer(Kind::GoLike(Habits {
++        refuses_at_first: true,
++        ..Habits::default()
++    }));
++    peer.connect(&node.address).await;
++    sleep(QUIET).await;
++    peer.connect(&node.address).await;
++    node.is_heard_by(&peer, "refused on the first").await;
++    node.hears(&peer, "refused on the first").await;
++}
++
++/// It does so as well after the fifth stream on it.
++#[tokio::test]
++async fn should_use_another_connection_when_five_streams_failed_on_the_first() {
++    let node = beacon_node(TCP).await;
++    let peer = node.peer(Kind::GoLike(Habits {
++        resets: 5,
++        ..Habits::default()
++    }));
++    peer.connect(&node.address).await;
++    peer.connect(&node.address).await;
++    // Each reset is noticed by a message lost to it, and made up for within a look.
++    let through = timeout(STAGE_TIMEOUT, async {
++        let mut seed = 0;
++        while peer.heard() == 0 {
++            seed += 1;
++            node.publish(BeaconBlock, noise(seed, 64)).await;
++            sleep(Duration::from_millis(100)).await;
++        }
++    });
++    assert!(through.await.is_ok(), "nothing arrives");
++    sleep(QUIET).await;
++    node.is_heard_by(&peer, "five streams failed").await;
++}
++
++/// The peer resets the only stream there is. The message that finds out is lost, and no
++/// other.
++#[tokio::test]
++async fn should_open_another_stream_when_the_peer_resets_the_only_one() {
++    let node = beacon_node(QUIC).await;
++    let peer = node.peer(Kind::GoLike(Habits {
++        resets: 1,
++        ..Habits::default()
++    }));
++    peer.connect(&node.address).await;
++    sleep(QUIET).await;
++    node.publish(BeaconBlock, noise(1, 64)).await;
++    sleep(QUIET).await;
++    node.publish(BeaconBlock, noise(2, 64)).await;
++    peer.hears(1, A_LOOK, "a stream was reset").await;
++}
++
++/// The node sees the connection close three seconds before the peer does. The peer forgets
++/// only then, and what the node had said by then with it.
++#[tokio::test]
++async fn should_hear_a_peer_that_notices_the_close_later() {
++    let node = beacon_node(TCP).await;
++    let peer = node.peer(Kind::GO_LIKE);
++    let relay = Relay::to(&node.address);
++    peer.connect(&relay.address).await;
++    node.is_heard_by(&peer, "one connection").await;
++    peer.connect(&node.address).await;
++    node.hears(&peer, "two connections").await;
++    relay.close_node_first(Duration::from_secs(3)).await;
++    sleep(QUIET).await;
++    node.hears(&peer, "the peer noticed later").await;
++}
++
++/// Each new gossip stream of the peer's has the node say its subscriptions again. A peer
++/// that opens them and reads nothing may not have them pile up. Once it reads, it is told
++/// what came after the last.
++#[tokio::test]
++async fn should_not_repeat_its_subscriptions_to_a_peer_that_does_not_read() {
++    let node = beacon_node(TCP).await;
++    let peer = node.peer(Kind::GO_LIKE);
++    peer.connect(&node.address).await;
++    node.is_heard_by(&peer, "one connection").await;
++    peer.set_deaf(true);
++    // Until the transport takes no more, and after it the send queue.
++    let mut seed = 1_000_000;
++    while node
++        .handle
++        .publish(BeaconBlock, noise(seed, 16_384))
++        .await
++        .is_ok()
++    {
++        seed += 1;
++    }
++    let said = peer.subscriptions();
++    for _ in 0..20 {
++        peer.connect(&node.address).await;
++        peer.open_stream().await;
++        peer.close(Which::Newer).await;
++    }
++    peer.set_deaf(false);
++    sleep(A_LOOK).await;
++    let again = peer.subscriptions() - said;
++    assert_eq!(again, 1, "each in place of the one before");
++}
++
++/// The lean node sends through the same behaviour.
++#[tokio::test]
++async fn should_go_on_when_the_older_connection_of_a_lean_peer_closes() {
++    let config = NetworkConfig::new(
++        identity::Keypair::generate_secp256k1(),
++        QUIC.parse().expect("multiaddr"),
++        GOSSIP_DIGEST.to_string(),
++    );
++    let (node, mut events, _task) = verity_p2p::spawn(config).await.expect("a node");
++    let Some(NetworkEvent::NewListenAddr(address)) = events.recv().await else {
++        panic!("the first event is the listen address");
++    };
++    tokio::spawn(async move { while events.recv().await.is_some() {} });
++    let kind = verity_p2p::GossipKind::Block;
++    let topic = verity_p2p::GossipTopic::new(kind, GOSSIP_DIGEST).to_string();
++    let key = Keypair::generate_ed25519();
++    let peer = Peer::new(Kind::Rust, key, node.local_peer_id(), &[topic]);
++    peer.connect(&address).await;
++    peer.connect(&address).await;
++    sleep(2 * QUIET).await;
++    peer.close(Which::Older).await;
++    sleep(QUIET).await;
++    for seed in 0..MESSAGES {
++        node.publish(kind, noise(seed, 64))
++            .await
++            .expect("published");
++    }
++    peer.hears(MESSAGES as usize, PROMPTLY, "the older closed")
++        .await;
++}
+diff --git a/crates/verity-p2p/tests/second_connection/peer.rs b/crates/verity-p2p/tests/second_connection/peer.rs
+new file mode 100644
+index 0000000..c5fd4b6
+--- /dev/null
++++ b/crates/verity-p2p/tests/second_connection/peer.rs
+@@ -0,0 +1,546 @@
++//! The peers of these tests.
++
++use std::collections::VecDeque;
++use std::hash::{DefaultHasher, Hash, Hasher};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex};
++use std::task::{Context, Poll};
++use std::time::Duration;
++
++use futures::future::{BoxFuture, FutureExt};
++use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
++use libp2p::core::transport::PortUse;
++use libp2p::core::upgrade::{OutboundUpgrade, ReadyUpgrade, UpgradeInfo};
++use libp2p::core::{Endpoint, Multiaddr};
++use libp2p::gossipsub::{self, IdentTopic};
++use libp2p::identity::Keypair;
++use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
++use libp2p::swarm::{
++    ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour, NotifyHandler, OneShotHandler,
++    OneShotHandlerConfig, Stream, StreamProtocol, SubstreamProtocol, SwarmEvent, THandlerInEvent,
++    THandlerOutEvent, ToSwarm,
++};
++use libp2p::{PeerId, Swarm, SwarmBuilder, noise, tcp, yamux};
++use tokio::sync::{mpsc, oneshot};
++use tokio::task::AbortHandle;
++use tokio::time::{sleep, timeout};
++use verity_p2p::wire::snappy::compress_block;
++
++pub const STAGE_TIMEOUT: Duration = Duration::from_secs(30);
++const MESHSUB: StreamProtocol = StreamProtocol::new("/meshsub/1.2.0");
++const NO_GOSSIP: StreamProtocol = StreamProtocol::new("/none");
++
++/// Opens a gossip stream and writes ready-made bytes to it.
++#[derive(Debug, Clone)]
++pub struct SendRaw(Vec<u8>);
++
++/// A gossip stream, by who opened it.
++#[derive(Debug)]
++pub enum Opened {
++    ByNode(Stream),
++    ByPeer(Mine),
++}
++
++#[derive(Debug)]
++pub struct Mine(Stream);
++
++impl From<Stream> for Opened {
++    fn from(stream: Stream) -> Self {
++        Self::ByNode(stream)
++    }
++}
++
++impl From<Mine> for Opened {
++    fn from(stream: Mine) -> Self {
++        Self::ByPeer(stream)
++    }
++}
++
++impl UpgradeInfo for SendRaw {
++    type Info = StreamProtocol;
++    type InfoIter = std::iter::Once<StreamProtocol>;
++
++    fn protocol_info(&self) -> Self::InfoIter {
++        std::iter::once(MESHSUB)
++    }
++}
++
++impl OutboundUpgrade<Stream> for SendRaw {
++    type Output = Mine;
++    type Error = std::io::Error;
++    type Future = BoxFuture<'static, Result<Mine, std::io::Error>>;
++
++    fn upgrade_outbound(self, mut stream: Stream, _: StreamProtocol) -> Self::Future {
++        async move {
++            stream.write_all(&self.0).await?;
++            stream.flush().await?;
++            Ok(Mine(stream))
++        }
++        .boxed()
++    }
++}
++
++/// What a peer knows and was sent. The three that follow are for [`Kind::GoLike`] alone.
++#[derive(Default)]
++struct State {
++    /// Messages received.
++    heard: AtomicUsize,
++    /// RPCs received that say what the node is subscribed to.
++    subscriptions: AtomicUsize,
++    /// Streams that took another's place.
++    replaced: AtomicUsize,
++    /// Whether it knows of the node's subscriptions, and so would send it a message.
++    knows: AtomicBool,
++    /// Whether it leaves what it is sent unread.
++    deaf: AtomicBool,
++}
++
++/// Reads the RPCs of one stream and counts them by their first field: `subscriptions` is 1
++/// and `publish` 2, both length-delimited, and the node puts one message in each.
++async fn read(mut stream: Stream, state: Arc<State>) {
++    loop {
++        while state.deaf.load(Ordering::Relaxed) {
++            sleep(Duration::from_millis(20)).await;
++        }
++        let (mut len, mut shift) = (0usize, 0);
++        loop {
++            let mut byte = [0];
++            if stream.read_exact(&mut byte).await.is_err() {
++                return;
++            }
++            len |= usize::from(byte[0] & 0x7f) << shift;
++            shift += 7;
++            if byte[0] & 0x80 == 0 {
++                break;
++            }
++        }
++        let mut rpc = vec![0; len];
++        if stream.read_exact(&mut rpc).await.is_err() {
++            return;
++        }
++        match rpc.first() {
++            Some(0x0a) => {
++                state.subscriptions.fetch_add(1, Ordering::Relaxed);
++                state.knows.store(true, Ordering::Relaxed);
++            }
++            Some(0x12) => {
++                state.heard.fetch_add(1, Ordering::Relaxed);
++            }
++            _ => {}
++        }
++    }
++}
++
++/// `RPC { subscriptions = 1: SubOpts { subscribe = 1, topicid = 2 } }`, framed: every
++/// length here is below 128.
++fn subscription(topic: &str) -> Vec<u8> {
++    let len = u8::try_from(topic.len()).expect("a short topic");
++    [
++        &[len + 6, 0x0a, len + 4, 0x08, 1, 0x12, len],
++        topic.as_bytes(),
++    ]
++    .concat()
++}
++
++/// `RPC { publish = 2: Message { data = 2, topic = 4 } }`, framed, with four bytes of data.
++fn message(topic: &str, payload: u32) -> Vec<u8> {
++    let data = compress_block(&payload.to_le_bytes());
++    let field = |tag: u8, bytes: &[u8]| {
++        let len = u8::try_from(bytes.len()).expect("a short field");
++        [&[tag, len], bytes].concat()
++    };
++    let body = [field(0x12, &data), field(0x22, topic.as_bytes())].concat();
++    let rpc = field(0x12, &body);
++    // The frame is a field without its tag.
++    field(0, &rpc).split_off(1)
++}
++
++type RawHandler = OneShotHandler<ReadyUpgrade<StreamProtocol>, SendRaw, Opened>;
++
++/// How a [`Kind::GoLike`] peer behaves besides.
++#[derive(Debug, Clone, Copy, Default)]
++pub struct Habits {
++    /// It refuses gossip on its first connection, as a peer does whose gossip is not up yet.
++    pub refuses_at_first: bool,
++    /// It resets so many of the node's gossip streams.
++    pub resets: usize,
++}
++
++/// A peer with the two habits of go-libp2p-pubsub that matter here. It keeps one inbound
++/// gossip stream: a new one resets the one before it, whichever connection either is on.
++/// And when the connection it sends on closes it forgets what the node is subscribed to,
++/// and opens a stream on another.
++struct GoLike {
++    subscriptions: Vec<u8>,
++    habits: Habits,
++    connections: Vec<(PeerId, ConnectionId)>,
++    /// How many connections there ever were.
++    connected: usize,
++    /// The connection it sends on.
++    sends_on: Option<ConnectionId>,
++    /// Takes what it sends to the stream it sends on.
++    sending: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
++    reading: Option<AbortHandle>,
++    actions: VecDeque<ToSwarm<(), SendRaw>>,
++    state: Arc<State>,
++}
++
++impl GoLike {
++    fn handler(&mut self) -> RawHandler {
++        self.connected += 1;
++        let refuses = self.habits.refuses_at_first && self.connected == 1;
++        let protocol = if refuses { NO_GOSSIP } else { MESHSUB };
++        OneShotHandler::new(
++            SubstreamProtocol::new(ReadyUpgrade::new(protocol), ()),
++            OneShotHandlerConfig::default(),
++        )
++    }
++
++    /// Beside the one it sends on.
++    fn open_another(&mut self) {
++        let sends_on = self.sends_on;
++        if let Some(newest) = self.connections.last().copied() {
++            self.open_stream(newest);
++        }
++        self.sends_on = sends_on;
++    }
++
++    fn open_stream(&mut self, (peer_id, id): (PeerId, ConnectionId)) {
++        self.sends_on = Some(id);
++        self.actions.push_back(ToSwarm::NotifyHandler {
++            peer_id,
++            handler: NotifyHandler::One(id),
++            event: SendRaw(self.subscriptions.clone()),
++        });
++    }
++}
++
++impl NetworkBehaviour for GoLike {
++    type ConnectionHandler = RawHandler;
++    type ToSwarm = ();
++
++    fn handle_established_inbound_connection(
++        &mut self,
++        _: ConnectionId,
++        _: PeerId,
++        _: &Multiaddr,
++        _: &Multiaddr,
++    ) -> Result<RawHandler, ConnectionDenied> {
++        Ok(self.handler())
++    }
++
++    fn handle_established_outbound_connection(
++        &mut self,
++        _: ConnectionId,
++        _: PeerId,
++        _: &Multiaddr,
++        _: Endpoint,
++        _: PortUse,
++    ) -> Result<RawHandler, ConnectionDenied> {
++        Ok(self.handler())
++    }
++
++    fn on_swarm_event(&mut self, event: FromSwarm) {
++        match event {
++            FromSwarm::ConnectionEstablished(new) => {
++                let connection = (new.peer_id, new.connection_id);
++                self.connections.push(connection);
++                let refuses = self.habits.refuses_at_first && self.connected == 1;
++                if self.sends_on.is_none() && !refuses {
++                    self.open_stream(connection);
++                }
++            }
++            FromSwarm::ConnectionClosed(old) => {
++                self.connections.retain(|(_, id)| *id != old.connection_id);
++                if self.sends_on == Some(old.connection_id) {
++                    self.sends_on = None;
++                    self.state.knows.store(false, Ordering::Relaxed);
++                    if let Some(connection) = self.connections.last().copied() {
++                        self.open_stream(connection);
++                    }
++                }
++            }
++            _ => {}
++        }
++    }
++
++    fn on_connection_handler_event(
++        &mut self,
++        _: PeerId,
++        _: ConnectionId,
++        event: THandlerOutEvent<Self>,
++    ) {
++        match event {
++            Ok(Opened::ByPeer(Mine(mut stream))) => {
++                let (sender, mut messages) = mpsc::unbounded_channel::<Vec<u8>>();
++                *self.sending.lock().expect("a lock") = Some(sender);
++                tokio::spawn(async move {
++                    while let Some(message) = messages.recv().await {
++                        let written = stream.write_all(&message).await;
++                        if written.is_err() || stream.flush().await.is_err() {
++                            return;
++                        }
++                    }
++                });
++            }
++            Ok(Opened::ByNode(stream)) if self.habits.resets > 0 => {
++                self.habits.resets -= 1;
++                drop(stream);
++            }
++            Ok(Opened::ByNode(stream)) => {
++                let task = tokio::spawn(read(stream, Arc::clone(&self.state)));
++                if let Some(former) = self.reading.replace(task.abort_handle()) {
++                    former.abort();
++                    self.state.replaced.fetch_add(1, Ordering::Relaxed);
++                }
++            }
++            Err(_) => {}
++        }
++    }
++
++    fn poll(&mut self, _: &mut Context<'_>) -> Poll<ToSwarm<(), THandlerInEvent<Self>>> {
++        self.actions.pop_front().map_or(Poll::Pending, Poll::Ready)
++    }
++}
++
++/// Which implementation the peer behaves as.
++#[derive(Debug, Clone, Copy)]
++pub enum Kind {
++    Rust,
++    GoLike(Habits),
++}
++
++impl Kind {
++    pub const GO_LIKE: Self = Self::GoLike(Habits {
++        refuses_at_first: false,
++        resets: 0,
++    });
++}
++
++/// Which connection is meant.
++#[derive(Debug, Clone, Copy)]
++pub enum Which {
++    Older,
++    Newer,
++}
++
++enum Command {
++    /// Opens one more connection, whether or not there is one already.
++    Connect(Multiaddr, oneshot::Sender<()>),
++    Close(Which, oneshot::Sender<()>),
++    /// Has a [`Kind::GoLike`] peer open one more gossip stream on its newest connection.
++    OpenStream(oneshot::Sender<()>),
++}
++
++/// The peer, in a task of its own.
++pub struct Peer {
++    pub id: PeerId,
++    commands: mpsc::UnboundedSender<Command>,
++    state: Arc<State>,
++    sending: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
++}
++
++impl Peer {
++    pub fn new(kind: Kind, key: Keypair, node: PeerId, topics: &[String]) -> Self {
++        let state = Arc::<State>::default();
++        let sending = Arc::default();
++        let (commands, inbox) = mpsc::unbounded_channel();
++        let id = match kind {
++            Kind::Rust => {
++                let count = Arc::clone(&state);
++                start(
++                    gossipsub_on(topics),
++                    key,
++                    node,
++                    inbox,
++                    |_| {},
++                    move |event| {
++                        let message = matches!(event, gossipsub::Event::Message { .. });
++                        count
++                            .heard
++                            .fetch_add(usize::from(message), Ordering::Relaxed);
++                    },
++                )
++            }
++            Kind::GoLike(habits) => {
++                let behaviour = GoLike {
++                    subscriptions: topics.iter().flat_map(|t| subscription(t)).collect(),
++                    habits,
++                    connections: Vec::new(),
++                    connected: 0,
++                    sends_on: None,
++                    sending: Arc::clone(&sending),
++                    reading: None,
++                    actions: VecDeque::new(),
++                    state: Arc::clone(&state),
++                };
++                start(behaviour, key, node, inbox, GoLike::open_another, |()| {})
++            }
++        };
++        Self {
++            id,
++            commands,
++            state,
++            sending,
++        }
++    }
++
++    async fn ask(&self, command: impl FnOnce(oneshot::Sender<()>) -> Command) {
++        let (done, wait) = oneshot::channel();
++        assert!(self.commands.send(command(done)).is_ok(), "the peer runs");
++        timeout(STAGE_TIMEOUT, wait)
++            .await
++            .expect("the peer never got there")
++            .expect("the peer runs");
++    }
++
++    pub async fn connect(&self, address: &Multiaddr) {
++        self.ask(|done| Command::Connect(address.clone(), done))
++            .await;
++    }
++
++    pub async fn close(&self, which: Which) {
++        self.ask(|done| Command::Close(which, done)).await;
++    }
++
++    /// Opens one more gossip stream, on the newest connection, and gives it time to arrive.
++    pub async fn open_stream(&self) {
++        self.ask(Command::OpenStream).await;
++        sleep(Duration::from_millis(50)).await;
++    }
++
++    pub fn heard(&self) -> usize {
++        self.state.heard.load(Ordering::Relaxed)
++    }
++
++    pub fn subscriptions(&self) -> usize {
++        self.state.subscriptions.load(Ordering::Relaxed)
++    }
++
++    pub fn replaced(&self) -> usize {
++        self.state.replaced.load(Ordering::Relaxed)
++    }
++
++    pub fn set_deaf(&self, deaf: bool) {
++        self.state.deaf.store(deaf, Ordering::Relaxed);
++    }
++
++    /// Sends one message, if the peer knows that the node wants it.
++    pub fn publish(&self, topic: &str, payload: u32) {
++        let sending = self.sending.lock().expect("a lock");
++        if self.state.knows.load(Ordering::Relaxed)
++            && let Some(sending) = sending.as_ref()
++        {
++            let _ = sending.send(message(topic, payload));
++        }
++    }
++
++    /// Waits until the peer has heard `count` messages in all.
++    pub async fn hears(&self, count: usize, within: Duration, when: &str) {
++        let all = timeout(within, async {
++            while self.heard() < count {
++                sleep(Duration::from_millis(20)).await;
++            }
++        });
++        if all.await.is_err() {
++            panic!("{when}: heard {} of {count}", self.heard());
++        }
++    }
++}
++
++fn gossipsub_on(topics: &[String]) -> gossipsub::Behaviour {
++    let config = gossipsub::ConfigBuilder::default()
++        .validation_mode(gossipsub::ValidationMode::Anonymous)
++        .max_transmit_size(10 << 20)
++        .message_id_fn(|message| {
++            let mut hasher = DefaultHasher::new();
++            message.data.hash(&mut hasher);
++            gossipsub::MessageId::from(hasher.finish().to_string())
++        })
++        .build()
++        .expect("a configuration");
++    let anonymous = gossipsub::MessageAuthenticity::Anonymous;
++    let mut behaviour: gossipsub::Behaviour =
++        gossipsub::Behaviour::new(anonymous, config).expect("a behaviour");
++    for topic in topics {
++        let topic = IdentTopic::new(topic);
++        behaviour.subscribe(&topic).expect("a subscription");
++    }
++    behaviour
++}
++
++/// Runs a peer with `behaviour` and returns its ID.
++fn start<B: NetworkBehaviour<ToSwarm: Send> + Send>(
++    behaviour: B,
++    key: Keypair,
++    node: PeerId,
++    commands: mpsc::UnboundedReceiver<Command>,
++    open_stream: fn(&mut B),
++    on_event: impl Fn(B::ToSwarm) + Send + 'static,
++) -> PeerId {
++    let swarm = SwarmBuilder::with_existing_identity(key)
++        .with_tokio()
++        .with_tcp(
++            tcp::Config::default(),
++            noise::Config::new,
++            yamux::Config::default,
++        )
++        .expect("a transport")
++        .with_quic()
++        .with_behaviour(|_| behaviour)
++        .expect("a behaviour")
++        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(600)))
++        .build();
++    let id = *swarm.local_peer_id();
++    tokio::spawn(run(swarm, node, commands, open_stream, on_event));
++    id
++}
++
++async fn run<B: NetworkBehaviour>(
++    mut swarm: Swarm<B>,
++    node: PeerId,
++    mut commands: mpsc::UnboundedReceiver<Command>,
++    open_stream: fn(&mut B),
++    on_event: impl Fn(B::ToSwarm),
++) {
++    let mut connections = Vec::new();
++    let mut done: Option<oneshot::Sender<()>> = None;
++    loop {
++        tokio::select! {
++            command = commands.recv() => match command {
++                Some(Command::Connect(address, reply)) => {
++                    let dial = DialOpts::peer_id(node)
++                        .condition(PeerCondition::Always)
++                        .addresses(vec![address]);
++                    swarm.dial(dial.build()).expect("a dial");
++                    done = Some(reply);
++                }
++                Some(Command::Close(which, reply)) => {
++                    let connection = match which {
++                        Which::Older => connections.first(),
++                        Which::Newer => connections.last(),
++                    };
++                    swarm.close_connection(*connection.expect("a connection"));
++                    done = Some(reply);
++                }
++                Some(Command::OpenStream(reply)) => {
++                    open_stream(swarm.behaviour_mut());
++                    let _ = reply.send(());
++                }
++                None => return,
++            },
++            event = swarm.select_next_some() => match event {
++                SwarmEvent::ConnectionEstablished { connection_id, .. } => {
++                    connections.push(connection_id);
++                    done.take().map(|done| done.send(()));
++                }
++                SwarmEvent::ConnectionClosed { connection_id, .. } => {
++                    connections.retain(|id| *id != connection_id);
++                    done.take().map(|done| done.send(()));
++                }
++                SwarmEvent::Behaviour(event) => on_event(event),
++                _ => {}
++            },
++        }
++    }
++}
+diff --git a/crates/verity-p2p/tests/second_connection/relay.rs b/crates/verity-p2p/tests/second_connection/relay.rs
+new file mode 100644
+index 0000000..aa5e9ea
+--- /dev/null
++++ b/crates/verity-p2p/tests/second_connection/relay.rs
+@@ -0,0 +1,91 @@
++//! One TCP connection through a relay, which can break it in the ways a network does.
++
++use std::net::{Shutdown, TcpListener, TcpStream};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::time::Duration;
++
++use libp2p::core::Multiaddr;
++use tokio::time::sleep;
++
++pub struct Relay {
++    pub address: Multiaddr,
++    silent: Arc<AtomicBool>,
++    /// What goes to the peer waits.
++    held: Arc<AtomicBool>,
++    /// The sockets to the peer and to the node.
++    ends: std::sync::mpsc::Receiver<(TcpStream, TcpStream)>,
++}
++
++impl Relay {
++    pub fn to(node: &Multiaddr) -> Self {
++        let port = node.to_string().rsplit('/').next().map(str::parse::<u16>);
++        let port = port.expect("a port").expect("a number");
++        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
++        let own = listener.local_addr().expect("an address").port();
++        let silent = Arc::<AtomicBool>::default();
++        let flag = Arc::clone(&silent);
++        let held = Arc::<AtomicBool>::default();
++        let hold = Arc::clone(&held);
++        let (sender, ends) = std::sync::mpsc::channel();
++        std::thread::spawn(move || {
++            let (peer, _) = listener.accept().expect("a connection");
++            let node = TcpStream::connect(("127.0.0.1", port)).expect("the node");
++            let copy = |socket: &TcpStream| socket.try_clone().expect("a socket");
++            let (to_node, to_peer) = ((copy(&peer), copy(&node)), (copy(&node), copy(&peer)));
++            let silent = Arc::clone(&flag);
++            std::thread::spawn(move || {
++                forward(to_node.0, to_node.1, &silent, &AtomicBool::new(false))
++            });
++            std::thread::spawn(move || forward(to_peer.0, to_peer.1, &flag, &hold));
++            let _ = sender.send((peer, node));
++        });
++        Self {
++            address: format!("/ip4/127.0.0.1/tcp/{own}")
++                .parse()
++                .expect("multiaddr"),
++            silent,
++            held,
++            ends,
++        }
++    }
++
++    /// From now on takes what it is given and drops it, and closes nothing. To either end
++    /// this is another that vanished.
++    pub fn fall_silent(&self) {
++        self.silent.store(true, Ordering::Relaxed);
++    }
++
++    /// Has what the node sends wait, as behind a full queue, until told otherwise. What the
++    /// peer sends goes on.
++    pub fn hold_to_peer(&self, held: bool) {
++        self.held.store(held, Ordering::Relaxed);
++    }
++
++    /// Closes the node's end now, and the peer's after `later`, without a word before.
++    pub async fn close_node_first(self, later: Duration) {
++        self.fall_silent();
++        let (peer, node) = self.ends.recv().expect("a connection");
++        node.shutdown(Shutdown::Both).expect("an open socket");
++        sleep(later).await;
++        peer.shutdown(Shutdown::Both).expect("an open socket");
++    }
++}
++
++fn forward(mut from: TcpStream, mut to: TcpStream, silent: &AtomicBool, held: &AtomicBool) {
++    let mut buffer = vec![0; 64 * 1024];
++    while let Ok(len @ 1..) = std::io::Read::read(&mut from, &mut buffer) {
++        while held.load(Ordering::Relaxed) {
++            std::thread::sleep(Duration::from_millis(20));
++        }
++        if silent.load(Ordering::Relaxed) {
++            continue;
++        }
++        if std::io::Write::write_all(&mut to, &buffer[..len]).is_err() {
++            break;
++        }
++    }
++    if !silent.load(Ordering::Relaxed) {
++        let _ = to.shutdown(Shutdown::Both);
++    }
++}

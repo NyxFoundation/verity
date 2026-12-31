@@ -1,0 +1,1067 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 7f80128..433cb15 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -162,3 +162,5 @@ priority = -1
+ 
+ [lints.rust]
+ unreachable_pub = "warn"
++
++[workspace]
+diff --git a/src/behaviour.rs b/src/behaviour.rs
+index 639f1ff..cf4a949 100644
+--- a/src/behaviour.rs
++++ b/src/behaviour.rs
+@@ -65,6 +65,7 @@ use crate::{
+     protocol::SIGNING_PREFIX,
+     queue::Queue,
+     rpc_proto::proto,
++    sending::{Role, Sending},
+     subscription_filter::{AllowAllSubscriptionFilter, TopicSubscriptionFilter},
+     time_cache::DuplicateCache,
+     topic::{Hasher, Topic, TopicHash},
+@@ -3198,11 +3199,14 @@ where
+         &mut self,
+         ConnectionEstablished {
+             peer_id,
++            connection_id,
+             endpoint,
+             other_established,
+             ..
+         }: ConnectionEstablished,
+     ) {
++        self.assign_roles(peer_id, |sending| sending.connected(connection_id));
++
+         // Add the IP to the peer scoring system
+         if let PeerScoreState::Active(peer_score) = &mut self.peer_score {
+             if let Some(ip) = get_ip_addr(endpoint.get_remote_address()) {
+@@ -3224,14 +3228,18 @@ where
+             peer_score.add_peer(peer_id);
+         }
+ 
++        tracing::debug!(peer=%peer_id, "New peer connected");
++        self.send_subscriptions(peer_id);
++    }
++
++    /// Send all our topic subscriptions to a peer in a single hello RPC.
++    fn send_subscriptions(&mut self, peer_id: PeerId) {
+         // Ignore connections from blacklisted peers.
+         if self.blacklisted_peers.contains(&peer_id) {
+             tracing::debug!(peer=%peer_id, "Ignoring connection from blacklisted peer");
+             return;
+         }
+ 
+-        tracing::debug!(peer=%peer_id, "New peer connected");
+-        // Send all our topic subscriptions to the newly-connected peer in a single hello RPC.
+         let topics: Vec<_> = self
+             .mesh
+             .keys()
+@@ -3248,11 +3256,34 @@ where
+             })
+             .collect();
+ 
++        // One that still waits to be sent is out of date.
++        if let Some(peer) = self.connected_peers.get_mut(&peer_id) {
++            peer.messages.remove_subscribe_many();
++        }
++
+         if !topics.is_empty() {
+             self.send_message(peer_id, RpcOut::SubscribeMany(topics));
+         }
+     }
+ 
++    /// Tell the handlers of a peer what their connections are used for now.
++    fn assign_roles(
++        &mut self,
++        peer_id: PeerId,
++        change: impl FnOnce(&mut Sending) -> Vec<(ConnectionId, Role)>,
++    ) {
++        let Some(peer) = self.connected_peers.get_mut(&peer_id) else {
++            return;
++        };
++        for (connection_id, role) in change(&mut peer.sending) {
++            self.events.push_back(ToSwarm::NotifyHandler {
++                peer_id,
++                event: HandlerIn::Role(role),
++                handler: NotifyHandler::One(connection_id),
++            });
++        }
++    }
++
+     fn on_connection_closed(
+         &mut self,
+         ConnectionClosed {
+@@ -3277,6 +3308,8 @@ where
+         }
+ 
+         if remaining_established != 0 {
++            self.assign_roles(peer_id, |sending| sending.closed(connection_id));
++
+             // Remove the connection from the list
+             if let Some(peer) = self.connected_peers.get_mut(&peer_id) {
+                 let index = peer
+@@ -3427,6 +3460,7 @@ where
+         let connected_peer = self.connected_peers.entry(peer_id).or_insert(PeerDetails {
+             kind: PeerKind::Floodsub,
+             connections: vec![],
++            sending: Sending::default(),
+             outbound: false,
+             messages: Queue::new(self.config.connection_handler_queue_len()),
+             topics: Default::default(),
+@@ -3465,6 +3499,7 @@ where
+         let connected_peer = self.connected_peers.entry(peer_id).or_insert(PeerDetails {
+             kind: PeerKind::Floodsub,
+             connections: vec![],
++            sending: Sending::default(),
+             // Diverging from the go implementation we only want to consider a peer as outbound peer
+             // if its first connection is outbound.
+             outbound: !self.px_peers.contains(&peer_id),
+@@ -3496,7 +3531,7 @@ where
+     fn on_connection_handler_event(
+         &mut self,
+         propagation_source: PeerId,
+-        _connection_id: ConnectionId,
++        connection_id: ConnectionId,
+         handler_event: THandlerOutEvent<Self>,
+     ) {
+         match handler_event {
+@@ -3513,6 +3548,9 @@ where
+                         peer=%propagation_source,
+                         "Peer does not support gossipsub protocols"
+                     );
++                    self.assign_roles(propagation_source, |sending| {
++                        sending.disabled(connection_id)
++                    });
+                     self.events
+                         .push_back(ToSwarm::GenerateEvent(Event::GossipsubNotSupported {
+                             peer_id: propagation_source,
+@@ -3531,6 +3569,23 @@ where
+                     }
+                 }
+             }
++            HandlerEvent::Disabled => {
++                self.assign_roles(propagation_source, |sending| {
++                    sending.disabled(connection_id)
++                });
++            }
++            HandlerEvent::Silent(silent) => {
++                self.assign_roles(propagation_source, |sending| {
++                    sending.silent(connection_id, silent)
++                });
++            }
++            HandlerEvent::StreamOpened { outbound } => {
++                if let Some(peer) = self.connected_peers.get_mut(&propagation_source)
++                    && peer.sending.stream_opened(outbound)
++                {
++                    self.send_subscriptions(propagation_source);
++                }
++            }
+             // rpc is only used for metrics code.
+             #[allow(unused_variables)]
+             HandlerEvent::MessageDropped(rpc) => {
+diff --git a/src/behaviour/tests/mesh.rs b/src/behaviour/tests/mesh.rs
+index 2a9e268..b427b9a 100644
+--- a/src/behaviour/tests/mesh.rs
++++ b/src/behaviour/tests/mesh.rs
+@@ -147,6 +147,7 @@ fn test_get_random_peers() {
+         gs.connected_peers.insert(
+             peer_id,
+             PeerDetails {
++                sending: Default::default(),
+                 kind: PeerKind::Gossipsubv1_1,
+                 extensions: None,
+                 connections: vec![ConnectionId::new_unchecked(0)],
+diff --git a/src/behaviour/tests/mod.rs b/src/behaviour/tests/mod.rs
+index b2cac67..118aafa 100644
+--- a/src/behaviour/tests/mod.rs
++++ b/src/behaviour/tests/mod.rs
+@@ -354,6 +354,7 @@ where
+     gs.connected_peers.insert(
+         peer,
+         PeerDetails {
++            sending: Default::default(),
+             kind: kind.unwrap_or(PeerKind::Floodsub),
+             extensions: None,
+             outbound,
+diff --git a/src/behaviour/tests/peer_queues.rs b/src/behaviour/tests/peer_queues.rs
+index ef1bbf3..2fd0d3f 100644
+--- a/src/behaviour/tests/peer_queues.rs
++++ b/src/behaviour/tests/peer_queues.rs
+@@ -55,6 +55,7 @@ fn test_all_queues_full() {
+     gs.connected_peers.insert(
+         peer_id,
+         PeerDetails {
++            sending: Default::default(),
+             kind: PeerKind::Gossipsubv1_1,
+             extensions: None,
+             connections: vec![ConnectionId::new_unchecked(0)],
+@@ -93,6 +94,7 @@ fn test_slow_peer_returns_failed_publish() {
+     gs.connected_peers.insert(
+         slow_peer_id,
+         PeerDetails {
++            sending: Default::default(),
+             kind: PeerKind::Gossipsubv1_1,
+             extensions: None,
+             connections: vec![ConnectionId::new_unchecked(0)],
+@@ -107,6 +109,7 @@ fn test_slow_peer_returns_failed_publish() {
+     gs.connected_peers.insert(
+         peer_id,
+         PeerDetails {
++            sending: Default::default(),
+             kind: PeerKind::Gossipsubv1_1,
+             extensions: None,
+             connections: vec![ConnectionId::new_unchecked(0)],
+@@ -160,6 +163,7 @@ fn test_slow_peer_returns_failed_ihave_handling() {
+     gs.connected_peers.insert(
+         slow_peer_id,
+         PeerDetails {
++            sending: Default::default(),
+             kind: PeerKind::Gossipsubv1_1,
+             extensions: None,
+             connections: vec![ConnectionId::new_unchecked(0)],
+@@ -178,6 +182,7 @@ fn test_slow_peer_returns_failed_ihave_handling() {
+     gs.connected_peers.insert(
+         peer_id,
+         PeerDetails {
++            sending: Default::default(),
+             kind: PeerKind::Gossipsubv1_1,
+             extensions: None,
+             connections: vec![ConnectionId::new_unchecked(0)],
+@@ -267,6 +272,7 @@ fn test_slow_peer_returns_failed_iwant_handling() {
+     gs.connected_peers.insert(
+         slow_peer_id,
+         PeerDetails {
++            sending: Default::default(),
+             kind: PeerKind::Gossipsubv1_1,
+             extensions: None,
+             connections: vec![ConnectionId::new_unchecked(0)],
+@@ -285,6 +291,7 @@ fn test_slow_peer_returns_failed_iwant_handling() {
+     gs.connected_peers.insert(
+         peer_id,
+         PeerDetails {
++            sending: Default::default(),
+             kind: PeerKind::Gossipsubv1_1,
+             extensions: None,
+             connections: vec![ConnectionId::new_unchecked(0)],
+@@ -354,6 +361,7 @@ fn test_slow_peer_returns_failed_forward() {
+     gs.connected_peers.insert(
+         slow_peer_id,
+         PeerDetails {
++            sending: Default::default(),
+             kind: PeerKind::Gossipsubv1_1,
+             extensions: None,
+             connections: vec![ConnectionId::new_unchecked(0)],
+@@ -372,6 +380,7 @@ fn test_slow_peer_returns_failed_forward() {
+     gs.connected_peers.insert(
+         peer_id,
+         PeerDetails {
++            sending: Default::default(),
+             kind: PeerKind::Gossipsubv1_1,
+             extensions: None,
+             connections: vec![ConnectionId::new_unchecked(0)],
+@@ -446,6 +455,7 @@ fn test_slow_peer_is_downscored_on_publish() {
+     gs.connected_peers.insert(
+         slow_peer_id,
+         PeerDetails {
++            sending: Default::default(),
+             kind: PeerKind::Gossipsubv1_1,
+             extensions: None,
+             connections: vec![ConnectionId::new_unchecked(0)],
+@@ -461,6 +471,7 @@ fn test_slow_peer_is_downscored_on_publish() {
+     gs.connected_peers.insert(
+         peer_id,
+         PeerDetails {
++            sending: Default::default(),
+             kind: PeerKind::Gossipsubv1_1,
+             extensions: None,
+             connections: vec![ConnectionId::new_unchecked(0)],
+diff --git a/src/behaviour/tests/subscription.rs b/src/behaviour/tests/subscription.rs
+index 605f269..90fd549 100644
+--- a/src/behaviour/tests/subscription.rs
++++ b/src/behaviour/tests/subscription.rs
+@@ -243,6 +243,7 @@ fn test_join() {
+         gs.connected_peers.insert(
+             random_peer,
+             PeerDetails {
++                sending: Default::default(),
+                 kind: PeerKind::Floodsub,
+                 extensions: None,
+                 outbound: false,
+diff --git a/src/handler.rs b/src/handler.rs
+index 42653df..0b2504a 100644
+--- a/src/handler.rs
++++ b/src/handler.rs
+@@ -19,15 +19,20 @@
+ // DEALINGS IN THE SOFTWARE.
+ 
+ use std::{
++    collections::VecDeque,
+     pin::Pin,
+     task::{Context, Poll},
++    time::Duration,
+ };
+ 
+ use asynchronous_codec::Framed;
+ use futures::{StreamExt, future::Either, prelude::*};
+-use libp2p_core::{PeerId, upgrade::DeniedUpgrade};
++use libp2p_core::{
++    PeerId,
++    upgrade::{DeniedUpgrade, ReadyUpgrade},
++};
+ use libp2p_swarm::{
+-    Stream,
++    Stream, StreamProtocol,
+     handler::{
+         ConnectionEvent, ConnectionHandler, ConnectionHandlerEvent, DialUpgradeError,
+         FullyNegotiatedInbound, FullyNegotiatedOutbound, StreamUpgradeError, SubstreamProtocol,
+@@ -37,9 +42,11 @@ use web_time::Instant;
+ 
+ use crate::{
+     ValidationError,
++    probe::{self, Probe},
+     protocol::{GossipsubCodec, ProtocolConfig},
+     queue::Queue,
+     rpc_proto::proto,
++    sending::Role,
+     types::{PeerKind, RawMessage, RpcIn, RpcOut},
+ };
+ 
+@@ -61,6 +68,19 @@ pub enum HandlerEvent {
+     PeerKind(PeerKind),
+     /// A message to be published was dropped because it could not be sent in time.
+     MessageDropped(RpcOut),
++    /// A gossipsub substream was opened, by us (outbound) or by the peer.
++    StreamOpened { outbound: bool },
++    /// The peer stopped answering on this connection, or answers again.
++    Silent(bool),
++    /// The handler is disabled. An unsupported protocol is told with [`Self::PeerKind`].
++    Disabled,
++}
++
++/// What an outbound substream was asked for.
++#[derive(Debug, Clone, Copy)]
++pub enum Purpose {
++    Gossip,
++    Probe,
+ }
+ 
+ /// A message sent from the behaviour to the handler.
+@@ -71,6 +91,8 @@ pub enum HandlerIn {
+     JoinedMesh,
+     /// The peer has left the mesh.
+     LeftMesh,
++    /// What this connection is used for.
++    Role(Role),
+ }
+ 
+ /// The maximum number of inbound or outbound substreams attempts we allow.
+@@ -81,6 +103,32 @@ pub enum HandlerIn {
+ /// creation loops.
+ const MAX_SUBSTREAM_ATTEMPTS: usize = 5;
+ 
++/// Attempts before a pause of this length are not counted. They are not a loop, and streams
++/// move between long-lived connections.
++const SUBSTREAM_ATTEMPTS_PAUSE: Duration = Duration::from_secs(60);
++
++/// Attempts to create a substream.
++#[derive(Debug, Default)]
++struct Attempts {
++    count: usize,
++    last: Option<Instant>,
++}
++
++impl Attempts {
++    /// Counts one. Returns whether that is one too many.
++    fn exceeded(&mut self) -> bool {
++        if self
++            .last
++            .is_some_and(|last| last.elapsed() >= SUBSTREAM_ATTEMPTS_PAUSE)
++        {
++            self.count = 0;
++        }
++        self.last = Some(Instant::now());
++        self.count += 1;
++        self.count >= MAX_SUBSTREAM_ATTEMPTS
++    }
++}
++
+ #[allow(clippy::large_enum_variant)]
+ pub enum Handler {
+     Enabled(EnabledHandler),
+@@ -109,10 +157,10 @@ pub struct EnabledHandler {
+     outbound_substream_establishing: bool,
+ 
+     /// The number of outbound substreams we have requested.
+-    outbound_substream_attempts: usize,
++    outbound_substream_attempts: Attempts,
+ 
+     /// The number of inbound substreams that have been created by the peer.
+-    inbound_substream_attempts: usize,
++    inbound_substream_attempts: Attempts,
+ 
+     /// The type of peer this handler is associated to.
+     peer_kind: Option<PeerKind>,
+@@ -123,6 +171,18 @@ pub struct EnabledHandler {
+ 
+     last_io_activity: Instant,
+ 
++    /// When the peer was last heard from on this connection.
++    last_inbound: Option<Instant>,
++
++    /// What this connection is used for.
++    role: Role,
++
++    /// Whether the peer still answers on this connection.
++    probe: Probe,
++
++    /// Events still to be told to the behaviour.
++    events: VecDeque<HandlerEvent>,
++
+     /// Keeps track of whether this connection is for a peer in the mesh. This is used to make
+     /// decisions about the keep alive state for this connection.
+     in_mesh: bool,
+@@ -138,7 +198,10 @@ pub enum DisabledHandler {
+     },
+     /// The maximum number of inbound or outbound substream attempts have happened and thereby the
+     /// handler has been disabled.
+-    MaxSubstreamAttempts,
++    MaxSubstreamAttempts {
++        /// Keeps track on whether we have told the behaviour.
++        told: bool,
++    },
+ }
+ 
+ /// State of the inbound substream, opened either by us or by the remote.
+@@ -176,12 +239,16 @@ impl Handler {
+             inbound_substream: None,
+             outbound_substream: None,
+             outbound_substream_establishing: false,
+-            outbound_substream_attempts: 0,
+-            inbound_substream_attempts: 0,
++            outbound_substream_attempts: Attempts::default(),
++            inbound_substream_attempts: Attempts::default(),
+             message_queue,
+             peer_kind: None,
+             peer_kind_sent: false,
+             last_io_activity: Instant::now(),
++            last_inbound: None,
++            role: Role::default(),
++            probe: Probe::default(),
++            events: VecDeque::new(),
+             in_mesh: false,
+         })
+     }
+@@ -200,16 +267,14 @@ impl EnabledHandler {
+         // new inbound substream. Replace the current one, if it exists.
+         tracing::trace!("New inbound substream request");
+         self.inbound_substream = Some(InboundSubstreamState::WaitingInput(substream));
++        self.events
++            .push_back(HandlerEvent::StreamOpened { outbound: false });
+     }
+ 
+     fn on_fully_negotiated_outbound(
+         &mut self,
+-        FullyNegotiatedOutbound { protocol, .. }: FullyNegotiatedOutbound<
+-            <Handler as ConnectionHandler>::OutboundProtocol,
+-        >,
++        (substream, peer_kind): (Framed<Stream, GossipsubCodec>, PeerKind),
+     ) {
+-        let (substream, peer_kind) = protocol;
+-
+         // update the known kind of peer
+         if self.peer_kind.is_none() {
+             self.peer_kind = Some(peer_kind);
+@@ -219,7 +284,32 @@ impl EnabledHandler {
+             self.outbound_substream.is_none(),
+             "Established an outbound substream with one already available"
+         );
++        // Another connection became the sender while this was being established.
++        if !self.role.sends {
++            return;
++        }
+         self.outbound_substream = Some(OutboundSubstreamState::WaitingOutput(substream));
++        self.events
++            .push_back(HandlerEvent::StreamOpened { outbound: true });
++    }
++
++    fn on_role(&mut self, role: Role) {
++        self.role = role;
++        self.probe.set(role.probes);
++        if !role.sends {
++            // The peer may keep one inbound substream only.
++            self.outbound_substream = None;
++        }
++    }
++
++    fn on_probe_outcome(&mut self, answered: bool) {
++        // A slow connection answers late, behind much that waits to be sent. It is not dead
++        // while the peer is heard from.
++        let heard = |at: Instant| at.elapsed() < probe::TIMEOUT;
++        let silent = !answered && !self.last_inbound.is_some_and(heard);
++        if let Some(silent) = self.probe.outcome(silent) {
++            self.events.push_back(HandlerEvent::Silent(silent));
++        }
+     }
+ 
+     fn poll(
+@@ -228,7 +318,7 @@ impl EnabledHandler {
+     ) -> Poll<
+         ConnectionHandlerEvent<
+             <Handler as ConnectionHandler>::OutboundProtocol,
+-            (),
++            Purpose,
+             <Handler as ConnectionHandler>::ToBehaviour,
+         >,
+     > {
+@@ -241,14 +331,27 @@ impl EnabledHandler {
+             ));
+         }
+ 
++        if let Some(event) = self.events.pop_front() {
++            return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event));
++        }
++
++        if let Poll::Ready(timeout) = self.probe.poll(cx) {
++            let upgrade = either::Either::Right(ReadyUpgrade::new(probe::PROTOCOL));
++            return Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest {
++                protocol: SubstreamProtocol::new(upgrade, Purpose::Probe).with_timeout(timeout),
++            });
++        }
++
+         // determine if we need to create the outbound stream
+-        if !self.message_queue.is_empty()
++        if self.role.sends
+             && self.outbound_substream.is_none()
+             && !self.outbound_substream_establishing
++            && self.message_queue.poll_ready(cx).is_ready()
+         {
+             self.outbound_substream_establishing = true;
++            let upgrade = either::Either::Left(self.listen_protocol.clone());
+             return Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest {
+-                protocol: SubstreamProtocol::new(self.listen_protocol.clone(), ()),
++                protocol: SubstreamProtocol::new(upgrade, Purpose::Gossip),
+             });
+         }
+ 
+@@ -299,6 +402,8 @@ impl EnabledHandler {
+                                         "Failed to send message on outbound stream: {e}"
+                                     );
+                                     self.outbound_substream = None;
++                                    // To wait on the queue again.
++                                    cx.waker().wake_by_ref();
+                                     break;
+                                 }
+                             }
+@@ -306,6 +411,7 @@ impl EnabledHandler {
+                         Poll::Ready(Err(e)) => {
+                             tracing::debug!("Failed to send message on outbound stream: {e}");
+                             self.outbound_substream = None;
++                            cx.waker().wake_by_ref();
+                             break;
+                         }
+                         Poll::Pending => {
+@@ -325,6 +431,7 @@ impl EnabledHandler {
+                         Poll::Ready(Err(e)) => {
+                             tracing::debug!("Failed to flush outbound stream: {e}");
+                             self.outbound_substream = None;
++                            cx.waker().wake_by_ref();
+                             break;
+                         }
+                         Poll::Pending => {
+@@ -355,6 +462,7 @@ impl EnabledHandler {
+                     match substream.poll_next_unpin(cx) {
+                         Poll::Ready(Some(Ok(message))) => {
+                             self.last_io_activity = Instant::now();
++                            self.last_inbound = Some(self.last_io_activity);
+                             self.inbound_substream =
+                                 Some(InboundSubstreamState::WaitingInput(substream));
+                             return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(message));
+@@ -418,8 +526,8 @@ impl ConnectionHandler for Handler {
+     type ToBehaviour = HandlerEvent;
+     type InboundOpenInfo = ();
+     type InboundProtocol = either::Either<ProtocolConfig, DeniedUpgrade>;
+-    type OutboundOpenInfo = ();
+-    type OutboundProtocol = ProtocolConfig;
++    type OutboundOpenInfo = Purpose;
++    type OutboundProtocol = either::Either<ProtocolConfig, ReadyUpgrade<StreamProtocol>>;
+ 
+     fn listen_protocol(&self) -> SubstreamProtocol<Self::InboundProtocol> {
+         match self {
+@@ -441,6 +549,7 @@ impl ConnectionHandler for Handler {
+                 HandlerIn::LeftMesh => {
+                     handler.in_mesh = false;
+                 }
++                HandlerIn::Role(role) => handler.on_role(role),
+             },
+             Handler::Disabled(_) => {
+                 tracing::debug!(?message, "Handler is disabled. Dropping message");
+@@ -456,7 +565,7 @@ impl ConnectionHandler for Handler {
+     fn poll(
+         &mut self,
+         cx: &mut Context<'_>,
+-    ) -> Poll<ConnectionHandlerEvent<Self::OutboundProtocol, (), Self::ToBehaviour>> {
++    ) -> Poll<ConnectionHandlerEvent<Self::OutboundProtocol, Purpose, Self::ToBehaviour>> {
+         match self {
+             Handler::Enabled(handler) => handler.poll(cx),
+             Handler::Disabled(DisabledHandler::ProtocolUnsupported { peer_kind_sent }) => {
+@@ -469,38 +578,59 @@ impl ConnectionHandler for Handler {
+ 
+                 Poll::Pending
+             }
+-            Handler::Disabled(DisabledHandler::MaxSubstreamAttempts) => Poll::Pending,
++            Handler::Disabled(DisabledHandler::MaxSubstreamAttempts { told }) => {
++                if !std::mem::replace(told, true) {
++                    return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(
++                        HandlerEvent::Disabled,
++                    ));
++                }
++                Poll::Pending
++            }
+         }
+     }
+ 
+     fn on_connection_event(
+         &mut self,
+-        event: ConnectionEvent<Self::InboundProtocol, Self::OutboundProtocol>,
++        event: ConnectionEvent<Self::InboundProtocol, Self::OutboundProtocol, (), Purpose>,
+     ) {
+         match self {
+             Handler::Enabled(handler) => {
+-                if event.is_inbound() {
+-                    handler.inbound_substream_attempts += 1;
+-
+-                    if handler.inbound_substream_attempts == MAX_SUBSTREAM_ATTEMPTS {
+-                        tracing::warn!(
+-                            "The maximum number of inbound substreams attempts has been exceeded"
+-                        );
+-                        *self = Handler::Disabled(DisabledHandler::MaxSubstreamAttempts);
+-                        return;
++                match &event {
++                    ConnectionEvent::FullyNegotiatedOutbound(FullyNegotiatedOutbound {
++                        info: Purpose::Probe,
++                        ..
++                    }) => return handler.on_probe_outcome(true),
++                    ConnectionEvent::DialUpgradeError(DialUpgradeError {
++                        info: Purpose::Probe,
++                        error,
++                    }) => {
++                        // Any other failure came from the peer, or from a connection about to
++                        // close.
++                        let answered = !matches!(error, StreamUpgradeError::Timeout);
++                        return handler.on_probe_outcome(answered);
+                     }
++                    _ => {}
++                }
++
++                if event.is_inbound() && handler.inbound_substream_attempts.exceeded() {
++                    tracing::warn!(
++                        "The maximum number of inbound substreams attempts has been exceeded"
++                    );
++                    *self =
++                        Handler::Disabled(DisabledHandler::MaxSubstreamAttempts { told: false });
++                    return;
+                 }
+ 
+                 if event.is_outbound() {
+                     handler.outbound_substream_establishing = false;
+ 
+-                    handler.outbound_substream_attempts += 1;
+-
+-                    if handler.outbound_substream_attempts == MAX_SUBSTREAM_ATTEMPTS {
++                    if handler.outbound_substream_attempts.exceeded() {
+                         tracing::warn!(
+                             "The maximum number of outbound substream attempts has been exceeded"
+                         );
+-                        *self = Handler::Disabled(DisabledHandler::MaxSubstreamAttempts);
++                        *self = Handler::Disabled(DisabledHandler::MaxSubstreamAttempts {
++                            told: false,
++                        });
+                         return;
+                     }
+                 }
+@@ -513,9 +643,10 @@ impl ConnectionHandler for Handler {
+                         Either::Left(protocol) => handler.on_fully_negotiated_inbound(protocol),
+                         Either::Right(v) => libp2p_core::util::unreachable(v),
+                     },
+-                    ConnectionEvent::FullyNegotiatedOutbound(fully_negotiated_outbound) => {
+-                        handler.on_fully_negotiated_outbound(fully_negotiated_outbound)
+-                    }
++                    ConnectionEvent::FullyNegotiatedOutbound(FullyNegotiatedOutbound {
++                        protocol: Either::Left(protocol),
++                        ..
++                    }) => handler.on_fully_negotiated_outbound(protocol),
+                     ConnectionEvent::DialUpgradeError(DialUpgradeError {
+                         error: StreamUpgradeError::Timeout,
+                         ..
+@@ -525,7 +656,11 @@ impl ConnectionHandler for Handler {
+                     ConnectionEvent::DialUpgradeError(DialUpgradeError {
+                         error: StreamUpgradeError::Apply(e),
+                         ..
+-                    }) => libp2p_core::util::unreachable(e),
++                    }) => match e {
++                        either::Either::Left(e) | either::Either::Right(e) => {
++                            libp2p_core::util::unreachable(e)
++                        }
++                    },
+                     ConnectionEvent::DialUpgradeError(DialUpgradeError {
+                         error: StreamUpgradeError::NegotiationFailed,
+                         ..
+diff --git a/src/lib.rs b/src/lib.rs
+index 36608e5..7f0c43b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -105,9 +105,11 @@ mod mcache;
+ #[cfg(feature = "metrics")]
+ mod metrics;
+ mod peer_score;
++mod probe;
+ mod protocol;
+ mod queue;
+ mod rpc_proto;
++mod sending;
+ mod subscription_filter;
+ mod time_cache;
+ mod topic;
+diff --git a/src/probe.rs b/src/probe.rs
+new file mode 100644
+index 0000000..a86ca8c
+--- /dev/null
++++ b/src/probe.rs
+@@ -0,0 +1,61 @@
++//! Asks a connection's peer for a sign of life.
++//!
++//! With a stream for libp2p's ping protocol. The peer's refusal is an answer as good as its
++//! acceptance, so it need not speak it. TCP takes many minutes to find a peer that vanished.
++
++use std::{
++    task::{Context, Poll},
++    time::Duration,
++};
++
++use futures::FutureExt;
++use futures_timer::Delay;
++use libp2p_swarm::StreamProtocol;
++
++pub(crate) const PROTOCOL: StreamProtocol = StreamProtocol::new("/ipfs/ping/1.0.0");
++
++const INTERVAL: Duration = Duration::from_secs(5);
++/// How long an answer may take.
++pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
++/// The same for a connection already found silent: it may be slow, and an answer that comes
++/// after its question was given up is not noticed.
++const TIMEOUT_WHEN_SILENT: Duration = Duration::from_secs(60);
++
++#[derive(Debug, Default)]
++pub(crate) struct Probe {
++    on: bool,
++    /// Asked, with no outcome yet.
++    asked: bool,
++    next: Option<Delay>,
++    silent: bool,
++}
++
++impl Probe {
++    pub(crate) fn set(&mut self, on: bool) {
++        self.on = on;
++    }
++
++    /// How long to wait for the answer, when it is time to ask.
++    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Duration> {
++        if !self.on || self.asked {
++            return Poll::Pending;
++        }
++        if let Some(next) = &mut self.next {
++            futures::ready!(next.poll_unpin(cx));
++        }
++        self.next = None;
++        self.asked = true;
++        Poll::Ready(if self.silent {
++            TIMEOUT_WHEN_SILENT
++        } else {
++            TIMEOUT
++        })
++    }
++
++    /// The outcome. Returns whether the connection is silent if that changed.
++    pub(crate) fn outcome(&mut self, silent: bool) -> Option<bool> {
++        self.asked = false;
++        self.next = Some(Delay::new(INTERVAL));
++        (std::mem::replace(&mut self.silent, silent) != silent).then_some(silent)
++    }
++}
+diff --git a/src/queue.rs b/src/queue.rs
+index e4f27e8..d8b4787 100644
+--- a/src/queue.rs
++++ b/src/queue.rs
+@@ -101,6 +101,21 @@ impl Queue {
+         count
+     }
+ 
++    /// Remove a pending [`RpcOut::SubscribeMany`], for a newer one to take its place.
++    pub(crate) fn remove_subscribe_many(&mut self) {
++        self.priority
++            .retain(|message| !matches!(message, RpcOut::SubscribeMany(_)));
++    }
++
++    /// Ready when there is something to pop. Otherwise wakes the task when there is.
++    pub(crate) fn poll_ready(&self, cx: &mut Context) -> Poll<()> {
++        let queues = [&self.priority, &self.control, &self.non_priority];
++        if queues.iter().any(|queue| queue.poll_ready(cx).is_ready()) {
++            return Poll::Ready(());
++        }
++        Poll::Pending
++    }
++
+     /// Pop an element from the queue.
+     pub(crate) fn poll_pop(&mut self, cx: &mut Context) -> Poll<RpcOut> {
+         // First we try the priority messages.
+@@ -122,6 +137,7 @@ impl Queue {
+     }
+ 
+     /// Check if the queue is empty.
++    #[cfg(test)]
+     pub(crate) fn is_empty(&self) -> bool {
+         if !self.priority.is_empty() {
+             return false;
+@@ -236,6 +252,15 @@ impl Shared {
+         }
+     }
+ 
++    fn poll_ready(&self, cx: &mut Context) -> Poll<()> {
++        let mut guard = self.inner.lock().expect("lock to not be poisoned");
++        if !guard.queue.is_empty() {
++            return Poll::Ready(());
++        }
++        guard.pending_pops.insert(self.id, cx.waker().clone());
++        Poll::Pending
++    }
++
+     pub(crate) fn try_push(&mut self, message: RpcOut) -> Result<(), Box<RpcOut>> {
+         let mut guard = self.inner.lock().expect("lock to not be poisoned");
+         if self
+@@ -263,6 +288,7 @@ impl Shared {
+     }
+ 
+     /// Check if the queue is empty.
++    #[cfg(test)]
+     pub(crate) fn is_empty(&self) -> bool {
+         let guard = self.inner.lock().expect("lock to not be poisoned");
+         guard.queue.len() == 0
+diff --git a/src/sending.rs b/src/sending.rs
+new file mode 100644
+index 0000000..cc7b698
+--- /dev/null
++++ b/src/sending.rs
+@@ -0,0 +1,190 @@
++//! Which of a peer's connections gossipsub sends on.
++//!
++//! A peer has one send queue however many connections it has, and go-libp2p-pubsub keeps one
++//! inbound stream per peer. So one connection at a time, the *sender*, opens a stream and
++//! takes from the queue. The others only receive.
++
++use libp2p_swarm::ConnectionId;
++
++/// What a connection's handler is to do.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct Role {
++    /// It opens the outbound stream and takes from the queue.
++    pub(crate) sends: bool,
++    /// It asks the peer for a sign of life now and then.
++    pub(crate) probes: bool,
++}
++
++#[derive(Debug)]
++struct Candidate {
++    id: ConnectionId,
++    /// Its handler is disabled, for good.
++    disabled: bool,
++    /// The peer did not answer on it.
++    silent: bool,
++    role: Role,
++}
++
++/// The connections of one peer, oldest first, and the one in use.
++#[derive(Debug, Default)]
++pub(crate) struct Sending {
++    candidates: Vec<Candidate>,
++    sender: Option<ConnectionId>,
++    /// The peer had more than one connection at some time.
++    had_company: bool,
++    opened_outbound: bool,
++    opened_inbound: bool,
++}
++
++impl Sending {
++    /// Each of these returns the connections whose role changed.
++    pub(crate) fn connected(&mut self, id: ConnectionId) -> Vec<(ConnectionId, Role)> {
++        self.had_company |= !self.candidates.is_empty();
++        self.candidates.push(Candidate {
++            id,
++            disabled: false,
++            silent: false,
++            role: Role::default(),
++        });
++        self.assign()
++    }
++
++    pub(crate) fn closed(&mut self, id: ConnectionId) -> Vec<(ConnectionId, Role)> {
++        self.candidates.retain(|candidate| candidate.id != id);
++        self.assign()
++    }
++
++    pub(crate) fn disabled(&mut self, id: ConnectionId) -> Vec<(ConnectionId, Role)> {
++        self.change(id, |candidate| candidate.disabled = true)
++    }
++
++    pub(crate) fn silent(&mut self, id: ConnectionId, silent: bool) -> Vec<(ConnectionId, Role)> {
++        self.change(id, |candidate| candidate.silent = silent)
++    }
++
++    /// Whether the peer has to be told the subscriptions because of a new stream.
++    ///
++    /// It forgets them when a stream in either direction closes (go-libp2p-pubsub), and what
++    /// was said on a stream may be lost with it. They wait in the queue from the start, so
++    /// nothing is due for the first streams of a peer that had one connection only.
++    pub(crate) fn stream_opened(&mut self, outbound: bool) -> bool {
++        let opened = if outbound {
++            &mut self.opened_outbound
++        } else {
++            &mut self.opened_inbound
++        };
++        std::mem::replace(opened, true) || self.had_company
++    }
++
++    fn change(
++        &mut self,
++        id: ConnectionId,
++        change: impl FnOnce(&mut Candidate),
++    ) -> Vec<(ConnectionId, Role)> {
++        self.candidates
++            .iter_mut()
++            .find(|candidate| candidate.id == id)
++            .map(change);
++        self.assign()
++    }
++
++    /// The sender stays while it works. Otherwise the youngest that does gets its place: a
++    /// peer that came back did so on that one. A silent one is better than none.
++    fn choose(&self) -> Option<ConnectionId> {
++        let pick = |usable: fn(&Candidate) -> bool| {
++            let mut usable = self.candidates.iter().rev().filter(|c| usable(c));
++            usable
++                .clone()
++                .find(|c| Some(c.id) == self.sender)
++                .or_else(|| usable.next())
++                .map(|c| c.id)
++        };
++        pick(|c| !c.disabled && !c.silent).or_else(|| pick(|c| !c.disabled))
++    }
++
++    fn assign(&mut self) -> Vec<(ConnectionId, Role)> {
++        self.sender = self.choose();
++        let company = self.candidates.len() > 1;
++        let mut changed = Vec::new();
++        for candidate in &mut self.candidates {
++            let sends = Some(candidate.id) == self.sender;
++            let probes = company && !candidate.disabled && (sends || candidate.silent);
++            let role = Role { sends, probes };
++            if std::mem::replace(&mut candidate.role, role) != role {
++                changed.push((candidate.id, role));
++            }
++        }
++        changed
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn id(n: usize) -> ConnectionId {
++        ConnectionId::new_unchecked(n)
++    }
++
++    fn two() -> Sending {
++        let mut sending = Sending::default();
++        sending.connected(id(1));
++        sending.connected(id(2));
++        sending
++    }
++
++    fn senders(sending: &Sending) -> Vec<ConnectionId> {
++        let senders = sending.candidates.iter().filter(|c| c.role.sends);
++        senders.map(|c| c.id).collect()
++    }
++
++    #[test]
++    fn a_second_connection_does_not_take_over() {
++        assert_eq!(senders(&two()), [id(1)]);
++    }
++
++    #[test]
++    fn the_other_takes_over_from_one_closed_disabled_or_silent() {
++        for lose in [Sending::closed, Sending::disabled, |s: &mut Sending, id| {
++            s.silent(id, true)
++        }] {
++            let mut sending = two();
++            lose(&mut sending, id(1));
++            assert_eq!(senders(&sending), [id(2)]);
++        }
++    }
++
++    #[test]
++    fn a_silent_connection_sends_when_none_is_better_until_one_is() {
++        let mut sending = two();
++        sending.disabled(id(1));
++        sending.silent(id(2), true);
++        assert_eq!(senders(&sending), [id(2)]);
++        sending.connected(id(3));
++        assert_eq!(senders(&sending), [id(3)]);
++    }
++
++    #[test]
++    fn only_the_sender_and_silent_connections_probe_and_only_in_company() {
++        let mut sending = Sending::default();
++        let probes = |s: &Sending| s.candidates.iter().filter(|c| c.role.probes).count();
++        sending.connected(id(1));
++        assert_eq!(probes(&sending), 0);
++        for n in 2..20 {
++            sending.connected(id(n));
++        }
++        assert_eq!(probes(&sending), 1);
++        sending.silent(id(1), true);
++        assert_eq!(probes(&sending), 2);
++    }
++
++    #[test]
++    fn subscriptions_are_due_on_every_stream_but_the_first_of_a_lone_connection() {
++        let mut sending = Sending::default();
++        sending.connected(id(1));
++        assert!(!sending.stream_opened(true));
++        assert!(!sending.stream_opened(false));
++        assert!(sending.stream_opened(true));
++        assert!(two().stream_opened(false));
++    }
++}
+diff --git a/src/types.rs b/src/types.rs
+index dde2951..10c0b00 100644
+--- a/src/types.rs
++++ b/src/types.rs
+@@ -33,7 +33,7 @@ use prost::Message as _;
+ use serde::{Deserialize, Serialize};
+ use web_time::Instant;
+ 
+-use crate::{TopicHash, queue::Queue, rpc_proto::proto};
++use crate::{TopicHash, queue::Queue, rpc_proto::proto, sending::Sending};
+ 
+ /// Messages that have expired while attempting to be sent to a peer.
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+@@ -97,6 +97,8 @@ pub(crate) struct PeerDetails {
+     pub(crate) outbound: bool,
+     /// Its current connections.
+     pub(crate) connections: Vec<ConnectionId>,
++    /// Which of its connections is sent on.
++    pub(crate) sending: Sending,
+     /// Subscribed topics.
+     pub(crate) topics: BTreeSet<TopicHash>,
+     /// Don't send messages.

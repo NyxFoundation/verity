@@ -1,0 +1,12 @@
+base fix  seed 0 31 events: at the end n->p True p->n True | longest gap n->p 15.0 p->n 15.0 | full disconnects 0
+base fix  seed 1 30 events: at the end n->p True p->n True | longest gap n->p 14.0 p->n 17.0 | full disconnects 0
+base fix  seed 2 30 events: at the end n->p True p->n True | longest gap n->p 9.0 p->n 9.0 | full disconnects 0
+fix  fix  seed 0 31 events: at the end n->p True p->n True | longest gap n->p 15.0 p->n 15.0 | full disconnects 0
+fix  fix  seed 1 30 events: at the end n->p True p->n True | longest gap n->p 17.0 p->n 18.0 | full disconnects 0
+fix  fix  seed 2 30 events: at the end n->p True p->n True | longest gap n->p 9.0 p->n 9.0 | full disconnects 0
+base fix  seed 3 30 events: at the end n->p True p->n True | longest gap n->p 4.0 p->n 15.0 | full disconnects 0
+base fix  seed 4 34 events: at the end n->p True p->n True | longest gap n->p 13.0 p->n 12.0 | full disconnects 0
+base fix  seed 5 34 events: at the end n->p True p->n True | longest gap n->p 10.0 p->n 10.0 | full disconnects 0
+fix  fix  seed 3 30 events: at the end n->p True p->n True | longest gap n->p 15.0 p->n 15.0 | full disconnects 0
+fix  fix  seed 4 34 events: at the end n->p True p->n True | longest gap n->p 12.0 p->n 12.0 | full disconnects 0
+fix  fix  seed 5 34 events: at the end n->p True p->n True | longest gap n->p 10.0 p->n 10.0 | full disconnects 0

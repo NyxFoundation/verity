@@ -1,0 +1,24 @@
+base peer=go   tcp+tcp older held 6s ping=0: n->p gap   3.0 end=True p->n gap  14.0 end=False 0i1o/1i0o || newer closed: n->p gap   3.0@0.5 end=True p->n gap  59.0@0.3 end=False conns 1 dupN 0 1i1o
+base peer=base tcp+tcp older held 6s ping=0: n->p gap   6.0 end=True p->n gap   6.0 end=True  || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 
+base peer=go   tcp+quic older held 6s ping=0: n->p gap   6.0 end=True p->n gap   6.0 end=True 1i1o/0i0o || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 1i1o
+base peer=base tcp+quic older held 6s ping=0: n->p gap   6.0 end=True p->n gap   6.0 end=True  || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 
+base peer=go   tcp+tcp older held 6s ping=1: n->p gap   6.0 end=True p->n gap   6.0 end=True 1i1o/0i0o || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 1i1o
+base peer=base tcp+tcp older held 6s ping=1: n->p gap   6.0 end=True p->n gap   6.0 end=True  || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 
+base peer=go   tcp+quic older held 6s ping=1: n->p gap   6.0 end=True p->n gap   6.0 end=True 1i1o/0i0o || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 1i1o
+base peer=base tcp+quic older held 6s ping=1: n->p gap   6.0 end=True p->n gap   6.0 end=True  || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 
+base peer=go   tcp+tcp older held 13s ping=0: n->p gap  13.0 end=True p->n gap  13.0 end=True 1i1o/0i0o || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 1i1o
+base peer=base tcp+tcp older held 13s ping=0: n->p gap  13.0 end=True p->n gap  13.0 end=True  || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 
+base peer=go   tcp+quic older held 13s ping=0: n->p gap  13.0 end=True p->n gap  13.0 end=True 1i1o/0i0o || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 1i1o
+base peer=base tcp+quic older held 13s ping=0: n->p gap  13.0 end=True p->n gap  13.0 end=True  || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 
+base peer=go   tcp+tcp older held 13s ping=1: n->p gap  13.0 end=True p->n gap  13.0 end=True 1i1o/0i0o || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 1i1o
+base peer=base tcp+tcp older held 13s ping=1: n->p gap  13.0 end=True p->n gap  13.0 end=True  || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 
+base peer=go   tcp+quic older held 13s ping=1: n->p gap  13.0 end=True p->n gap  13.0 end=True 1i1o/0i0o || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 1i1o
+base peer=base tcp+quic older held 13s ping=1: n->p gap  13.0 end=True p->n gap  13.0 end=True  || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 
+base peer=go   tcp+tcp older held 25s ping=0: n->p gap  25.0 end=True p->n gap  25.0 end=True 1i1o/0i0o || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 1i1o
+base peer=base tcp+tcp older held 25s ping=0: n->p gap  25.0 end=True p->n gap  25.0 end=True  || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 
+base peer=go   tcp+quic older held 25s ping=0: n->p gap  25.0 end=True p->n gap  25.0 end=True 1i1o/0i0o || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 1i1o
+base peer=base tcp+quic older held 25s ping=0: n->p gap   2.0 end=True p->n gap     0 end=True  || newer closed: n->p gap   1.0@1.5 end=True p->n gap   1.0@3.5 end=True conns 1 dupN 0 
+base peer=go   tcp+tcp older held 25s ping=1: n->p gap  25.0 end=True p->n gap  25.0 end=True 1i1o/0i0o || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 1i1o
+base peer=base tcp+tcp older held 25s ping=1: n->p gap  25.0 end=True p->n gap  25.0 end=True  || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 
+base peer=go   tcp+quic older held 25s ping=1: n->p gap  25.0 end=True p->n gap  25.0 end=True 1i1o/0i0o || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 1i1o
+base peer=base tcp+quic older held 25s ping=1: n->p gap  25.0 end=True p->n gap  25.0 end=True  || newer closed: n->p gap     0@0 end=True p->n gap     0@0 end=True conns 1 dupN 0 
