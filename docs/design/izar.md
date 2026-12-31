@@ -1,6 +1,6 @@
 ---
 title: Izar
-last_updated: 2026-12-28
+last_updated: 2026-12-31
 tags:
   - izar
   - heze
@@ -173,8 +173,20 @@ devnet/izar/down.sh
 
 `up.sh` runs [ethereum-package](https://github.com/ethpandaops/ethereum-package) at a
 pinned commit of its `izar-v1.7.3` branch with `network_params.yaml`, then starts Verity
-beside it. Nothing is built locally but Verity: the genesis generator and the key tool
-are the images the package names.
+beside it. Nothing is built locally but Verity.
+
+Two images of the tooling are held at the build that fits the clients. Upstream publishes
+both as `:master`, which moved within days of the run below, and with either of the newer
+builds the network starts but never has a block:
+
+- **The key tool**, `eth2-val-tools`, at `a75bec2`. Later builds put the public key into a
+  keystore's checksum; the validator clients of the `orb-devnet-1` images refuse that with
+  "invalid password" and exit. The package pins the build by tag from commit `3541bc5a` on,
+  and `up.sh` pins its own use of it by digest. Move both once the images of all three
+  clients open the keystores of a later build.
+- **The genesis generator**, by digest in `network_params.yaml`. From `c230146a` on it
+  places the registration contracts of `hegota-devnet-2`, at other addresses than
+  `geth:hegota-devnet-1` calls, and geth then builds no payload. Move it with `el_image`.
 
 - **Network**: `preset: mainnet`, 12-second slots, the fork epochs at 0, and the
   specification's `CORE_SIZE` 7,168 and `ORBIT_SIZE` 1,024, with 9,216 validators of

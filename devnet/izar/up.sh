@@ -16,8 +16,12 @@ IMAGE=${IMAGE:-}
 # ethereum-package, branch izar-v1.7.3. Fetched here and run from the directory: Kurtosis
 # clones a package again for every enclave, and gives up on a slow connection.
 PACKAGE_REPO=https://github.com/ethpandaops/ethereum-package.git
-PACKAGE_REV=9c91b4e40ff8f3872b2b12198f3ae38ddea147a4
-VAL_TOOLS=ghcr.io/ethpandaops/eth2-val-tools:master
+PACKAGE_REV=3541bc5a83d9f1db203df3c9b32ec13515b54cc3
+# The key tool, held at the build PACKAGE_REV names: from ad2996f on it puts the public key
+# into a keystore's checksum, and the validator clients of the orb-devnet-1 images then stop
+# at start with "invalid password", so the chain has no block. Move it, with PACKAGE_REV,
+# once the images of all three clients open the keystores of a later build.
+VAL_TOOLS=ghcr.io/ethpandaops/eth2-val-tools:master-a75bec2@sha256:1abe868bd9cc8a7f8444a09b0c8d8cd4f171f03d1fca69b7b6773c211814bf11
 # The ranges network_params.yaml has the network's keys built over; a key over another
 # range is another key.
 RANGE=0:16383

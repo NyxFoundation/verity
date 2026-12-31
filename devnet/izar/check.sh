@@ -61,7 +61,9 @@ while [ "$run" -lt "$want" ]; do
     # The slowest node's finalized epoch is the network's.
     if [ "$finalized" -lt 0 ] || [ "$epoch" -lt "$finalized" ]; then finalized=$epoch; fi
   done
-  if [ "$last" -ge 0 ] && [ "$finalized" -gt "$last" ]; then
+  # Counted from the first finalized epoch on. That one is epoch 2: justification starts at
+  # the end of epoch 2, so epoch 1 is never finalized by itself.
+  if [ "$last" -ge 1 ] && [ "$finalized" -gt "$last" ]; then
     if [ "$finalized" -ne $((last + 1)) ]; then
       echo "$(date -u +%T) finalized epoch jumped from $last to $finalized" >&2
       exit 1
