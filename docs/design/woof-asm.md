@@ -15,11 +15,12 @@ ObjectPieces codecs are assembled from the five vendored `.s` files by `verity-c
 using the workspace's `cc` crate. Cargo does not execute Lean or regenerate assembly.
 Other targets fail explicitly; rejected calls are not replaced by a Rust implementation.
 
-The producer is [p2p-asm PR 20](https://github.com/NyxFoundation/p2p-asm/pull/20),
-stacked on [PR 19](https://github.com/NyxFoundation/p2p-asm/pull/19),
+The producer is [p2p-asm PR 21](https://github.com/NyxFoundation/p2p-asm/pull/21),
+stacked on [PR 20](https://github.com/NyxFoundation/p2p-asm/pull/20),
+[PR 19](https://github.com/NyxFoundation/p2p-asm/pull/19),
 [PR 16](https://github.com/NyxFoundation/p2p-asm/pull/16) and
 [PR 15](https://github.com/NyxFoundation/p2p-asm/pull/15), provisional
-commit `63d3f627c6cef5ed7e2fdade7a6c064cb835fa61`. The consumer remains draft
+commit `dde8f3ff52c19c86a52733ec0fcb640b40fe097e`. The consumer remains draft
 until the approved producer merge and final pin are complete.
 `crates/verity-consensus-sys/vendor/UPSTREAM.json` records the exact source paths
 and SHA-256 digests of all five assemblies, the ABI header and the producer
@@ -48,8 +49,8 @@ exact wire bytes, result words, input preservation, rejected-output preservation
 and SysV frame preservation. `end_to_end` also connects the executable encoding,
 public wire specification and subscription decoder roundtrip. Allocation, the
 Rust adapter, outer framing and application names remain outside that theorem.
-The previously shipped three assemblies are byte-identical to the prior pin;
-the ABI header adds the two ObjectPieces declarations. Snappy remains Rust.
+The two encoders now use proved SSE2 block copies; the other three assemblies
+and the ABI header are unchanged from PR 20. Snappy remains Rust.
 
 `verity-chain::beacon::woof::slices` calls the safe FFI facade. It produces
 64 borrowed slices, width `ceil(length / 64)`, a short last nonempty slice,
@@ -60,12 +61,23 @@ The Rust baseline at `abdf7597eac67712b98f88bcd137b9b5def43d9b` agrees with
 the abstract Lean splitter on valid inputs. Its unbounded `chunks` helper used
 `filter_map`, which could silently discard chunks over the per-chunk limit.
 It now rejects a proof above 1,048,576 bytes as a whole. ABI rejection and
-inconsistent descriptor results are also explicit errors, propagated through
+inconsistent status/count/width metadata, descriptor addition overflow, and
+out-of-bounds descriptors are explicit errors, propagated through
 header construction, gossip validation, signing, and broadcast preparation.
 The existing hash, Merkle root, and inclusion-proof code remains Rust; this
 unit establishes no hash choice or proof for those operations.
 
-The [producer contract](https://github.com/NyxFoundation/p2p-asm/blob/70e867c56538fb5d4253ca5f666c04804a34a196/docs/woof-x64-contract.md)
+The descriptor buffer is caller-owned `MaybeUninit` storage. Successful full
+initialization relies on `ProofChunks.computeProofChunks_spec` and its exact
+`outputPrefix` result, plus the linked assembly implementing that specification.
+`ProofChunks.end_to_end` alone equates list views and does not establish descriptor
+bounds: out-of-range list slicing can still yield the correct empty view. Rust
+therefore uses checked addition and `proof.get(start..end)` for all 64 descriptors
+before returning any slices. It does not independently check contiguity. No
+unchecked slice construction remains. The encoder Vec allocations likewise
+publish their length only after successful exact-written-length validation.
+
+The [producer contract](https://github.com/NyxFoundation/p2p-asm/blob/dde8f3ff52c19c86a52733ec0fcb640b40fe097e/docs/woof-x64-contract.md)
 defines rejection precedence, pointer geometry, empty descriptors, and the
 caller ownership assumptions. It pins consensus-specs at
 `4aa9b2e5dcb4062f6314ec48a780c80ff5673287` (2264-byte signatures, 40-byte keys),
@@ -76,7 +88,7 @@ EIP-8529 at `2d8a5963`, and waggle at `9328b68f`; the deleted `pq` branch is unu
 `verity-p2p::beacon::waggle::accept` passes the received body through the safe
 `decode_topic_subscription` FFI facade before selecting a joined topic. The
 result borrows the last top-level LEN field 1 after the entire body validates.
-The [producer contract](https://github.com/NyxFoundation/p2p-asm/blob/70e867c56538fb5d4253ca5f666c04804a34a196/docs/topic-subscription-x64-contract.md)
+The [producer contract](https://github.com/NyxFoundation/p2p-asm/blob/dde8f3ff52c19c86a52733ec0fcb640b40fe097e/docs/topic-subscription-x64-contract.md)
 derives these corrections from pinned Waggle and protobuf, independently of
 both previous implementations:
 
@@ -111,7 +123,7 @@ Silver's boundary-input behavior has not been measured.
 
 `ObjectPieces::encode` and `ObjectPieces::decode` now call the assembled codecs
 through `ObjectPiecesRef`, whose fields borrow opaque input bytes. The
-[fixed producer contract](https://github.com/NyxFoundation/p2p-asm/blob/63d3f627c6cef5ed7e2fdade7a6c064cb835fa61/docs/object-pieces-x64-contract.md)
+[fixed producer contract](https://github.com/NyxFoundation/p2p-asm/blob/dde8f3ff52c19c86a52733ec0fcb640b40fe097e/docs/object-pieces-x64-contract.md)
 uses required LEN field 2 and optional LEN fields 3 and 4. The complete body is
 validated before the last top-level occurrence of each field is returned.
 Required-empty is valid, and absent optional values differ from present-empty.
@@ -192,9 +204,11 @@ successes and 28 inaccessible-memory rejections; official Go agrees on 6,957
 cases and four mutated encoders are rejected. All five entry points pin full
 expected types for total correctness, end-to-end and context-preservation
 theorems. Thirty deletion/weakening/vacuity controls fail and ten unchanged
-controls pass. The aggregate audit covers 4,542 declarations and checks that
-all 216 local x86-64/Waggle/WOOF Lean source modules are actually imported;
+controls pass. The aggregate audit covers 4,700 declarations and checks that
+all 227 local x86-64/Waggle/WOOF Lean source modules are actually imported;
 an orphan-source fixture and 44 injected axiom/proof-hole controls fail.
+Both decoders also have concrete ABI-rejection and parser-rejection callers;
+a negative control detects an empty ABI-rejection branch of `dataFrame`.
 Each entry also proves a concrete caller precondition and applies its actual
 `end_to_end` theorem. Replacing either decoder's data-frame definition with
 `False` still passes the unchanged type checks but fails these concrete examples.

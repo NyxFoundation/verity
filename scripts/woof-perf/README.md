@@ -64,3 +64,13 @@ After this workflow exists on the default branch, use the Actions UI or
 `gh workflow run woof-performance.yml --ref <branch>` to start a comparison.
 Until then, an isolated benchmark branch can register a temporary push trigger;
 its measurement code and production commit must be recorded with the evidence.
+
+The pre-review `cd6b4e5` run is historical, not the final checked-slice revision.
+Its standalone chunk ratios were 1.67-1.80x for empty input, 1.94-2.13x for
+65 bytes, and 1.67-1.89x for 1 MiB. Topic encoding was 1.30-1.67x for empty
+input and 1.08-1.35x for 28,204 bytes. These cases remain in the archived raw
+data; larger payload performance does not imply every condition is faster.
+The review revision restores checked addition and checked slice indexing.
+All subsequent CPU-search attempts must be retained, including failures and
+runners other than EPYC 9V74, with at most ten workflow attempts before reporting
+that the requested CPU was not obtained.

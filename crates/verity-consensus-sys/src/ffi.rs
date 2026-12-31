@@ -148,27 +148,33 @@ pub(super) fn compute<'a>(
     // pointers. The linked artifact's provenance/checksum are enforced by CI.
     let status = unsafe { nyx_woof_v1_compute_proof_chunks(&mut context) };
     validate_result(&context, status, proof.len())?;
-    // SAFETY: ProofChunks.end_to_end establishes that success initializes all
-    // 64 offset/length descriptors. No output is read on any rejected call.
+    // SAFETY: ProofChunks.computeProofChunks_spec fixes successful output to
+    // outputPrefix, which writes all 64 descriptors. This depends on the linked
+    // assembly following that machine specification. Rejected output is not read.
     Ok(unsafe { spans.assume_init_ref() })
 }
 
 pub(super) fn compute_slices(proof: &[u8]) -> Result<[&[u8]; PROOF_CHUNKS], ProofChunksError> {
     let mut storage = MaybeUninit::uninit();
     let spans = compute(proof, &mut storage)?;
-    Ok(std::array::from_fn(|index| {
-        let span = spans[index];
-        let start = span.offset as usize;
-        let end = start + span.length as usize;
-        // SAFETY: The pinned ProofChunks.end_to_end theorem connects every
-        // successful descriptor to the specification: start <= end <= proof.len(),
-        // including the empty tail. Linux x86-64 usize and the ABI words are both
-        // 64 bits. The borrow keeps the exact source allocation live. These bounds
-        // are proved for all accepted inputs, rather than rechecked 64 times here.
-        // CI checks the final theorem type, its inhabited preconditions, native
-        // differential cases and the linked artifact's checksum/provenance.
-        unsafe { proof.get_unchecked(start..end) }
-    }))
+    checked_slices(proof, spans)
+}
+
+fn checked_slices<'a>(
+    proof: &'a [u8],
+    spans: &[Span; PROOF_CHUNKS],
+) -> Result<[&'a [u8]; PROOF_CHUNKS], ProofChunksError> {
+    let mut chunks = [&proof[..0]; PROOF_CHUNKS];
+    for (chunk, span) in chunks.iter_mut().zip(spans) {
+        let end = span
+            .offset
+            .checked_add(span.length)
+            .ok_or(ProofChunksError::InvalidOutput)?;
+        *chunk = proof
+            .get(span.offset as usize..end as usize)
+            .ok_or(ProofChunksError::InvalidOutput)?;
+    }
+    Ok(chunks)
 }
 
 fn validate_result(context: &Context, status: u64, length: usize) -> Result<(), ProofChunksError> {
@@ -297,6 +303,18 @@ fn validate_objects_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn should_reject_invalid_descriptors_before_constructing_chunk_views() {
+        for (offset, length) in [(1 << 40, 0), (0, 1), (u64::MAX, 1)] {
+            let mut spans = [Span::default(); PROOF_CHUNKS];
+            spans[63] = Span { offset, length };
+            assert_eq!(
+                checked_slices(&[], &spans),
+                Err(ProofChunksError::InvalidOutput)
+            );
+        }
+    }
+
     #[test]
     fn should_not_publish_uninitialized_tail_when_the_allocated_length_is_wrong() {
         assert_eq!(
