@@ -1210,6 +1210,8 @@ fn is_attestation_same_slot(state: &BeaconState, data: &AttestationData) -> Resu
 
 /// `process_attestation`. Every check precedes the first write, so a refused attestation
 /// leaves `state` as it was — which is what lets a proposer try candidates one by one.
+/// Returns whether it set a participation flag that was not set: an attestation that sets
+/// none changes nothing, whoever carries it.
 pub fn process_attestation(
     config: &ChainConfig,
     bls: &impl Bls,
@@ -1217,7 +1219,7 @@ pub fn process_attestation(
     attestation: &Attestation,
     parent_slot: Slot,
     cache: &mut Vec<Committees>,
-) -> Result<(), Invalid> {
+) -> Result<bool, Invalid> {
     let data = &attestation.data;
     let current_epoch = helpers::current_epoch(state);
     let is_current = data.target.epoch == current_epoch;
@@ -1312,6 +1314,7 @@ pub fn process_attestation(
     let mut payment = state.builder_pending_payments[payment_index];
     let per_increment = helpers::base_reward_per_increment(helpers::total_active_balance(state));
     let mut proposer_reward_numerator = 0u64;
+    let mut set_any = false;
     let mut participation = if is_current {
         core::mem::take(&mut state.current_epoch_participation)
     } else {
@@ -1331,6 +1334,7 @@ pub fn process_attestation(
                 will_set_new_flag = true;
             }
         }
+        set_any |= will_set_new_flag;
         if will_set_new_flag && had_no_participation && same_slot && payment.withdrawal.amount > 0 {
             payment.weight += effective_balance;
         }
@@ -1350,7 +1354,7 @@ pub fn process_attestation(
     state
         .builder_pending_payments
         .edit(|payments| payments[payment_index] = payment);
-    Ok(())
+    Ok(set_any)
 }
 
 /// `process_voluntary_exit`: one step of the transition, public so that the consensus-spec

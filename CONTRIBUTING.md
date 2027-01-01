@@ -97,6 +97,11 @@ which is compiled from source rather than linked against a system library:
   `bindgen-runtime` mode, which loads `libclang` dynamically. On Debian and Ubuntu this is
   `libclang-dev`; CI runner images already carry it.
 
+`.cargo/config.toml` sets a compiler wrapper, `scripts/tier-rustc`, that compiles leanVM's
+prover for each kind of CPU it may run on. An environment variable `RUSTC_WRAPPER` (for
+`sccache`, say) takes its place, and proofs are then some 25 times slower and a test in
+`verity-crypto` fails.
+
 The first Rust build after a clean checkout therefore takes several minutes longer than the
 crate count suggests, and is cached afterwards.
 

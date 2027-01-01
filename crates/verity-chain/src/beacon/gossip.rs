@@ -35,12 +35,13 @@
 //! hash it names is its own. It is relayed then; its import waits for its data and the
 //! engine.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use libssz_types::SszBitvector;
 use verity_types::beacon::{
-    AggregateHeader, AttesterSlashing, BeaconState, Epoch, ProposerPreferences, ProposerSlashing,
-    SignedAggregateAndProof, SignedAggregateHeader, SignedContributionAndProof,
+    AggregateHeader, AttesterSlashing, BeaconState, BlsPubkey, Epoch, ProposerPreferences,
+    ProposerSlashing, SignedAggregateAndProof, SignedAggregateHeader, SignedContributionAndProof,
     SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
     SingleAttestation, SyncAggregatorSelectionData, SyncCommitteeContribution,
     SyncCommitteeMessage, XmssSignature,
@@ -90,9 +91,41 @@ pub struct Seen {
     /// By the payload's slot, its block and its builder.
     envelopes: HashSet<(Slot, Bytes32, u64)>,
     preferences: HashMap<(Slot, Bytes32), ProposerPreferences>,
+    /// What preferences are judged by, by the epoch proposed in and its shuffling's
+    /// dependent block. Finding it crosses an epoch, and every proposer of the epoch — or
+    /// anyone who claims to be one — speaks for the same.
+    proposing: HashMap<(Epoch, Bytes32), EpochProposers>,
     bid_counts: HashMap<(Slot, Bytes32, Bytes32, u64), u64>,
     /// The highest-value valid bid per slot, parent execution block and parent block.
     bids: HashMap<(Slot, Bytes32, Bytes32), SignedExecutionPayloadBid>,
+}
+
+/// The proposers of one epoch on one chain, and what their messages are signed under.
+#[derive(Debug)]
+struct EpochProposers {
+    signing: Signing,
+    pq: bool,
+    /// Each slot's proposer and its key.
+    by_slot: Vec<(u64, BlsPubkey)>,
+}
+
+impl EpochProposers {
+    /// Those of `epoch` in `state`, whose lookahead reaches it.
+    fn of(state: &BeaconState, epoch: Epoch) -> Result<Self, Invalid> {
+        let first = helpers::start_slot(epoch).0;
+        let by_slot = (first..first + SLOTS_PER_EPOCH)
+            .map(|slot| {
+                let proposer = proposer_at(state, Slot(slot))
+                    .ok_or(Invalid("the slot is past the proposer lookahead"))?;
+                Ok((proposer, helpers::validator(state, proposer)?.pubkey))
+            })
+            .collect::<Result<_, Invalid>>()?;
+        Ok(Self {
+            signing: Signing::of(state),
+            pq: state.is_pq(),
+            by_slot,
+        })
+    }
 }
 
 impl Seen {
@@ -145,6 +178,8 @@ impl Seen {
         // Preferences and bids are for slots still to come.
         self.preferences
             .retain(|(slot, _), _| *slot >= current_slot);
+        self.proposing
+            .retain(|(epoch, _), _| *epoch >= helpers::epoch_at(current_slot));
         self.bid_counts
             .retain(|(slot, _, _, _), _| *slot >= current_slot);
         self.bids.retain(|(slot, _, _), _| *slot >= current_slot);
@@ -719,26 +754,27 @@ pub fn on_proposer_preferences(
         store.is_valid_dependent_root(&preferences.dependent_root, dependent_slot),
         "the dependent block cannot be the shuffling's dependent block"
     );
-    let advanced;
-    let state = if dependent.slot < lookahead_start {
-        let mut state = dependent.clone();
-        process_slots(config, bls, &mut state, lookahead_start)?;
-        advanced = state;
-        &advanced
-    } else {
-        dependent
+    let proposers = match seen.proposing.entry((epoch, preferences.dependent_root)) {
+        Entry::Occupied(known) => known.into_mut(),
+        Entry::Vacant(unknown) => unknown.insert(if dependent.slot < lookahead_start {
+            let mut state = dependent.clone();
+            process_slots(config, bls, &mut state, lookahead_start)?;
+            EpochProposers::of(&state, epoch)?
+        } else {
+            EpochProposers::of(dependent, epoch)?
+        }),
     };
+    let (proposer, pubkey) = proposers.by_slot[at(preferences.proposal_slot.0 % SLOTS_PER_EPOCH)];
     ensure!(
-        proposer_at(state, preferences.proposal_slot) == Some(preferences.validator_index.0),
+        proposer == preferences.validator_index.0,
         "the validator is not that slot's proposer"
     );
-    let pubkey = helpers::validator(state, preferences.validator_index.0)?.pubkey;
     ensure!(
-        xmss::verify(
+        xmss::verify_in(
             bls,
-            state,
+            proposers.pq,
             &pubkey,
-            &Signing::of(state).preferences_root(config, preferences),
+            &proposers.signing.preferences_root(config, preferences),
             &signed.signature,
             signed.xmss_signature.as_ref()
         ),
@@ -1017,6 +1053,12 @@ pub fn on_bid(
 
 #[cfg(test)]
 mod tests {
+    use core::cell::Cell;
+
+    use verity_types::ValidatorIndex;
+
+    use super::super::fork_choice::tests::{add_with, state};
+    use super::super::helpers::Edit as _;
     use super::*;
 
     #[test]
@@ -1063,6 +1105,195 @@ mod tests {
         seen.prune(Slot(5 + RETENTION + 1));
         assert!(!seen.has_block(Slot(5), 3));
         assert!(!seen.has_ptc_vote(Slot(5), 3));
+    }
+
+    /// The last slot of an epoch that ends a sync-committee period. Crossing it asks for an
+    /// aggregate of public keys, which [`CountingBls`] counts: nothing else here does.
+    const DEPENDENT_SLOT: u64 = EPOCH_START - 1;
+    const EPOCH_START: u64 = EPOCH * SLOTS_PER_EPOCH;
+    const EPOCH: Epoch = 256;
+
+    /// A signature is valid when it repeats its signer's key.
+    #[derive(Default)]
+    struct CountingBls {
+        epochs_crossed: Cell<usize>,
+    }
+
+    impl Bls for CountingBls {
+        fn verify(&self, pubkey: &[u8; 48], _: &[u8; 32], signature: &[u8; 96]) -> bool {
+            signature[..48] == pubkey[..]
+        }
+        fn fast_aggregate_verify(&self, _: &[[u8; 48]], _: &[u8; 32], _: &[u8; 96]) -> bool {
+            false
+        }
+        fn aggregate_pubkeys(&self, _: &[[u8; 48]]) -> Option<[u8; 48]> {
+            self.epochs_crossed.set(self.epochs_crossed.get() + 1);
+            Some([0; 48])
+        }
+        fn aggregate_signatures(&self, _: &[[u8; 96]]) -> Option<[u8; 96]> {
+            None
+        }
+    }
+
+    /// A node whose head is the last block before an epoch, just after the epoch began.
+    struct Node {
+        config: ChainConfig,
+        bls: CountingBls,
+        store: Store,
+        seen: Seen,
+    }
+
+    impl Node {
+        fn new() -> Self {
+            let mut anchor = state(64);
+            anchor.slot = Slot(DEPENDENT_SLOT);
+            anchor.latest_block_header.slot = Slot(DEPENDENT_SLOT);
+            anchor.validators.edit(|validators| {
+                for (index, validator) in validators.iter_mut().enumerate() {
+                    validator.pubkey = [index as u8 + 1; 48];
+                }
+            });
+            let mut store = Store::new(anchor);
+            store.on_tick(Slot(EPOCH_START));
+            Self {
+                config: ChainConfig {
+                    gloas_fork_epoch: 0,
+                    ..ChainConfig::default()
+                },
+                bls: CountingBls::default(),
+                store,
+                seen: Seen::default(),
+            }
+        }
+
+        /// The preferences of every proposer of `epoch` on the chain that ends in
+        /// `dependent`, slot by slot.
+        fn signed(&self, dependent: Bytes32, epoch: Epoch) -> Vec<SignedProposerPreferences> {
+            let mut state = self.store.state(&dependent).expect("held").clone();
+            let bls = CountingBls::default();
+            process_slots(
+                &self.config,
+                &bls,
+                &mut state,
+                helpers::start_slot(epoch - 1),
+            )
+            .expect("empty slots");
+            let first = helpers::start_slot(epoch).0;
+            (first..first + SLOTS_PER_EPOCH)
+                .map(|slot| {
+                    let proposer = proposer_at(&state, Slot(slot)).expect("in the lookahead");
+                    SignedProposerPreferences {
+                        message: ProposerPreferences {
+                            dependent_root: dependent,
+                            proposal_slot: Slot(slot),
+                            validator_index: ValidatorIndex(proposer),
+                            fee_recipient: [0; 20],
+                            target_gas_limit: 60_000_000,
+                        },
+                        signature: [proposer as u8 + 1; 96],
+                        xmss_signature: None,
+                    }
+                })
+                .collect()
+        }
+
+        fn hear(&mut self, signed: &SignedProposerPreferences) -> Result<(), Invalid> {
+            on_proposer_preferences(&self.config, &self.bls, &self.store, &mut self.seen, signed)
+        }
+
+        fn epochs_crossed(&self) -> usize {
+            self.bls.epochs_crossed.get()
+        }
+    }
+
+    #[test]
+    fn should_cross_an_epoch_once_for_all_the_preferences_of_its_proposers() {
+        let mut node = Node::new();
+        let head = node.store.head().root;
+        for signed in node.signed(head, EPOCH + 1) {
+            assert_eq!(node.hear(&signed), Ok(()));
+            assert_eq!(node.hear(&signed), Err(SEEN));
+        }
+        assert_eq!(node.epochs_crossed(), 1);
+    }
+
+    #[test]
+    fn should_not_cross_an_epoch_again_for_preferences_it_refuses() {
+        let mut node = Node::new();
+        let head = node.store.head().root;
+        let good = node.signed(head, EPOCH + 1);
+        for (forged, good) in (0u64..).zip(&good) {
+            let mut bad_signature = good.clone();
+            bad_signature.signature = [0xff; 96];
+            bad_signature.message.target_gas_limit = forged;
+            assert!(node.hear(&bad_signature).is_err());
+
+            let mut not_the_proposer = good.clone();
+            not_the_proposer.message.validator_index.0 += 1 + forged;
+            assert!(node.hear(&not_the_proposer).is_err());
+
+            let mut unknown_branch = good.clone();
+            unknown_branch.message.dependent_root = [forged as u8; 32];
+            assert!(node.hear(&unknown_branch).is_err());
+        }
+        assert_eq!(node.epochs_crossed(), 1);
+        assert_eq!(node.seen.proposing.len(), 1);
+        // And what was refused stands in nobody's way.
+        assert_eq!(node.hear(&good[0]), Ok(()));
+    }
+
+    #[test]
+    fn should_judge_preferences_on_the_branch_they_name() {
+        let mut node = Node::new();
+        let head = node.store.head().root;
+        // Another last block of the epoch, after which the coming one shuffles otherwise,
+        // and a block of the new epoch on each, which makes both dependent blocks.
+        let other = [2; 32];
+        add_with(&mut node.store, 2, DEPENDENT_SLOT, head, |state| {
+            state.randao_mixes.edit(|mixes| mixes.fill([9; 32]));
+        });
+        add_with(&mut node.store, 3, EPOCH_START, other, |_| {});
+        add_with(&mut node.store, 4, EPOCH_START, head, |_| {});
+
+        let (on_head, on_other) = (node.signed(head, EPOCH + 1), node.signed(other, EPOCH + 1));
+        let (on_head, on_other) = on_head
+            .iter()
+            .zip(&on_other)
+            .find(|(a, b)| a.message.validator_index != b.message.validator_index)
+            .expect("the two shuffle apart");
+        let mut crossed = on_head.clone();
+        crossed.message.dependent_root = other;
+
+        assert_eq!(node.hear(on_head), Ok(()));
+        assert!(node.hear(&crossed).is_err());
+        assert_eq!(node.hear(on_other), Ok(()));
+    }
+
+    #[test]
+    fn should_judge_each_epoch_by_its_own_proposers_when_no_block_came_between() {
+        let mut node = Node::new();
+        let head = node.store.head().root;
+        assert_eq!(node.hear(&node.signed(head, EPOCH + 1)[0].clone()), Ok(()));
+
+        // An epoch of empty slots: the same dependent block, and another shuffling.
+        let now = helpers::start_slot(EPOCH + 1);
+        node.store.on_tick(now);
+        node.seen.prune(now);
+        for signed in node.signed(head, EPOCH + 2) {
+            assert_eq!(node.hear(&signed), Ok(()));
+        }
+    }
+
+    #[test]
+    fn should_forget_an_epochs_proposers_when_the_epoch_is_over() {
+        let mut node = Node::new();
+        let head = node.store.head().root;
+        assert_eq!(node.hear(&node.signed(head, EPOCH + 1)[0].clone()), Ok(()));
+        let over = helpers::start_slot(EPOCH + 2);
+        node.seen.prune(Slot(over.0 - 1));
+        assert_eq!(node.seen.proposing.len(), 1);
+        node.seen.prune(over);
+        assert!(node.seen.proposing.is_empty());
     }
 }
 
