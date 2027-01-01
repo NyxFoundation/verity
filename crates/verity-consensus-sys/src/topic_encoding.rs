@@ -44,11 +44,5 @@ pub fn topic_subscription_encoded_len(length: usize) -> Result<usize, TopicEncod
 /// and inconsistent assembly result metadata. Topic-name checks belong to callers.
 pub fn encode_topic_subscription(topic: &[u8]) -> Result<Vec<u8>, TopicEncodingError> {
     let length = topic_subscription_encoded_len(topic.len())?;
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(length)
-        .map_err(|_| TopicEncodingError::AllocationFailed)?;
-    output.resize(length, 0);
-    ffi::encode_subscription(topic, &mut output)?;
-    Ok(output)
+    ffi::encode_subscription_allocated(topic, length)
 }

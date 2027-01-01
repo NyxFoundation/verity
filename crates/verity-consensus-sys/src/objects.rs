@@ -71,13 +71,7 @@ pub fn encode_object_pieces(value: ObjectPiecesRef<'_>) -> Result<Vec<u8>, Objec
         value.metadata.map(<[u8]>::len),
         value.pieces.map(<[u8]>::len),
     )?;
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(length)
-        .map_err(|_| ObjectPiecesError::AllocationFailed)?;
-    output.resize(length, 0);
-    ffi::encode_objects(value, &mut output)?;
-    Ok(output)
+    ffi::encode_objects_allocated(value, length)
 }
 
 fn read_span(bytes: &[u8], span: ffi::Span) -> Result<&[u8], ObjectPiecesError> {

@@ -80,8 +80,8 @@ jmp .Lwoof_topic_encode_varint
 movb %r10b, (%rdx)
 incq %rdx
 .Lwoof_topic_encode_copy:
-testq %rsi, %rsi
-je .Lwoof_topic_encode_success
+jmp .Lwoof_topic_encode_bulk
+.Lwoof_topic_encode_byte:
 movzbq (%r9), %r10
 movb %r10b, (%rdx)
 incq %r9
@@ -113,5 +113,41 @@ movq %rax, 80(%rdi)
 movq %rcx, 88(%rdi)
 movq %r8, 96(%rdi)
 ret
+.Lwoof_topic_encode_bulk:
+cmpq $128, %rsi
+jb .Lwoof_topic_encode_short
+movdqu (%r9), %xmm0
+movdqu %xmm0, (%rdx)
+movdqu 16(%r9), %xmm0
+movdqu %xmm0, 16(%rdx)
+movdqu 32(%r9), %xmm0
+movdqu %xmm0, 32(%rdx)
+movdqu 48(%r9), %xmm0
+movdqu %xmm0, 48(%rdx)
+movdqu 64(%r9), %xmm0
+movdqu %xmm0, 64(%rdx)
+movdqu 80(%r9), %xmm0
+movdqu %xmm0, 80(%rdx)
+movdqu 96(%r9), %xmm0
+movdqu %xmm0, 96(%rdx)
+movdqu 112(%r9), %xmm0
+movdqu %xmm0, 112(%rdx)
+addq $128, %r9
+addq $128, %rdx
+subq $128, %rsi
+jmp .Lwoof_topic_encode_copy
+.Lwoof_topic_encode_short:
+cmpq $16, %rsi
+jb .Lwoof_topic_encode_tail
+movdqu (%r9), %xmm0
+movdqu %xmm0, (%rdx)
+addq $16, %r9
+addq $16, %rdx
+subq $16, %rsi
+jmp .Lwoof_topic_encode_copy
+.Lwoof_topic_encode_tail:
+testq %rsi, %rsi
+je .Lwoof_topic_encode_success
+jmp .Lwoof_topic_encode_byte
 .size nyx_woof_v1_encode_topic_subscription, .-nyx_woof_v1_encode_topic_subscription
 .section .note.GNU-stack,"",@progbits
