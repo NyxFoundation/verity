@@ -11,6 +11,9 @@
 //! chunks — one raw SSZ `SignedBlock` each — terminated by the end of the stream, or cut
 //! short by a single error chunk. Every declared length is capped before any allocation:
 //! the caps are what stand between a hostile length claim and memory.
+//!
+//! A request that cannot be read is an `Ok` holding the error, and the service answers it
+//! with `INVALID_REQUEST`. An `Err` of the codec would drop the stream without a word.
 
 use std::io;
 
@@ -19,8 +22,10 @@ use libp2p::request_response;
 use libssz::{SszDecode, SszEncode};
 
 use crate::config::{
-    MAX_BLOCKS_RESPONSE_SIZE, MAX_ERROR_MESSAGE_SIZE, MAX_PAYLOAD_SIZE, MAX_REQUEST_BLOCKS,
+    FrameLimit, MAX_BLOCKS_RESPONSE_SIZE, MAX_ERROR_MESSAGE_SIZE, MAX_PAYLOAD_SIZE,
+    MAX_REQUEST_BLOCKS,
 };
+use crate::reqresp::lookahead::Lookahead;
 use crate::reqresp::messages::{ErrorCode, Protocol, RESPONSE_CODE_SUCCESS, Request, Response};
 use crate::wire::snappy::{compress_framed, read_framed};
 use crate::wire::varint::{read_varint, write_varint};
@@ -36,6 +41,9 @@ const fn max_request_len(protocol: Protocol) -> usize {
     }
 }
 
+/// leanSpec's limit for the frames of a payload.
+const FRAMES: FrameLimit = FrameLimit::LeanSpec;
+
 /// The stream codec shared by the three per-protocol behaviours; the negotiated protocol
 /// arrives as an argument and selects the envelope type.
 #[derive(Debug, Clone, Default)]
@@ -43,19 +51,18 @@ pub struct Codec;
 
 impl request_response::Codec for Codec {
     type Protocol = Protocol;
-    type Request = Request;
+    type Request = io::Result<Request>;
     type Response = Response;
 
-    async fn read_request<T>(&mut self, protocol: &Protocol, io: &mut T) -> io::Result<Request>
+    async fn read_request<T>(
+        &mut self,
+        protocol: &Protocol,
+        io: &mut T,
+    ) -> io::Result<io::Result<Request>>
     where
         T: AsyncRead + Unpin + Send,
     {
-        let payload = read_chunk_payload(io, max_request_len(*protocol)).await?;
-        match protocol {
-            Protocol::Status => Ok(Request::Status(decode_ssz(&payload)?)),
-            Protocol::BlocksByRoot => Ok(Request::BlocksByRoot(decode_ssz(&payload)?)),
-            Protocol::BlocksByRange => Ok(Request::BlocksByRange(decode_ssz(&payload)?)),
-        }
+        Ok(read_request(*protocol, io).await)
     }
 
     async fn read_response<T>(&mut self, protocol: &Protocol, io: &mut T) -> io::Result<Response>
@@ -72,11 +79,12 @@ impl request_response::Codec for Codec {
         &mut self,
         protocol: &Protocol,
         io: &mut T,
-        request: Request,
+        request: io::Result<Request>,
     ) -> io::Result<()>
     where
         T: AsyncWrite + Unpin + Send,
     {
+        let request = request?;
         if request.protocol() != *protocol {
             return Err(io::Error::other("request variant does not match protocol"));
         }
@@ -118,21 +126,29 @@ const fn checked_declared_len(declared: u64, max: usize) -> Option<usize> {
     Some(declared as usize)
 }
 
-/// Reads one chunk payload, refusing a declared length above `max` before reading a
-/// single frame.
-pub(crate) async fn read_chunk_payload<T>(io: &mut T, max: usize) -> io::Result<Vec<u8>>
+async fn read_request<T>(protocol: Protocol, io: &mut T) -> io::Result<Request>
 where
     T: AsyncRead + Unpin + Send,
 {
-    read_chunk_payload_with_total(io, max, max).await
+    let payload = Lookahead::new(io)
+        .read_request(max_request_len(protocol), FRAMES)
+        .await?;
+    match protocol {
+        Protocol::Status => Ok(Request::Status(decode_ssz(&payload)?)),
+        Protocol::BlocksByRoot => Ok(Request::BlocksByRoot(decode_ssz(&payload)?)),
+        Protocol::BlocksByRange => Ok(Request::BlocksByRange(decode_ssz(&payload)?)),
+    }
 }
 
 /// Reads one chunk while enforcing both its own cap and the bytes remaining in the complete
 /// response. Both checks happen on the declared length before framed decompression allocates.
+///
+/// A payload of length 0 is not read here: [`Lookahead::read_payload`] is the way in.
 pub(crate) async fn read_chunk_payload_with_total<T>(
     io: &mut T,
     max_chunk: usize,
     remaining_total: usize,
+    frames: FrameLimit,
 ) -> io::Result<Vec<u8>>
 where
     T: AsyncRead + Unpin + Send,
@@ -150,7 +166,7 @@ where
             "response declares more bytes than the total response cap",
         ));
     }
-    read_framed(io, declared).await
+    read_framed(io, declared, frames.max_compressed(declared)).await
 }
 
 /// Reads the single chunk of a `Status` response.
@@ -158,14 +174,16 @@ async fn read_status_response<T>(io: &mut T) -> io::Result<Response>
 where
     T: AsyncRead + Unpin + Send,
 {
+    let mut io = Lookahead::new(io);
     let mut code = [0u8; 1];
     io.read_exact(&mut code).await?;
     match ErrorCode::from_byte(code[0]) {
         None => {
-            let payload = read_chunk_payload(io, max_request_len(Protocol::Status)).await?;
+            let max = max_request_len(Protocol::Status);
+            let payload = io.read_payload(max, max, FRAMES).await?;
             Ok(Response::Status(decode_ssz(&payload)?))
         }
-        Some(code) => read_error_chunk(io, code).await,
+        Some(code) => read_error_chunk(&mut io, code, FRAMES).await,
     }
 }
 
@@ -181,6 +199,7 @@ async fn read_blocks_response_with_limit<T>(io: &mut T, max_total: usize) -> io:
 where
     T: AsyncRead + Unpin + Send,
 {
+    let mut io = Lookahead::new(io);
     let mut chunks: Vec<Vec<u8>> = Vec::new();
     let mut total = 0usize;
     loop {
@@ -197,21 +216,31 @@ where
                     ));
                 }
                 let remaining = max_total.saturating_sub(total);
-                let chunk = read_chunk_payload_with_total(io, MAX_PAYLOAD_SIZE, remaining).await?;
+                let chunk = io.read_payload(MAX_PAYLOAD_SIZE, remaining, FRAMES).await?;
+                if chunk.is_empty() {
+                    io.skip_identifier().await?;
+                }
                 total += chunk.len();
                 chunks.push(chunk);
             }
-            Some(code) => return read_error_chunk(io, code).await,
+            Some(code) => return read_error_chunk(&mut io, code, FRAMES).await,
         }
     }
 }
 
-/// Reads the message chunk of an error response.
-pub(crate) async fn read_error_chunk<T>(io: &mut T, code: ErrorCode) -> io::Result<Response>
+/// Reads the message chunk of an error response. It is the last one, so what an empty
+/// message leaves behind its length is not looked at.
+pub(crate) async fn read_error_chunk<T>(
+    io: &mut Lookahead<'_, T>,
+    code: ErrorCode,
+    frames: FrameLimit,
+) -> io::Result<Response>
 where
     T: AsyncRead + Unpin + Send,
 {
-    let payload = read_chunk_payload(io, MAX_ERROR_MESSAGE_SIZE).await?;
+    let payload = io
+        .read_payload(MAX_ERROR_MESSAGE_SIZE, MAX_ERROR_MESSAGE_SIZE, frames)
+        .await?;
     Ok(Response::Error {
         code,
         // Untrusted peer text destined for logs: lossy decoding cannot fail and cannot
@@ -300,13 +329,14 @@ mod tests {
         block_on(async {
             let mut wire = Cursor::new(Vec::new());
             Codec
-                .write_request(&protocol, &mut wire, request)
+                .write_request(&protocol, &mut wire, Ok(request))
                 .await
                 .expect("write");
             let mut wire = Cursor::new(wire.into_inner());
             Codec
                 .read_request(&protocol, &mut wire)
                 .await
+                .expect("a request or why not")
                 .expect("read")
         })
     }
@@ -393,7 +423,7 @@ mod tests {
                 .write_request(
                     &Protocol::Status,
                     &mut wire,
-                    Request::BlocksByRange(BlocksByRangeRequest::default()),
+                    Ok(Request::BlocksByRange(BlocksByRangeRequest::default())),
                 )
                 .await;
             assert!(result.is_err());
@@ -417,6 +447,7 @@ mod tests {
             let err = Codec
                 .read_request(&Protocol::Status, &mut wire)
                 .await
+                .expect("a request or why not")
                 .expect_err("over cap");
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         });
@@ -479,6 +510,79 @@ mod tests {
                 }
             );
         });
+    }
+
+    /// The ten bytes that open a framed section.
+    const IDENTIFIER: &[u8] = b"\xff\x06\x00\x00sNaPpY";
+
+    fn read_request(protocol: Protocol, wire: &[u8]) -> io::Result<Request> {
+        block_on(Codec.read_request(&protocol, &mut Cursor::new(wire)))
+            .expect("a request or why not")
+    }
+
+    fn read_response(protocol: Protocol, wire: &[u8]) -> io::Result<Response> {
+        block_on(Codec.read_response(&protocol, &mut Cursor::new(wire)))
+    }
+
+    #[test]
+    fn should_read_empty_messages_in_both_forms_in_use() {
+        // leanSpec writes the identifier after a length of 0, a client on a stock framing
+        // library the length alone.
+        for form in [&[][..], IDENTIFIER] {
+            for protocol in [Protocol::Status, Protocol::BlocksByRoot] {
+                assert_eq!(
+                    read_response(protocol, &[&[3, 0], form].concat()).expect("read"),
+                    Response::Error {
+                        code: ErrorCode::ResourceUnavailable,
+                        message: String::new(),
+                    }
+                );
+            }
+            let full = encode_chunk_payload(b"block").expect("encode");
+            let wire = [&[0, 0], form, &[0], &full, &[0, 0], form].concat();
+            assert_eq!(
+                read_response(Protocol::BlocksByRange, &wire).expect("read"),
+                Response::Blocks(vec![Vec::new(), b"block".to_vec(), Vec::new()])
+            );
+        }
+    }
+
+    #[test]
+    fn should_refuse_a_request_when_bytes_follow_it() {
+        for request in [
+            Request::Status(sample_status()),
+            Request::BlocksByRoot(BlocksByRootRequest::default()),
+            Request::BlocksByRange(BlocksByRangeRequest::default()),
+        ] {
+            let protocol = request.protocol();
+            let mut wire = Cursor::new(Vec::new());
+            block_on(Codec.write_request(&protocol, &mut wire, Ok(request.clone())))
+                .expect("write");
+            let mut wire = wire.into_inner();
+            assert_eq!(read_request(protocol, &wire).expect("read"), request);
+            wire.push(0);
+            let error = read_request(protocol, &wire).expect_err("a byte after the request");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn should_hold_the_frames_to_the_limit_of_lean_spec() {
+        // 1,024 bytes over the payload and its sixth, more than consensus-specs allows.
+        let range = BlocksByRangeRequest::default();
+        let encoded = encode_chunk_payload(&range.to_ssz()).expect("encode");
+        let with_skipped = |len: usize| {
+            let skipped = [&[0xfe, len as u8, (len >> 8) as u8, 0][..], &vec![0; len]].concat();
+            [&encoded[..11], &skipped, &encoded[11..]].concat()
+        };
+        let most = 16 + 16 / 6 + 1024 - (encoded.len() - 1) - 4;
+        assert_eq!(
+            read_request(Protocol::BlocksByRange, &with_skipped(most)).expect("at the limit"),
+            Request::BlocksByRange(range)
+        );
+        let error = read_request(Protocol::BlocksByRange, &with_skipped(most + 1))
+            .expect_err("over the limit");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }
 

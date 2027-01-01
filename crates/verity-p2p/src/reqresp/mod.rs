@@ -1,6 +1,7 @@
 //! Req/resp: the three lean protocols, their envelope types, and the stream codec.
 
 pub mod codec;
+pub(crate) mod lookahead;
 pub mod messages;
 
 use libp2p::request_response::{self, ProtocolSupport};

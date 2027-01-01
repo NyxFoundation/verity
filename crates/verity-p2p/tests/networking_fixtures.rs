@@ -32,7 +32,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use futures::executor::block_on;
@@ -43,7 +43,8 @@ use serde::Deserialize;
 use verity_p2p::wire::snappy::{compress_block, compress_framed, decompress_block, read_framed};
 use verity_p2p::wire::varint::{decode_varint, write_varint};
 use verity_p2p::{
-    BlocksByRootRequest, GossipKind, GossipTopic, MAX_PAYLOAD_SIZE, Status, message_id_with_domain,
+    BlocksByRootRequest, FrameLimit, GossipKind, GossipTopic, MAX_PAYLOAD_SIZE, Status,
+    message_id_with_domain,
 };
 use verity_types::SubnetId;
 
@@ -321,6 +322,11 @@ fn check_message_id(fixture: &CodecFixture) -> Result<Outcome, String> {
     Ok(Outcome::Matched)
 }
 
+/// Reads a framed payload within leanSpec's limit.
+async fn read_lean(cursor: &mut Cursor<&[u8]>, len: usize) -> io::Result<Vec<u8>> {
+    read_framed(cursor, len, FrameLimit::LeanSpec.max_compressed(len)).await
+}
+
 /// Encodes one req/resp chunk payload the way the crate's codec does.
 fn encode_chunk(payload: &[u8]) -> Result<Vec<u8>, String> {
     let mut wire = Vec::new();
@@ -337,8 +343,7 @@ fn decode_chunk(bytes: &[u8]) -> Result<Vec<u8>, String> {
         return Err("declared length above the payload cap".into());
     }
     let mut cursor = Cursor::new(&bytes[consumed..]);
-    let payload =
-        block_on(read_framed(&mut cursor, declared as usize)).map_err(|e| e.to_string())?;
+    let payload = block_on(read_lean(&mut cursor, declared as usize)).map_err(|e| e.to_string())?;
     if (cursor.position() as usize) != bytes.len() - consumed {
         return Err("trailing bytes after the framed payload".into());
     }
@@ -413,7 +418,7 @@ fn decode_stream(bytes: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, String> {
         let (declared, consumed) = decode_varint(rest).map_err(|e| e.to_string())?;
         let mut cursor = Cursor::new(&rest[consumed..]);
         let payload =
-            block_on(read_framed(&mut cursor, declared as usize)).map_err(|e| e.to_string())?;
+            block_on(read_lean(&mut cursor, declared as usize)).map_err(|e| e.to_string())?;
         let used = consumed + cursor.position() as usize;
         decoded.push((*code, payload));
         remaining = &rest[used..];
@@ -455,15 +460,14 @@ fn check_snappy_frame(fixture: &CodecFixture) -> Result<Outcome, String> {
         return Err("framedLength disagrees with the reference bytes".into());
     }
     let mut cursor = Cursor::new(expected.as_slice());
-    let restored =
-        block_on(read_framed(&mut cursor, uncompressed_len)).map_err(|e| e.to_string())?;
+    let restored = block_on(read_lean(&mut cursor, uncompressed_len)).map_err(|e| e.to_string())?;
     if restored != data || (cursor.position() as usize) != expected.len() {
         return Err("frame decompression did not recover the reference payload".into());
     }
     let framed = compress_framed(&data).map_err(|e| e.to_string())?;
     let mut cursor = Cursor::new(framed.as_slice());
     let round_trip =
-        block_on(read_framed(&mut cursor, uncompressed_len)).map_err(|e| e.to_string())?;
+        block_on(read_lean(&mut cursor, uncompressed_len)).map_err(|e| e.to_string())?;
     if round_trip != data {
         return Err("frame compress/decompress round trip failed".into());
     }

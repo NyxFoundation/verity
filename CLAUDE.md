@@ -252,6 +252,12 @@ extending this. Facts that break interop silently when wrong:
   The spec's store starts with no payload verified (head at the anchor is EMPTY); a
   checkpoint-synced node must still follow the chain built on the anchor's payload. Do
   not "simplify" this back to always-verified: 55 fork-choice vectors fail.
+- **An empty req/resp message is written as `00` and the Snappy stream identifier, and read
+  with or without it.** Lighthouse and Prysm write `00` alone, but Prysm fails to read that
+  over QUIC: do not "simplify" the writer to match them. Empty messages are read in
+  `reqresp::lookahead`, outside of `read_chunk_payload_with_total`.
+- **A request is read to the end of its stream**, and an unreadable one is answered with
+  `InvalidRequest`. A peer that does not close its side after writing gets no answer.
 - **`MetaData.custody_group_count` must be ≥ 4** or Lighthouse bans the peer 20 s after the
   handshake. The fork digest needs `BLOB_SCHEDULE` (EIP-7892), not just the fork version.
 - **Conformance** is checked against a live Lighthouse: `VERITY_GLOAS_VECTORS=<dir>

@@ -46,8 +46,8 @@ pub const MESSAGE_DOMAIN_INVALID_SNAPPY: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
 
 /// Worst-case size of a raw-block Snappy payload, matching snap's `max_compress_len`.
 ///
-/// This bounds gossip, which uses the raw block format. Req/resp uses framed Snappy and
-/// [`max_framed_compressed_len`] instead: the two formats do not share a wire bound.
+/// This bounds gossip, which uses the raw block format, and on a beacon network the frames
+/// of a req/resp payload too. The lean network's req/resp has [`max_framed_compressed_len`].
 #[must_use]
 pub const fn max_compressed_len(uncompressed: usize) -> usize {
     32 + uncompressed + uncompressed / 6
@@ -64,6 +64,29 @@ pub const fn max_framed_compressed_len(uncompressed: usize) -> usize {
     uncompressed
         .saturating_add(uncompressed / 6)
         .saturating_add(1024)
+}
+
+/// How many bytes the frames of one req/resp payload may take.
+///
+/// The two networks share the framing and not its limit, so each codec names its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameLimit {
+    /// [`max_compressed_len`]: consensus-specs, phase0 p2p-interface, "SSZ-snappy encoding
+    /// strategy".
+    ConsensusSpecs,
+    /// [`max_framed_compressed_len`]: leanSpec.
+    LeanSpec,
+}
+
+impl FrameLimit {
+    /// The limit for a payload of `uncompressed` bytes, every byte of every frame counted.
+    #[must_use]
+    pub const fn max_compressed(self, uncompressed: usize) -> usize {
+        match self {
+            Self::ConsensusSpecs => max_compressed_len(uncompressed),
+            Self::LeanSpec => max_framed_compressed_len(uncompressed),
+        }
+    }
 }
 
 /// Configuration for [`crate::service::spawn`].

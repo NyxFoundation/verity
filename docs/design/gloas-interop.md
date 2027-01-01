@@ -370,6 +370,7 @@ the gossip it validated, and finds its peers by discovery.*
       range from it — 63 of those slots below the first node's finalized block, held
       nowhere but its database. That devnet carried no blobs: columns are written and
       served by the same path but only the storage tests have exercised it.
+
 ## What the wire needs that is easy to get wrong
 
 - **Fork digest** (Fulu, EIP-7892): `compute_fork_data_root(version, genesis_validators_root)`
@@ -384,6 +385,29 @@ the gossip it validated, and finds its peers by discovery.*
   `custody_group_count`), `beacon_blocks_by_range/2`, `execution_payload_envelopes_by_range/1`,
   `ping/1`, `goodbye/1`. Lighthouse treats an unsupported `Status`, `Ping` or `MetaData` as
   fatal for the peer.
+- **A req/resp message of length 0 has two forms**, and both are read (issue #113). Observed
+  2027-01-01 with the `orb-devnet-1` images and a Silver built from its `pq-devnet-5`
+  branch, `00` being the length and `id` the ten bytes of the Snappy stream identifier:
+
+  | Client | Writes | Reads `00` | Reads `00 id` |
+  | --- | --- | --- | --- |
+  | Lighthouse `8.4.0-rc.2` | `00` | yes | yes |
+  | Prysm `7.5.0-rc.2` | `00` | over TCP; over QUIC only when the end of the stream comes later | yes |
+  | Lodestar `2.0.0` | not seen | yes | yes |
+  | Silver `0.1.0-alpha.27` | not seen | a request without roots no, an error not tried | a request without roots no, an error yes |
+
+  What the first two write is from their code at the images' commits, Lighthouse's network
+  service and Prysm's encoder, because neither node sends an empty message by itself.
+  Prysm's QUIC stream reports the last byte and the end together, and its length reader
+  takes that for a failure: a request `00` costs the peer score, and an error `03 00` reads
+  as an empty success. So this node writes the identifier, and an error should have a text.
+- **A request ends with the stream.** Bytes behind it make it invalid, and a request that
+  cannot be read is answered with `InvalidRequest`. Reading one therefore waits for the
+  requester to close its side, which all four clients above do at once, for the empty
+  `MetaData` request too.
+- **The frames of a payload of `n` bytes take at most `32 + n + n/6` bytes**, skipped frames
+  and the identifier included. Writers add ten bytes and eight per 64 KiB, so the closest
+  they come is 14 bytes, at `n = 1`. The lean network keeps leanSpec's `n + n/6 + 1024`.
 - **`custody_group_count` must be at least `CUSTODY_REQUIREMENT` (4).** Lighthouse answers
   zero with `Goodbye(Fault)` and a ban, twenty seconds after the handshake. Verity
   advertises what it keeps (decision 18), which is never below eight.
@@ -507,8 +531,8 @@ is not the hash of its header`.
 
 Running against Lighthouse (needs docker and [Kurtosis](https://docs.kurtosis.com/)):
 
-1. Start a devnet with ethereum-package: two `lighthouse` (`ethpandaops/lighthouse:unstable`)
-   + `geth` (`ethpandaops/geth:master`) participants, `gloas_fork_epoch: 0`, mainnet preset.
+1. Start a devnet with ethereum-package: two `lighthouse` (`ethpandaops/lighthouse:unstable`) +
+   `geth` (`ethpandaops/geth:master`) participants, `gloas_fork_epoch: 0`, mainnet preset.
 2. Copy `config.yaml` out of the enclave's genesis artifact; note a node's Beacon API port,
    its published TCP libp2p port, and its peer id (`/eth/v1/node/identity`).
 3. Wait for the first finalized epoch, then:
