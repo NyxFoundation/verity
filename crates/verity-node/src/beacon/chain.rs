@@ -319,11 +319,32 @@ pub enum BlocksQuery {
     Roots(Vec<Bytes32>),
 }
 
+/// A payload envelope and when this node first had it. The payload-timeliness committee
+/// votes by that, however long the envelope then waits for its block or its columns.
+#[derive(Debug, Clone)]
+pub struct SeenEnvelope {
+    /// The envelope.
+    pub envelope: SignedExecutionPayloadEnvelope,
+    /// When it arrived, in Unix milliseconds.
+    pub seen_ms: u64,
+}
+
+impl SeenEnvelope {
+    /// An envelope that arrived just now.
+    #[must_use]
+    pub fn now(envelope: SignedExecutionPayloadEnvelope) -> Self {
+        Self {
+            envelope,
+            seen_ms: Clock::now_ms(),
+        }
+    }
+}
+
 enum Command {
     /// A block, and whether it came by gossip.
     Block(Box<SignedBeaconBlock>, bool, Reply<Bytes32>),
     /// An envelope, and whether its block's data must be here first.
-    Envelope(Box<SignedExecutionPayloadEnvelope>, bool, Reply<()>),
+    Envelope(Box<SeenEnvelope>, bool, Reply<()>),
     /// One of this node's own attestations.
     Attestation(Box<Attestation>, Reply<()>),
     PayloadAttestation(Box<PayloadAttestationMessage>, Reply<()>),
@@ -473,10 +494,7 @@ impl ChainHandle {
     ///
     /// [`DATA_UNAVAILABLE`] while the block's columns are missing — the envelope is kept
     /// and applied when they arrive — or the [`Invalid`] the store rejected it with.
-    pub async fn import_envelope(
-        &self,
-        envelope: SignedExecutionPayloadEnvelope,
-    ) -> Result<(), Invalid> {
+    pub async fn import_envelope(&self, envelope: SeenEnvelope) -> Result<(), Invalid> {
         self.ask(|reply| Command::Envelope(Box::new(envelope), true, reply))
             .await
     }
@@ -490,7 +508,8 @@ impl ChainHandle {
         &self,
         envelope: SignedExecutionPayloadEnvelope,
     ) -> Result<(), Invalid> {
-        self.ask(|reply| Command::Envelope(Box::new(envelope), false, reply))
+        let envelope = Box::new(SeenEnvelope::now(envelope));
+        self.ask(|reply| Command::Envelope(envelope, false, reply))
             .await
     }
 
@@ -511,10 +530,7 @@ impl ChainHandle {
     ///
     /// [`BUSY`], [`DATA_UNAVAILABLE`] (see [`Self::import_envelope`]), or the [`Invalid`]
     /// the store rejected it with.
-    pub async fn offer_envelope(
-        &self,
-        envelope: SignedExecutionPayloadEnvelope,
-    ) -> Result<(), Invalid> {
+    pub async fn offer_envelope(&self, envelope: SeenEnvelope) -> Result<(), Invalid> {
         self.offer(|reply| Command::Envelope(Box::new(envelope), true, reply))
             .await
     }
@@ -773,6 +789,20 @@ pub fn spawn(
     kzg: Arc<Kzg>,
     db: Option<BeaconDb>,
 ) -> (ChainHandle, JoinHandle<()>) {
+    let (handle, task) = build(store, spec, genesis_time, engine, custody, kzg, db);
+    (handle, tokio::task::spawn_blocking(move || task.run()))
+}
+
+/// The task [`spawn`] starts, and a handle to it.
+fn build(
+    store: Store,
+    spec: &NetworkSpec,
+    genesis_time: u64,
+    engine: Option<EngineClient>,
+    custody: Vec<u64>,
+    kzg: Arc<Kzg>,
+    db: Option<BeaconDb>,
+) -> (ChainHandle, ChainTask) {
     let clock = Clock {
         genesis_time,
         spec: spec.clone(),
@@ -818,7 +848,7 @@ pub fn spawn(
             view,
             custody: Arc::from(custody),
         },
-        tokio::task::spawn_blocking(move || task.run()),
+        task,
     )
 }
 
@@ -872,7 +902,9 @@ impl Clock {
         Self { genesis_time, spec }
     }
 
-    fn now_ms() -> u64 {
+    /// The wall clock, in Unix milliseconds.
+    #[must_use]
+    pub fn now_ms() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| {
@@ -915,9 +947,14 @@ impl Clock {
 
     /// How far into `slot` the wall clock is: zero before it, `u64::MAX` after it.
     fn elapsed_in(&self, slot: Slot) -> u64 {
-        let (now, into) = self.position();
-        match slot.cmp(&now) {
-            core::cmp::Ordering::Equal => into,
+        self.elapsed_at(slot, Self::now_ms())
+    }
+
+    /// How far into `slot` the moment `at_ms` is, in Unix milliseconds: zero before it,
+    /// `u64::MAX` after it.
+    fn elapsed_at(&self, slot: Slot, at_ms: u64) -> u64 {
+        match slot.cmp(&self.spec.slot_at(self.genesis_time, at_ms)) {
+            core::cmp::Ordering::Equal => at_ms.saturating_sub(self.start_ms(slot)),
             core::cmp::Ordering::Greater => 0,
             core::cmp::Ordering::Less => u64::MAX,
         }
@@ -941,7 +978,7 @@ struct ChainTask {
     queue: mpsc::Receiver<Command>,
     publish: watch::Sender<ChainView>,
     /// Envelopes whose block, or whose block's columns, are not here yet.
-    pending: VecDeque<Box<SignedExecutionPayloadEnvelope>>,
+    pending: VecDeque<Box<SeenEnvelope>>,
     /// The signed blocks the store holds, as they arrived, for peers that ask. The
     /// anchor's is not among them: it was never received.
     blocks: HashMap<Bytes32, Arc<SignedBeaconBlock>>,
@@ -1010,17 +1047,17 @@ impl ChainTask {
                 }
                 let _ = reply.send(result);
             }
-            Command::Envelope(envelope, data_required, reply) => {
-                let root = envelope.message.beacon_block_root;
+            Command::Envelope(seen, data_required, reply) => {
+                let root = seen.envelope.message.beacon_block_root;
                 let result = if self.store.has_payload(&root) {
                     Err(SEEN)
                 } else {
-                    self.import_envelope(&envelope, data_required)
+                    self.import_envelope(&seen, data_required)
                 };
                 if result == Err(UNKNOWN_BLOCK) || result == Err(DATA_UNAVAILABLE) {
-                    self.keep_pending(envelope);
+                    self.keep_pending(seen);
                 } else if result.is_ok() {
-                    self.envelopes.insert(root, Arc::from(envelope));
+                    self.envelopes.insert(root, Arc::new(seen.envelope));
                 }
                 let _ = reply.send(result);
             }
@@ -1430,24 +1467,24 @@ impl ChainTask {
         );
     }
 
-    fn keep_pending(&mut self, envelope: Box<SignedExecutionPayloadEnvelope>) {
-        let root = envelope.message.beacon_block_root;
+    fn keep_pending(&mut self, seen: Box<SeenEnvelope>) {
+        let root = seen.envelope.message.beacon_block_root;
         if self
             .pending
             .iter()
-            .any(|kept| kept.message.beacon_block_root == root)
+            .any(|kept| kept.envelope.message.beacon_block_root == root)
         {
             return;
         }
         if self.pending.len() == PENDING_ENVELOPES {
             self.pending.pop_front();
         }
-        self.pending.push_back(envelope);
+        self.pending.push_back(seen);
     }
 
     fn import_envelope(
         &mut self,
-        envelope: &SignedExecutionPayloadEnvelope,
+        SeenEnvelope { envelope, seen_ms }: &SeenEnvelope,
         data_required: bool,
     ) -> Result<(), Invalid> {
         let block_root = envelope.message.beacon_block_root;
@@ -1459,7 +1496,8 @@ impl ChainTask {
             return Err(DATA_UNAVAILABLE);
         }
         let timely = self.store.slot_of(&block_root).is_some_and(|slot| {
-            self.clock.elapsed_in(slot) < self.config.slot_duration_ms * PAYLOAD_DUE_BPS / 10_000
+            self.clock.elapsed_at(slot, *seen_ms)
+                < self.config.slot_duration_ms * PAYLOAD_DUE_BPS / 10_000
         });
         match &self.engine {
             Some(engine) => gossip::on_execution_payload_envelope(
@@ -1490,20 +1528,20 @@ impl ChainTask {
         let Some(position) = self
             .pending
             .iter()
-            .position(|envelope| envelope.message.beacon_block_root == block_root)
+            .position(|seen| seen.envelope.message.beacon_block_root == block_root)
         else {
             return;
         };
-        let Some(envelope) = self.pending.remove(position) else {
+        let Some(seen) = self.pending.remove(position) else {
             return;
         };
-        match self.import_envelope(&envelope, true) {
+        match self.import_envelope(&seen, true) {
             Ok(()) => {
                 self.stale = Some(After::Publish);
-                self.envelopes.insert(block_root, Arc::from(envelope));
+                self.envelopes.insert(block_root, Arc::new(seen.envelope));
                 tracing::debug!(block_root = %short(&block_root), "held payload imported");
             }
-            Err(reason) if reason == DATA_UNAVAILABLE => self.pending.push_back(envelope),
+            Err(reason) if reason == DATA_UNAVAILABLE => self.pending.push_back(seen),
             Err(reason) => {
                 tracing::debug!(block_root = %short(&block_root), %reason, "pending envelope rejected");
             }
@@ -1668,7 +1706,11 @@ const fn payload_word(status: PayloadStatus) -> &'static str {
 }
 
 #[cfg(test)]
+mod payload_tests;
+#[cfg(test)]
 pub(super) mod scripted;
+#[cfg(test)]
+mod world;
 
 #[cfg(test)]
 mod tests {

@@ -34,7 +34,7 @@ use verity_types::beacon::{
 };
 use verity_types::{Bytes32, Slot};
 
-use super::chain::{ChainHandle, DATA_UNAVAILABLE, Gossip};
+use super::chain::{ChainHandle, DATA_UNAVAILABLE, Gossip, SeenEnvelope};
 use super::config::ForkDigests;
 
 /// Slots asked for in one request. Half the protocol maximum: a batch is two requests
@@ -250,7 +250,7 @@ pub async fn fetch_payload(
             None
         }
     };
-    let Some(envelope) = envelope else {
+    let Some(envelope) = envelope.map(SeenEnvelope::now) else {
         return false;
     };
     let mut result = chain.import_envelope(envelope.clone()).await;
@@ -274,9 +274,9 @@ pub async fn import_with_columns(
     chain: &ChainHandle,
     peer: PeerId,
     fork_digests: &ForkDigests,
-    envelope: SignedExecutionPayloadEnvelope,
+    envelope: SeenEnvelope,
 ) -> Result<(), Invalid> {
-    let block_root = envelope.message.beacon_block_root;
+    let block_root = envelope.envelope.message.beacon_block_root;
     let missing = chain.missing_columns(block_root).await.unwrap_or_default();
     if !missing.is_empty() {
         let asked = missing.len();

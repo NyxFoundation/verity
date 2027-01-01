@@ -86,7 +86,7 @@ pub use anchor::{Anchor, fetch_anchor};
 pub use chain::{ChainHandle, ChainView};
 pub use config::NetworkSpec;
 
-use chain::{BlocksQuery, Clock, ColumnsQuery, DATA_UNAVAILABLE, Gossip};
+use chain::{BlocksQuery, Clock, ColumnsQuery, DATA_UNAVAILABLE, Gossip, SeenEnvelope};
 use discovery::Discovery;
 use duties::Duties;
 use engine::EngineClient;
@@ -1035,7 +1035,8 @@ impl Conversation {
     async fn on_gossip(self, topic: GossipTopic, source: PeerId, id: MessageId, payload: Vec<u8>) {
         let kind = topic.kind;
         let received = Instant::now();
-        let result = self.judge(topic, source, &payload).await;
+        let received_ms = Clock::now_ms();
+        let result = self.judge(topic, source, &payload, received_ms).await;
         if let Err(reason) = result {
             tracing::debug!(?kind, %reason, %source, "gossip not passed on");
         }
@@ -1065,11 +1066,13 @@ impl Conversation {
     }
 
     /// Whether a gossip message may be passed on: the verdict of the handler it is for.
+    /// `received_ms` is when it came, in Unix milliseconds.
     async fn judge(
         &self,
         topic: GossipTopic,
         source: PeerId,
         payload: &[u8],
+        received_ms: u64,
     ) -> Result<(), Invalid> {
         let kind = topic.kind;
         let on_its_topic = |slot: Slot| {
@@ -1095,7 +1098,11 @@ impl Conversation {
                     self.decode(kind, source, payload)?;
                 BeaconCounters::bump(&self.counters.gossip_envelopes);
                 on_its_topic(Slot(envelope.message.payload.slot_number))?;
-                self.on_gossip_envelope(source, envelope).await
+                let seen = SeenEnvelope {
+                    envelope,
+                    seen_ms: received_ms,
+                };
+                self.on_gossip_envelope(source, seen).await
             }
             GossipKind::PayloadAttestationMessage => {
                 let message = self.decode(kind, source, payload)?;
@@ -1233,26 +1240,22 @@ impl Conversation {
     /// that gossip does not bring are asked of the peer that forwarded the envelope. It is
     /// offered once more after that, as the chain task may have kept another in its place.
     /// One that is lost is fetched by root ([`Self::recover_payload`]).
-    async fn on_gossip_envelope(
-        &self,
-        source: PeerId,
-        envelope: verity_types::beacon::SignedExecutionPayloadEnvelope,
-    ) -> Result<(), Invalid> {
-        let block_root = envelope.message.beacon_block_root;
-        let mut result = self.chain.offer_envelope(envelope.clone()).await;
+    async fn on_gossip_envelope(&self, source: PeerId, seen: SeenEnvelope) -> Result<(), Invalid> {
+        let block_root = seen.envelope.message.beacon_block_root;
+        let mut result = self.chain.offer_envelope(seen.clone()).await;
         // The verdict waits with it: what gossipsub is told to ignore it cannot pass on later.
         let early =
             matches!(result, Err(reason) if reason == UNKNOWN_BLOCK || reason == DATA_UNAVAILABLE);
-        if early && self.applied(&envelope).await {
+        if early && self.applied(&seen.envelope).await {
             result = Ok(());
         } else if early {
-            let offered = envelope.clone();
+            let offered = seen.envelope.clone();
             let imported = range::import_with_columns(
                 &self.handle,
                 &self.chain,
                 source,
                 &self.fork_digests,
-                envelope,
+                seen,
             )
             .await;
             result = match imported {
