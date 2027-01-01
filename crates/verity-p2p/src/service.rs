@@ -13,6 +13,7 @@
 //! the event stream for downstream consumers.
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -29,7 +30,7 @@ use crate::behaviour::{Behaviour, BehaviourEvent};
 use crate::config::{MAX_PAYLOAD_SIZE, NetworkConfig};
 use crate::error::{BuildError, CommandError, PublishError, RequestError};
 use crate::gossip::topic::{GossipKind, GossipTopic};
-use crate::reqresp::messages::{Protocol, Request, Response};
+use crate::reqresp::messages::{ErrorCode, MALFORMED_REQUEST, Protocol, Request, Response};
 use crate::wire::snappy::{compress_block, decompress_block};
 
 /// The channel on which an inbound request awaits its response. Carried inside
@@ -605,7 +606,7 @@ impl Service {
                 request,
                 reply,
             } => {
-                let protocol = request.protocol();
+                let (protocol, request) = (request.protocol(), Ok(request));
                 let behaviour = self.swarm.behaviour_mut();
                 let id = match protocol {
                     Protocol::Status => behaviour.status.send_request(&peer, request),
@@ -764,7 +765,7 @@ impl Service {
     fn handle_reqresp(
         &mut self,
         protocol: Protocol,
-        event: request_response::Event<Request, Response>,
+        event: request_response::Event<io::Result<Request>, Response>,
     ) {
         match event {
             request_response::Event::Message {
@@ -775,6 +776,18 @@ impl Service {
                     },
                 ..
             } => {
+                let Ok(request) = request else {
+                    let refusal = Response::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: MALFORMED_REQUEST.to_string(),
+                    };
+                    let _ = self
+                        .swarm
+                        .behaviour_mut()
+                        .status
+                        .send_response(channel, refusal);
+                    return;
+                };
                 // Dropping the event (full channel) drops the response channel with it;
                 // the peer sees a timeout — the same outcome as any overloaded responder.
                 self.emit(NetworkEvent::InboundRequest {
