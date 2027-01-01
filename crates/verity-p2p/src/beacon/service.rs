@@ -133,20 +133,20 @@ pub enum BeaconEvent {
     /// What a peer said about one object on a Waggle channel of this fork: undecoded and
     /// unvalidated, `pieces` uncompressed.
     Waggle {
-        /// The channel it arrived on.
-        kind: GossipKind,
+        /// The topic it arrived on.
+        topic: GossipTopic,
         /// The peer that sent it.
         source: PeerId,
         /// The message.
         message: ObjectPieces,
     },
-    /// A peer subscribed to a Waggle channel this node is on, or left it.
+    /// A peer subscribed to a Waggle topic this node is on, or one of the two left it.
     WaggleSubscription {
-        /// The channel.
-        kind: GossipKind,
+        /// The topic.
+        topic: GossipTopic,
         /// The peer.
         peer: PeerId,
-        /// Whether it is on the channel now.
+        /// Whether it is subscribed now.
         subscribed: bool,
     },
 }
@@ -176,7 +176,7 @@ enum Command {
         reply: oneshot::Sender<Result<(), PublishError>>,
     },
     Waggle {
-        kind: GossipKind,
+        topic: GossipTopic,
         peer: PeerId,
         message: ObjectPieces,
     },
@@ -186,7 +186,7 @@ enum Command {
     Rejoin {
         fork_digest: ForkDigest,
         topics: Vec<GossipKind>,
-        waggle: Vec<GossipKind>,
+        waggle: Vec<GossipTopic>,
         metadata: MetaData,
     },
 }
@@ -278,16 +278,16 @@ impl BeaconHandle {
         response.await.map_err(|_| PublishError::ServiceStopped)?
     }
 
-    /// Says `message` to `peer` on a Waggle channel of this fork, in the order of the
-    /// calls. Nothing is sent to a peer that is not subscribed to the channel.
+    /// Says `message` to `peer` on a Waggle topic, in the order of the calls. Nothing is
+    /// sent to a peer that is not subscribed to the topic.
     pub async fn waggle(
         &self,
-        kind: GossipKind,
+        topic: GossipTopic,
         peer: PeerId,
         message: ObjectPieces,
     ) -> Result<(), CommandError> {
         self.send(Command::Waggle {
-            kind,
+            topic,
             peer,
             message,
         })
@@ -300,14 +300,14 @@ impl BeaconHandle {
     }
 
     /// Moves the node to `fork_digest`: leaves the channels it is on, joins `topics` on
-    /// the new digest — and `waggle` over Waggle — and answers `MetaData` requests with
-    /// `metadata` from now on. What a fork changes on the wire, and what a rotation of the
+    /// the new digest and answers `MetaData` requests with `metadata` from now on. Over
+    /// Waggle it is on the topics of `waggle`, which may be of other digests too. What a fork changes on the wire, and what a rotation of the
     /// subnets joined does. Channels that stay — same kind, same digest — are not left.
     pub async fn rejoin(
         &self,
         fork_digest: ForkDigest,
         topics: Vec<GossipKind>,
-        waggle: Vec<GossipKind>,
+        waggle: Vec<GossipTopic>,
         metadata: MetaData,
     ) -> Result<(), CommandError> {
         self.send(Command::Rejoin {
@@ -539,10 +539,10 @@ impl Service {
                 let _ = reply.send(self.publish(kind, &payload));
             }
             Command::Waggle {
-                kind,
+                topic,
                 peer,
                 message,
-            } => self.waggle.send(kind, peer, message),
+            } => self.waggle.send(topic, peer, message),
             Command::Disconnect { peer } => {
                 let _ = self.swarm.disconnect_peer_id(peer);
             }

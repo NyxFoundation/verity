@@ -120,11 +120,11 @@ fn should_reject_oversized_tags_when_the_old_decoder_treated_them_as_unknown() {
 fn should_reject_empty_invalid_other_fork_and_unjoined_names_after_decoding() {
     let digest = [1, 2, 3, 4];
     let kind = GossipKind::AggregateAndProof;
-    let joined = GossipTopic::new(kind, digest).to_string().into_bytes();
-    let topics = [(kind, joined.clone())];
+    let topics = [GossipTopic::new(kind, digest)];
+    let joined = topics[0].to_string().into_bytes();
     assert_eq!(
-        subscription_kind(&encode_subscription(&joined).unwrap(), &topics).unwrap(),
-        kind
+        subscription_topic(&encode_subscription(&joined).unwrap(), &topics).unwrap(),
+        topics[0]
     );
     for topic in [
         vec![],
@@ -141,7 +141,7 @@ fn should_reject_empty_invalid_other_fork_and_unjoined_names_after_decoding() {
         let body = encode_subscription(&topic).unwrap();
         assert_eq!(decode_subscription(&body).unwrap(), topic);
         assert_eq!(
-            subscription_kind(&body, &topics).unwrap_err().kind(),
+            subscription_topic(&body, &topics).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }
@@ -150,10 +150,8 @@ fn should_reject_empty_invalid_other_fork_and_unjoined_names_after_decoding() {
 #[test]
 fn should_validate_the_suffix_and_last_topic_before_accepting_a_subscription() {
     let kind = GossipKind::AggregateAndProof;
-    let joined = GossipTopic::new(kind, [1, 2, 3, 4])
-        .to_string()
-        .into_bytes();
-    let topics = [(kind, joined.clone())];
+    let topics = [GossipTopic::new(kind, [1, 2, 3, 4])];
+    let joined = topics[0].to_string().into_bytes();
     for suffix in [
         vec![0],
         vec![0x13],
@@ -161,12 +159,12 @@ fn should_validate_the_suffix_and_last_topic_before_accepting_a_subscription() {
         encode_subscription(b"").unwrap(),
     ] {
         let body = [encode_subscription(&joined).unwrap(), suffix].concat();
-        assert!(subscription_kind(&body, &topics).is_err());
+        assert!(subscription_topic(&body, &topics).is_err());
     }
     let body = [
         encode_subscription(b"").unwrap(),
         encode_subscription(&joined).unwrap(),
     ]
     .concat();
-    assert_eq!(subscription_kind(&body, &topics).unwrap(), kind);
+    assert_eq!(subscription_topic(&body, &topics).unwrap(), topics[0]);
 }

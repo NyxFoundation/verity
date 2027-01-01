@@ -15,6 +15,10 @@ type Split = (
 
 /// An aggregate of slot 100 with a proof of `len` bytes, whole and split.
 fn aggregate(len: usize) -> Split {
+    aggregate_of(Slot(100), len)
+}
+
+fn aggregate_of(slot: Slot, len: usize) -> Split {
     let proof: Vec<u8> = (0..len).map(|byte| (byte % 251) as u8).collect();
     let duty = AttesterDuty {
         validator_index: 7,
@@ -25,7 +29,7 @@ fn aggregate(len: usize) -> Split {
         aggregator: Some(0),
     };
     let data = AttestationData {
-        slot: Slot(100),
+        slot,
         ..AttestationData::default()
     };
     let signed = SignedAggregateAndProof {
@@ -41,6 +45,9 @@ fn aggregate(len: usize) -> Split {
     let (header, chunks) = woof::split(&signed).unwrap().unwrap();
     (signed, woof::id(&header.message), header, chunks)
 }
+
+/// The digest of every slot for a tracker that knows no schedule.
+const DIGEST: ForkDigest = [0; 4];
 
 fn peer() -> PeerId {
     PeerId::random()
@@ -62,14 +69,14 @@ fn should_push_each_chunk_of_its_own_aggregate_to_two_peers_with_the_header_once
     let mut tracker = Tracker::default();
     let peers = [peer(), peer(), peer()];
     for peer in peers {
-        tracker.subscription(peer, true);
+        tracker.subscription(DIGEST, peer, true);
     }
     let out = tracker.broadcast(&signed);
     assert_eq!(out.len(), TOTAL_PROOF_CHUNKS * PUSH_PEERS);
     for peer in peers {
-        let mine: Vec<_> = out.iter().filter(|(to, _)| *to == peer).collect();
+        let mine: Vec<_> = out.iter().filter(|(to, ..)| *to == peer).collect();
         assert!(mine.len() >= TOTAL_PROOF_CHUNKS * PUSH_PEERS / 3);
-        for (position, (_, message)) in mine.iter().enumerate() {
+        for (position, (_, message, _)) in mine.iter().enumerate() {
             assert_eq!(message.object_id, id.to_ssz());
             let (metadata, piece) = decode(message);
             assert_eq!(
@@ -98,7 +105,7 @@ fn should_serve_a_requested_chunk_once_and_with_the_header_to_a_peer_that_lacks_
     let mut tracker = Tracker::default();
     tracker.broadcast(&signed);
     let asker = peer();
-    tracker.subscription(asker, true);
+    tracker.subscription(DIGEST, asker, true);
     let ask = |request| Some(ProofChunkMetadata { have: 0, request });
     let now = Instant::now();
     let (out, _) = tracker.on_message(asker, &id, ask(1 << 5), None, None, now);
@@ -117,8 +124,8 @@ fn should_fetch_an_announced_aggregate_one_request_a_peer_at_a_time_until_whole(
     let (signed, id, header, chunks) = aggregate(200_000);
     let mut tracker = Tracker::default();
     let (first, second) = (peer(), peer());
-    tracker.subscription(first, true);
-    tracker.subscription(second, true);
+    tracker.subscription(DIGEST, first, true);
+    tracker.subscription(DIGEST, second, true);
     let now = Instant::now();
     assert!(tracker.track(&id, id.slot));
     let announce = Some(ProofChunkMetadata {
@@ -148,7 +155,7 @@ fn should_fetch_an_announced_aggregate_one_request_a_peer_at_a_time_until_whole(
         let chunk = chunks[request.trailing_zeros() as usize].clone();
         let (out, done) = tracker.on_message(from, &id, None, Some(chunk), carried.take(), now);
         complete = complete.or(done);
-        for (to, message) in out {
+        for (to, message, _) in out {
             let (metadata, piece) = decode(&message);
             assert!(piece.is_none());
             assert_eq!(metadata.request.count_ones(), 1);
@@ -168,7 +175,7 @@ fn should_ask_the_subscribed_peer_at_once_when_another_that_is_not_has_the_chunk
     let (_, id, header, chunks) = aggregate(6400);
     let mut tracker = Tracker::default();
     let (subscribed, silent) = (peer(), peer());
-    tracker.subscription(subscribed, true);
+    tracker.subscription(DIGEST, subscribed, true);
     let now = Instant::now();
     assert!(tracker.track(&id, id.slot));
     let holds = |have| Some(ProofChunkMetadata { have, request: 0 });
@@ -197,7 +204,7 @@ fn should_serve_a_peer_in_full_once_it_subscribes() {
     });
     let (out, _) = tracker.on_message(asker, &id, ask, None, None, now);
     assert!(out.is_empty(), "there is no stream to send on");
-    tracker.subscription(asker, true);
+    tracker.subscription(DIGEST, asker, true);
     assert_eq!(tracker.tick(now, id.slot).len(), 1, "told what is held");
     let (out, _) = tracker.on_message(asker, &id, ask, None, None, now);
     let piece = decode(&out[0].1).1.unwrap();
@@ -228,7 +235,7 @@ fn should_announce_to_six_peers_a_round_and_request_again_after_the_timeout() {
     let mut tracker = Tracker::default();
     let peers: Vec<_> = (0..8).map(|_| peer()).collect();
     for peer in &peers {
-        tracker.subscription(*peer, true);
+        tracker.subscription(DIGEST, *peer, true);
     }
     let now = Instant::now();
     assert!(tracker.track(&id, id.slot));
@@ -292,4 +299,50 @@ fn should_track_within_the_window_one_aggregate_per_slot_and_aggregator() {
     // Past the window the state is dropped.
     tracker.tick(Instant::now(), Slot(id.slot.0 + TRACKED_SLOTS + 1));
     assert!(tracker.aggregates.is_empty());
+}
+
+/// The digest changes with slot 96 and the aggregates of slot 95 are still tracked after
+/// it. Each is a matter of the topic of its own slot.
+#[test]
+fn should_disseminate_an_aggregate_on_the_topic_of_its_slots_digest_when_that_changed() {
+    let (old, new) = ([1; 4], [2; 4]);
+    let mut tracker = Tracker {
+        digests: ForkDigests::of([(0, old), (3, new)]),
+        ..Tracker::default()
+    };
+    let (on_old, on_both, on_new) = (peer(), peer(), peer());
+    for (digest, peer) in [(old, on_old), (old, on_both), (new, on_both), (new, on_new)] {
+        tracker.subscription(digest, peer, true);
+    }
+    for (slot, digest, mut expected) in [
+        (Slot(95), old, [on_old, on_both]),
+        (Slot(96), new, [on_both, on_new]),
+    ] {
+        let (signed, id, _, _) = aggregate_of(slot, 6400);
+        let out = tracker.broadcast(&signed);
+        assert!(out.iter().all(|(.., topic)| *topic == digest), "{slot:?}");
+        let mut reached: Vec<_> = out.iter().map(|(to, ..)| *to).collect();
+        reached.sort_unstable();
+        reached.dedup();
+        expected.sort_unstable();
+        assert_eq!(reached, expected, "{slot:?}");
+
+        // A peer on another topic is not answered.
+        let ask = Some(ProofChunkMetadata {
+            have: 0,
+            request: ALL,
+        });
+        let stranger = if digest == old { on_new } else { on_old };
+        let (out, _) = tracker.on_message(stranger, &id, ask, None, None, Instant::now());
+        assert!(out.is_empty(), "{slot:?}");
+    }
+
+    // Leaving the old topic does not touch what is known of the peer on the new one.
+    tracker.subscription(old, on_both, false);
+    let knows = |tracker: &Tracker, slot| {
+        let mut of_slot = tracker.aggregates.iter().filter(|(id, _)| id.slot == slot);
+        of_slot.any(|(_, aggregate)| aggregate.peers.contains_key(&on_both))
+    };
+    assert!(!knows(&tracker, Slot(95)));
+    assert!(knows(&tracker, Slot(96)));
 }

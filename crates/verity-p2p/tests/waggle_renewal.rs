@@ -1,7 +1,7 @@
 //! A Waggle subscription that was lost is made again, and not too often.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +18,10 @@ use verity_p2p::identity;
 
 const WAGGLE: StreamProtocol = StreamProtocol::new("/waggle/1.0");
 const KIND: GossipKind = GossipKind::AggregateAndProof;
+const fn topic(fork: u8) -> GossipTopic {
+    GossipTopic::new(KIND, [fork; 4])
+}
+
 const TCP: &str = "/ip4/127.0.0.1/tcp/0";
 const QUIC: &str = "/ip4/127.0.0.1/udp/0/quic-v1";
 
@@ -30,6 +34,7 @@ struct Seen {
 
 struct Node {
     handle: BeaconHandle,
+    fork: AtomicU8,
     address: Multiaddr,
     seen: Arc<Mutex<Seen>>,
 }
@@ -56,7 +61,7 @@ impl Node {
             pieces: None,
         };
         self.handle
-            .waggle(KIND, to.id(), message)
+            .waggle(self.topic(), to.id(), message)
             .await
             .expect("queued");
     }
@@ -64,9 +69,15 @@ impl Node {
     async fn move_to(&self, fork: u8) {
         let metadata = MetaData::default();
         self.handle
-            .rejoin([fork; 4], Vec::new(), vec![KIND], metadata)
+            .rejoin([fork; 4], Vec::new(), vec![topic(fork)], metadata)
             .await
             .expect("a move");
+        self.fork.store(fork, Ordering::Relaxed);
+    }
+
+    /// The topic of the fork the node is on.
+    fn topic(&self) -> GossipTopic {
+        topic(self.fork.load(Ordering::Relaxed))
     }
 }
 
@@ -77,7 +88,7 @@ async fn node(listen: &str) -> Node {
         vec![listen.parse().expect("multiaddr")],
         [1; 4],
     );
-    config.waggle = vec![KIND];
+    config.waggle = vec![topic(1)];
     let (handle, mut events, _task) = verity_p2p::beacon::spawn(config).await.expect("a node");
     let Some(BeaconEvent::NewListenAddr(address)) = events.recv().await else {
         panic!("the first event is the listen address");
@@ -107,6 +118,7 @@ async fn node(listen: &str) -> Node {
     });
     Node {
         handle,
+        fork: AtomicU8::new(1),
         address,
         seen,
     }
@@ -346,7 +358,7 @@ async fn should_go_on_serving_a_subscriber_that_says_nothing() {
         .await
         .expect("a stream");
     // `TopicSubscription`, field 1, behind its length. Both lengths fit in one byte.
-    let topic = GossipTopic::new(KIND, [1; 4]).to_string();
+    let topic = topic(1).to_string();
     let length = u8::try_from(topic.len()).expect("a short topic");
     let mut frame = vec![length + 2, 0x0a, length];
     frame.extend(topic.into_bytes());
@@ -363,7 +375,7 @@ async fn should_go_on_serving_a_subscriber_that_says_nothing() {
         metadata: None,
         pieces: None,
     };
-    let sent = node.handle.waggle(KIND, id, message);
+    let sent = node.handle.waggle(node.topic(), id, message);
     sent.await.expect("queued");
     // `ObjectPieces`, field 2, behind its length.
     let mut heard = [0; 4];

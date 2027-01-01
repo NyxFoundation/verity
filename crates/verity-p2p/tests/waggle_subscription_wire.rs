@@ -8,7 +8,7 @@ use libp2p::{Multiaddr, StreamProtocol, SwarmBuilder, noise, tcp, yamux};
 use libp2p_stream::IncomingStreams;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use verity_p2p::beacon::{BeaconConfig, GossipKind};
+use verity_p2p::beacon::{BeaconConfig, GossipKind, GossipTopic};
 use verity_p2p::identity;
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -90,7 +90,7 @@ async fn should_send_fixed_subscription_frames_when_a_raw_peer_accepts_tcp_strea
             vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
             [0x25, 0x4f, 0xa0, 0xbf],
         );
-        config.waggle = vec![kind];
+        config.waggle = vec![GossipTopic::new(kind, config.fork_digest)];
         let (sender, _events, sender_task) = verity_p2p::beacon::spawn(config).await.unwrap();
         sender.dial(address.clone()).await.unwrap();
         compare_frame(&mut incoming, sender.local_peer_id(), expected).await;

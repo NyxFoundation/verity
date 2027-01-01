@@ -33,13 +33,22 @@
 //! A peer counts as subscribed while a stream it opened for the topic is open, and that
 //! is exactly while there is a stream to write to it on.
 //!
-//! # After a move to another fork digest
+//! # Around a change of fork digest
 //!
 //! A stream belongs to the topic it was opened for, and a piece "MUST be disseminated
-//! through the corresponding topic stream". So the peers that subscribed before the move
-//! are no subscribers any more until they open a stream for the new topic, and nothing is
-//! written on the old one. It is left open, because to unsubscribe is the peer's to do:
-//! one that does not move would only open it again, for the old topic.
+//! through the corresponding topic stream". The node is on the new topic ahead of the
+//! change and stays on the old one for a while after it, so a peer can have a stream for
+//! each, and the caller says which topic a message is for.
+//!
+//! Only the topic of the digest in force is insisted on: a subscription to another is made
+//! once, and made again only when its digest comes into force. Nothing comes on it before,
+//! so its silence means nothing. And the devnet's other client keeps one subscription for a
+//! peer and ends it when it opens another, whatever the digests: insisting on two would
+//! have them end each other without an end.
+//!
+//! What a peer subscribed to on a topic this node has left is no subscription any more, and
+//! nothing is written on its stream. It is left open, because to unsubscribe is the peer's
+//! to do: one that does not move would only open it again, for the old topic.
 //!
 //! # Framing
 //!
@@ -52,6 +61,7 @@
 //! limits EIP-8529 (`ethereum/EIPs` pull request 12792 at `2d8a5963`, "Messages").
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -59,7 +69,8 @@ use std::time::Duration;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::{PeerId, Stream, StreamProtocol};
 use libp2p_stream::{Control, IncomingStreams};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use verity_types::beacon::ForkDigest;
 
@@ -151,12 +162,12 @@ fn decode_subscription(bytes: &[u8]) -> io::Result<&[u8]> {
 
 /// Application validation after the generic decoder: only a joined beacon topic
 /// is accepted. Empty, malformed, other-fork and unjoined names are rejected here.
-fn subscription_kind(bytes: &[u8], topics: &[(GossipKind, Vec<u8>)]) -> io::Result<GossipKind> {
+fn subscription_topic(bytes: &[u8], topics: &[GossipTopic]) -> io::Result<GossipTopic> {
     let topic = decode_subscription(bytes)?;
     topics
         .iter()
-        .find(|(_, joined)| joined.as_slice() == topic)
-        .map(|(kind, _)| *kind)
+        .find(|joined| joined.to_string().as_bytes() == topic)
+        .copied()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unjoined waggle topic"))
 }
 
@@ -265,22 +276,65 @@ async fn read_frame<T: AsyncRead + Unpin + Send>(io: &mut T) -> io::Result<Vec<u
     Ok(body)
 }
 
-/// Reads `ObjectPieces` until the stream ends, says something malformed, which ends it, or
-/// brings no message for as long as `patience`.
+/// The fork digest in force, as a subscription to the topic of one digest sees it.
+#[derive(Clone)]
+struct InForce {
+    now: watch::Receiver<ForkDigest>,
+    digest: ForkDigest,
+}
+
+impl InForce {
+    fn holds(&self) -> bool {
+        *self.now.borrow() == self.digest
+    }
+
+    /// Waits until the digest is in force. Without an end if it never is again.
+    async fn begins(&mut self) {
+        let digest = self.digest;
+        if self.now.wait_for(|now| *now == digest).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Waits until the digest has been in force for [`QUIET`] from here on.
+    async fn lasts(mut self) {
+        let digest = self.digest;
+        loop {
+            self.begins().await;
+            tokio::select! {
+                () = tokio::time::sleep(QUIET) => return,
+                _ = self.now.wait_for(|now| *now != digest) => {}
+            }
+        }
+    }
+}
+
+/// Reads `ObjectPieces` until the stream ends or says something malformed, which ends it.
+/// With `in_force` also until it brought no message for [`QUIET`] while it should have.
 async fn read_pieces<T: AsyncRead + Unpin + Send>(
     mut io: T,
     source: PeerId,
-    kind: GossipKind,
+    topic: GossipTopic,
     events: mpsc::Sender<BeaconEvent>,
-    patience: Duration,
+    in_force: Option<InForce>,
 ) {
-    while let Ok(Ok(body)) = tokio::time::timeout(patience, read_frame(&mut io)).await {
-        let Ok(message) = ObjectPieces::decode(&body) else {
+    loop {
+        let quiet = async {
+            match in_force.clone() {
+                Some(in_force) => in_force.lasts().await,
+                None => std::future::pending().await,
+            }
+        };
+        let body = tokio::select! {
+            body = read_frame(&mut io) => body,
+            () = quiet => return,
+        };
+        let Ok(message) = body.and_then(|body| ObjectPieces::decode(&body)) else {
             return;
         };
         // A full queue loses the message, as it loses gossip.
         let _ = events.try_send(BeaconEvent::Waggle {
-            kind,
+            topic,
             source,
             message,
         });
@@ -306,8 +360,9 @@ async fn write_pieces<T: AsyncWrite + Unpin>(
     }
 }
 
-/// Keeps this node subscribed to `kind` at `peer`: opens a stream, reads it to its end or
-/// until it was [`QUIET`], and opens another.
+/// Keeps this node subscribed to `topic` at `peer` while its digest is in force: opens a
+/// stream, reads it to its end or until it was [`QUIET`], and opens another. Ahead of that
+/// and after it the stream is opened once at most.
 ///
 /// A stream ends for reasons that pass — its connection closed while another to the peer
 /// stays, the peer has not moved to this fork yet, or it dropped the stream because several
@@ -319,9 +374,10 @@ async fn write_pieces<T: AsyncWrite + Unpin>(
 async fn subscribe(
     mut control: Control,
     peer: PeerId,
-    kind: GossipKind,
+    topic: GossipTopic,
     subscription: impl Fn() -> io::Result<Vec<u8>>,
     events: mpsc::Sender<BeaconEvent>,
+    mut in_force: InForce,
 ) {
     let mut wait = Duration::ZERO;
     loop {
@@ -331,14 +387,20 @@ async fn subscribe(
                 if let Ok(mut stream) = control.open_stream(peer, PROTOCOL).await
                     && write_frame(&mut stream, &subscription).await.is_ok()
                 {
-                    read_pieces(stream, peer, kind, events.clone(), QUIET).await;
+                    read_pieces(stream, peer, topic, events.clone(), Some(in_force.clone())).await;
                 }
             }
             Err(error) => tracing::warn!(%peer, %error, "failed to encode waggle subscription"),
         }
-        wait = next_wait(wait, started.elapsed());
-        // Spread, so that peers dropped together do not come back together.
-        tokio::time::sleep(wait.mul_f64(rand::random_range(1.0..2.0))).await;
+        if in_force.holds() {
+            wait = next_wait(wait, started.elapsed());
+            // Spread, so that peers dropped together do not come back together.
+            tokio::time::sleep(wait.mul_f64(rand::random_range(1.0..2.0))).await;
+        }
+        if !in_force.holds() {
+            in_force.begins().await;
+            wait = Duration::ZERO;
+        }
     }
 }
 
@@ -350,30 +412,33 @@ fn next_wait(former: Duration, lasted: Duration) -> Duration {
     (former * 2).clamp(RENEW_AFTER, RENEW_AFTER_MAX)
 }
 
-/// What is written to peers, by peer and channel, with the number of the stream it goes on.
-type Streams = HashMap<(PeerId, GossipKind), (u64, mpsc::UnboundedSender<ObjectPieces>)>;
+/// What is written to peers, with the number of the stream it goes on.
+type Streams<K> = HashMap<(PeerId, K), (u64, mpsc::UnboundedSender<ObjectPieces>)>;
+
+/// Takes stream `number` out if it is the one held. Returns whether it was.
+fn take<K: Eq + Hash>(streams: &mut Streams<K>, stream: &(PeerId, K), number: u64) -> bool {
+    let held = streams.get(stream).is_some_and(|(held, _)| *held == number);
+    held && streams.remove(stream).is_some()
+}
 
 /// The streams peers opened.
 #[derive(Default)]
 struct Subscribers {
-    /// How often the node moved. A subscription read across a move is to a topic it left.
-    moves: u64,
-    /// Those to the topics the node is on: the peers that are subscribed.
-    joined: Streams,
-    /// Those to topics it left. Nothing is written on them, but dropping one closes it.
-    left: Streams,
+    /// The topics the node is on.
+    topics: Vec<GossipTopic>,
+    /// The streams to those: the peers that are subscribed.
+    joined: Streams<GossipTopic>,
+    /// Those to topics it left, the last one of each channel. Nothing is written on them,
+    /// but dropping one closes it.
+    left: Streams<GossipKind>,
 }
 
 impl Subscribers {
     /// Takes stream `number` out once it has ended. Returns whether the peer was subscribed
     /// with it: a later stream that took its place stays.
-    fn ended(&mut self, stream: &(PeerId, GossipKind), number: u64) -> bool {
-        let remove = |streams: &mut Streams| {
-            let held = streams.get(stream).is_some_and(|(held, _)| *held == number);
-            held && streams.remove(stream).is_some()
-        };
-        remove(&mut self.left);
-        remove(&mut self.joined)
+    fn ended(&mut self, peer: PeerId, topic: GossipTopic, number: u64) -> bool {
+        take(&mut self.left, &(peer, topic.kind), number);
+        take(&mut self.joined, &(peer, topic), number)
     }
 }
 
@@ -387,12 +452,12 @@ pub(super) struct Waggle {
     control: Control,
     /// Streams peers open.
     pub(super) incoming: IncomingStreams,
-    /// The channels joined over Waggle.
-    kinds: Vec<GossipKind>,
-    fork_digest: ForkDigest,
+    /// The digest in force, for the tasks that subscribe.
+    in_force: watch::Sender<ForkDigest>,
     /// The subscriptions made, by the tasks that keep them: ending one unsubscribes.
-    opened: HashMap<PeerId, Vec<tokio::task::AbortHandle>>,
-    /// The peers that subscribed, shared with the tasks that hold their streams.
+    opened: HashMap<PeerId, Vec<(GossipTopic, AbortHandle)>>,
+    /// The topics joined and the peers that subscribed, shared with the tasks that hold
+    /// their streams.
     subscribers: Arc<Mutex<Subscribers>>,
     /// How many streams were accepted: what numbers the next.
     accepted: u64,
@@ -403,58 +468,59 @@ pub(super) struct Waggle {
 impl Waggle {
     pub(super) fn new(
         mut control: Control,
-        kinds: Vec<GossipKind>,
+        topics: Vec<GossipTopic>,
         fork_digest: ForkDigest,
         events: mpsc::Sender<BeaconEvent>,
         control_events: mpsc::UnboundedSender<BeaconEvent>,
     ) -> Result<Self, &'static str> {
+        let subscribers = Subscribers {
+            topics,
+            ..Subscribers::default()
+        };
         Ok(Self {
             incoming: control
                 .accept(PROTOCOL)
                 .map_err(|_| "waggle is already accepted")?,
             control,
-            kinds,
-            fork_digest,
+            in_force: watch::Sender::new(fork_digest),
             opened: HashMap::new(),
-            subscribers: Arc::default(),
+            subscribers: Arc::new(Mutex::new(subscribers)),
             accepted: 0,
             events,
             control_events,
         })
     }
 
-    fn topic(&self, kind: GossipKind) -> Vec<u8> {
-        GossipTopic::new(kind, self.fork_digest)
-            .to_string()
-            .into_bytes()
-    }
-
-    /// Subscribes to every joined channel at `peer`, and goes on doing so until the peer is
+    /// Subscribes to every joined topic at `peer`, and goes on doing so until the peer is
     /// [`Waggle::disconnected`]. What was subscribed there before is replaced.
     pub(super) fn open(&mut self, peer: PeerId) {
         self.close(&peer);
-        let tasks = self.kinds.iter().map(|kind| {
-            let topic = self.topic(*kind);
-            let subscription = move || encode_subscription(&topic);
+        let topics = held(&self.subscribers).topics.clone();
+        self.join(peer, &topics);
+    }
+
+    fn join(&mut self, peer: PeerId, topics: &[GossipTopic]) {
+        let tasks = topics.iter().map(|topic| {
+            let name = topic.to_string();
+            let subscription = move || encode_subscription(name.as_bytes());
             let (control, events) = (self.control.clone(), self.events.clone());
-            tokio::spawn(subscribe(control, peer, *kind, subscription, events)).abort_handle()
+            let in_force = InForce {
+                now: self.in_force.subscribe(),
+                digest: topic.fork_digest,
+            };
+            let task = subscribe(control, peer, *topic, subscription, events, in_force);
+            (*topic, tokio::spawn(task).abort_handle())
         });
-        let tasks = tasks.collect();
-        self.opened.insert(peer, tasks);
+        let tasks: Vec<_> = tasks.collect();
+        self.opened.entry(peer).or_default().extend(tasks);
     }
 
     /// Takes a stream `peer` opened: its subscription, then this node's messages for it
     /// one way and whatever it says the other, until either end is done with the stream.
     pub(super) fn accept(&mut self, peer: PeerId, mut stream: Stream) {
-        let topics: Vec<_> = self
-            .kinds
-            .iter()
-            .map(|kind| (*kind, self.topic(*kind)))
-            .collect();
         let events = self.events.clone();
         let control_events = self.control_events.clone();
         let subscribers = Arc::clone(&self.subscribers);
-        let moves = held(&subscribers).moves;
         self.accepted += 1;
         let number = self.accepted;
         tokio::spawn(async move {
@@ -462,41 +528,34 @@ impl Waggle {
             let Ok(Ok(body)) = subscription.await else {
                 return;
             };
-            let Ok(kind) = subscription_kind(&body, &topics) else {
-                return;
-            };
-            let subscription = |subscribed| BeaconEvent::WaggleSubscription {
-                kind,
-                peer,
-                subscribed,
-            };
             let (sender, messages) = mpsc::unbounded_channel::<ObjectPieces>();
-            {
+            let topic = {
                 let mut subscribers = held(&subscribers);
-                if subscribers.moves != moves {
+                // The topics are those of this moment: the node may have moved meanwhile.
+                let Ok(topic) = subscription_topic(&body, &subscribers.topics) else {
                     return;
-                }
-                subscribers.left.remove(&(peer, kind));
-                subscribers.joined.insert((peer, kind), (number, sender));
-                let _ = control_events.send(subscription(true));
-            }
+                };
+                subscribers.joined.insert((peer, topic), (number, sender));
+                let _ = control_events.send(subscription_event(peer, topic, true));
+                topic
+            };
             let (read, write) = stream.split();
             let writing = write_pieces(write, messages, peer);
             tokio::select! {
                 // A subscriber need not say anything.
-                () = read_pieces(read, peer, kind, events, Duration::MAX) => {}
+                () = read_pieces(read, peer, topic, events, None) => {}
                 () = writing => {}
             }
             let mut subscribers = held(&subscribers);
-            if subscribers.ended(&(peer, kind), number) {
-                let _ = control_events.send(subscription(false));
+            if subscribers.ended(peer, topic, number) {
+                let _ = control_events.send(subscription_event(peer, topic, false));
             }
         });
     }
 
-    /// Queues `message` on the stream `peer` subscribed to `kind` with.
-    pub(super) fn send(&self, kind: GossipKind, peer: PeerId, message: ObjectPieces) {
-        if let Some((_, subscriber)) = held(&self.subscribers).joined.get(&(peer, kind)) {
+    /// Queues `message` on the stream `peer` subscribed to `topic` with.
+    pub(super) fn send(&self, topic: GossipTopic, peer: PeerId, message: ObjectPieces) {
+        if let Some((_, subscriber)) = held(&self.subscribers).joined.get(&(peer, topic)) {
             let _ = subscriber.send(message);
         }
     }
@@ -504,7 +563,7 @@ impl Waggle {
     /// Ends the subscriptions at `peer`. After its disconnection that has to come before
     /// their tasks try again: opening a stream to a peer that is gone dials it.
     fn close(&mut self, peer: &PeerId) {
-        for task in self.opened.remove(peer).into_iter().flatten() {
+        for (_, task) in self.opened.remove(peer).into_iter().flatten() {
             task.abort();
         }
     }
@@ -517,57 +576,71 @@ impl Waggle {
         subscribers
             .left
             .retain(|(subscriber, _), _| subscriber != peer);
-        subscribers.joined.retain(|(subscriber, kind), _| {
+        subscribers.joined.retain(|(subscriber, topic), _| {
             if subscriber == peer {
-                self.unsubscribed(*peer, *kind);
+                self.unsubscribed(*peer, *topic);
             }
             subscriber != peer
         });
     }
 
-    fn unsubscribed(&self, peer: PeerId, kind: GossipKind) {
-        let _ = self.control_events.send(BeaconEvent::WaggleSubscription {
-            kind,
-            peer,
-            subscribed: false,
-        });
+    fn unsubscribed(&self, peer: PeerId, topic: GossipTopic) {
+        let event = subscription_event(peer, topic, false);
+        let _ = self.control_events.send(event);
     }
 
-    /// Moves to `kinds` on `fork_digest`: the streams opened are closed, which
-    /// unsubscribes, and one is opened to each of `peers` for each channel. The streams
-    /// peers opened are theirs to close, and no longer subscribe them.
+    /// Goes to `topics`, with `fork_digest` in force: the streams opened for a topic left
+    /// are closed, which unsubscribes, and one is opened to each of `peers` for a topic
+    /// joined. Those for a topic that stays go on. The streams peers opened are theirs to
+    /// close, and no longer subscribe them to a topic left.
     pub(super) fn rejoin(
         &mut self,
-        kinds: Vec<GossipKind>,
+        topics: Vec<GossipTopic>,
         fork_digest: ForkDigest,
         peers: impl Iterator<Item = PeerId>,
     ) {
-        if kinds == self.kinds && fork_digest == self.fork_digest {
-            return;
+        for task in self.opened.values_mut() {
+            task.retain(|(topic, task)| {
+                let stays = topics.contains(topic);
+                if !stays {
+                    task.abort();
+                }
+                stays
+            });
         }
-        for tasks in std::mem::take(&mut self.opened).into_values() {
-            tasks.iter().for_each(tokio::task::AbortHandle::abort);
-        }
-        self.leave(|kind| fork_digest != self.fork_digest || !kinds.contains(&kind));
-        self.kinds = kinds;
-        self.fork_digest = fork_digest;
+        let former = self.leave(&topics);
+        self.in_force.send_replace(fork_digest);
+        let new: Vec<_> = topics
+            .into_iter()
+            .filter(|topic| !former.contains(topic))
+            .collect();
         for peer in peers {
-            self.open(peer);
+            self.join(peer, &new);
         }
     }
 
-    /// Ends what peers subscribed to with the channels the node is `leaving`.
-    fn leave(&self, leaving: impl Fn(GossipKind) -> bool) {
+    /// Ends what peers subscribed to on a topic that is not one of `topics`, which the node
+    /// is on from here on. Returns those it was on.
+    fn leave(&self, topics: &[GossipTopic]) -> Vec<GossipTopic> {
         let mut subscribers = held(&self.subscribers);
-        subscribers.moves += 1;
-        let (left, joined): (Streams, Streams) = std::mem::take(&mut subscribers.joined)
+        let former = std::mem::replace(&mut subscribers.topics, topics.to_vec());
+        let (joined, left): (Streams<_>, Streams<_>) = std::mem::take(&mut subscribers.joined)
             .into_iter()
-            .partition(|((_, kind), _)| leaving(*kind));
+            .partition(|((_, topic), _)| topics.contains(topic));
         subscribers.joined = joined;
-        for (stream, writer) in left {
-            self.unsubscribed(stream.0, stream.1);
-            subscribers.left.insert(stream, writer);
+        for ((peer, topic), writer) in left {
+            self.unsubscribed(peer, topic);
+            subscribers.left.insert((peer, topic.kind), writer);
         }
+        former
+    }
+}
+
+const fn subscription_event(peer: PeerId, topic: GossipTopic, subscribed: bool) -> BeaconEvent {
+    BeaconEvent::WaggleSubscription {
+        topic,
+        peer,
+        subscribed,
     }
 }
 

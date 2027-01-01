@@ -12,7 +12,8 @@ use std::time::Duration;
 use tokio::time::{sleep, timeout};
 use verity_p2p::beacon::{
     BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, BlocksByRangeRequest, Chunk,
-    GOODBYE_CLIENT_SHUTDOWN, GossipKind, MetaData, ObjectPieces, Request, Response, Status,
+    GOODBYE_CLIENT_SHUTDOWN, GossipKind, GossipTopic, MetaData, ObjectPieces, Request, Response,
+    Status,
 };
 use verity_p2p::{Direction, Multiaddr, PeerId, PublishError, identity};
 use verity_types::Slot;
@@ -31,7 +32,10 @@ async fn node(listen: &str) -> (BeaconHandle, BeaconEvents, Multiaddr) {
 }
 
 /// The same node, which also joins `waggle` over Waggle.
-async fn node_on(listen: &str, waggle: Vec<GossipKind>) -> (BeaconHandle, BeaconEvents, Multiaddr) {
+async fn node_on(
+    listen: &str,
+    waggle: Vec<GossipTopic>,
+) -> (BeaconHandle, BeaconEvents, Multiaddr) {
     let mut config = BeaconConfig::new(
         identity::Keypair::generate_secp256k1(),
         vec![listen.parse().expect("multiaddr")],
@@ -290,9 +294,9 @@ async fn hold_the_beacon_handshake(listen: &str) {
 /// Each node subscribes at the other by opening a stream, and what it says to the other
 /// travels on the stream the other opened — in both directions, in order.
 async fn carry_waggle_messages(listen: &str) {
-    let kind = GossipKind::AggregateAndProof;
-    let (alice, mut alice_events, _) = node_on(listen, vec![kind]).await;
-    let (bob, mut bob_events, bob_address) = node_on(listen, vec![kind]).await;
+    let topic = GossipTopic::new(GossipKind::AggregateAndProof, FORK_DIGEST);
+    let (alice, mut alice_events, _) = node_on(listen, vec![topic]).await;
+    let (bob, mut bob_events, bob_address) = node_on(listen, vec![topic]).await;
     alice.dial(bob_address).await.expect("a dial");
 
     let subscribed = |event| match event {
@@ -325,7 +329,7 @@ async fn carry_waggle_messages(listen: &str) {
     };
     for message in [said(1, None), said(2, Some(vec![7; 20_000]))] {
         alice
-            .waggle(kind, bob.local_peer_id(), message.clone())
+            .waggle(topic, bob.local_peer_id(), message.clone())
             .await
             .expect("a message");
         assert_eq!(
@@ -333,7 +337,7 @@ async fn carry_waggle_messages(listen: &str) {
             (alice.local_peer_id(), message)
         );
     }
-    bob.waggle(kind, alice.local_peer_id(), said(3, None))
+    bob.waggle(topic, alice.local_peer_id(), said(3, None))
         .await
         .expect("a message");
     assert_eq!(
