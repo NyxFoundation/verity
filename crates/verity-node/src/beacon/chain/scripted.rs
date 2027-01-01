@@ -35,6 +35,8 @@ struct Scripted {
     columns: HashSet<Bytes32>,
     /// Envelopes ahead of their block, kept as the chain task keeps them.
     early: Early<Box<SeenEnvelope>>,
+    /// The senders of columns ahead of their block, likewise.
+    early_columns: Early<()>,
     /// Payloads whose column is not here.
     held: HashMap<Bytes32, SignedExecutionPayloadEnvelope>,
     view: watch::Sender<ChainView>,
@@ -63,7 +65,8 @@ pub fn spawn(anchor: SignedBeaconBlock) -> (ChainHandle, mpsc::UnboundedReceiver
         blocks: HashMap::from([(root, anchor)]),
         envelopes: HashMap::from([(root, envelope(root, hash))]),
         columns: HashSet::new(),
-        early: Early::new(payloads::EARLY_ENVELOPES),
+        early: Early::new(payloads::EARLY_ENVELOPES, UNKNOWN_BLOCK),
+        early_columns: Early::new(columns::EARLY_COLUMNS, das::UNKNOWN_BLOCK),
         held: HashMap::new(),
         view,
         taken,
@@ -95,6 +98,10 @@ impl Scripted {
                     for (seen, from, reply) in self.early.take(&root) {
                         self.on_gossip_envelope(from, seen, reply);
                     }
+                    for ((), _, reply) in self.early_columns.take(&root) {
+                        self.on_column(root);
+                        let _ = reply.send(Ok(()));
+                    }
                 }
             }
             Command::Envelope(seen, _, reply) => {
@@ -104,7 +111,23 @@ impl Scripted {
                 let _ = reply.send(result);
             }
             Command::GossipEnvelope(from, seen, reply) => {
-                self.on_gossip_envelope(from, seen, reply)
+                self.on_gossip_envelope(from, seen, reply);
+            }
+            Command::GossipColumn(from, sidecar, subnet, reply) => {
+                let root = sidecar.beacon_block_root;
+                if self.blocks.contains_key(&root) {
+                    self.on_column(root);
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let about = early::About {
+                        from,
+                        root,
+                        slot: sidecar.slot,
+                        subnet,
+                        bytes: 1,
+                    };
+                    self.early_columns.keep(sidecar.slot, about, (), reply);
+                }
             }
             Command::Envelopes(BlocksQuery::Roots(roots), reply) => {
                 let held = roots.iter().filter_map(|root| self.envelopes.get(root));
@@ -115,16 +138,19 @@ impl Scripted {
                 let _ = reply.send(Ok(missing.into_iter().collect()));
             }
             Command::Gossip(message, reply) => {
-                if let Gossip::Column(sidecar, _) = *message {
-                    let root = sidecar.beacon_block_root;
-                    self.columns.insert(root);
-                    if let Some(held) = self.held.remove(&root) {
-                        let _ = self.import_or_hold(held);
-                    }
+                if let Gossip::Column(sidecar) = *message {
+                    self.on_column(sidecar.beacon_block_root);
                     let _ = reply.send(Ok(()));
                 }
             }
             _ => {}
+        }
+    }
+
+    fn on_column(&mut self, root: Bytes32) {
+        self.columns.insert(root);
+        if let Some(held) = self.held.remove(&root) {
+            let _ = self.import_or_hold(held);
         }
     }
 
@@ -169,6 +195,7 @@ impl Scripted {
                 from,
                 root: message.beacon_block_root,
                 slot,
+                subnet: 0,
                 bytes: 1,
             };
             self.early.keep(slot, about, seen, reply);

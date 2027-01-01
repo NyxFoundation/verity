@@ -143,7 +143,7 @@ impl Reveal {
             if !self.chain.custody().contains(&index) {
                 continue;
             }
-            if let Err(reason) = self.chain.submit(Gossip::Column(sidecar, None)).await
+            if let Err(reason) = self.chain.submit(Gossip::Column(sidecar)).await
                 && reason != SEEN
             {
                 tracing::warn!(slot = self.slot.0, index, %reason, "own data column refused");

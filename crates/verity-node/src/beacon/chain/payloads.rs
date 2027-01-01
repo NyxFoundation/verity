@@ -17,7 +17,7 @@ use super::*;
 /// slot; its share leaves room for the largest message gossip carries, which nobody may
 /// take from another ([`super::early`]).
 pub(super) const EARLY_ENVELOPES: Limits = Limits {
-    per_peer: 16,
+    per_subnet: 16,
     peer_bytes: MAX_PAYLOAD_SIZE + 1024 * 1024,
     bytes: 64 * 1024 * 1024,
 };
@@ -53,6 +53,7 @@ impl ChainTask {
                 from,
                 root,
                 slot: Slot(payload.slot_number),
+                subnet: 0,
                 bytes: size_of::<SeenEnvelope>()
                     + seen.envelope.encoded_len()
                     + payload.transactions.len() * TRANSACTION_OVERHEAD,
@@ -120,9 +121,12 @@ impl ChainTask {
         }
     }
 
-    /// Imports the payload that waited for the column which just completed its data, if
-    /// there is one.
+    /// Imports the payload that waited for a column of its block just kept, if there is one
+    /// and that was the last.
     pub(super) fn release(&mut self, root: &Bytes32) {
+        if !self.columns.is_available(&self.store, root) {
+            return;
+        }
         let Some(held) = self.held.remove(root) else {
             return;
         };
@@ -184,6 +188,7 @@ impl ChainTask {
     /// Lets go of the payloads that waited too long, for their block or their columns.
     pub(super) fn prune_payloads(&mut self, now: Slot) {
         self.early_envelopes.prune(now);
+        self.early_columns.prune(now);
         let store = &self.store;
         self.held.retain(|root, _| {
             store

@@ -191,7 +191,9 @@ extending this. Facts that break interop silently when wrong:
   then held, verified, until every custody column of the block is verified; the node asks
   the forwarding peer by root for the ones gossip did not bring. An envelope ahead of its
   block is kept unjudged, so what is kept is bounded per peer (`chain/early.rs`): do not
-  keep one per block or a shared handful, a forgery then takes the real one's place. A payload
+  keep one per block or a shared handful, a forgery then takes the real one's place. A
+  **column** ahead of its block is kept likewise, one per peer and subnet
+  (`chain/columns.rs`). A payload
   fetched *by range* is imported with whatever columns the peer served — deliberate, and
   the one place availability is not enforced.
 - **Custody is fixed at startup**: eight columns for a follower, one per 32 ETH of the

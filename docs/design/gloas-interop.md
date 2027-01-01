@@ -286,6 +286,17 @@ the gossip it validated, and finds its peers by discovery.*
       second after it was passed on the columns still missing are asked of the peer that
       forwarded it (`data_column_sidecars_by_root`). A range sync asks the peer for the node's columns
       over each batch that has a block with blobs (`data_column_sidecars_by_range`).
+    - **Ahead of its block** a column is kept until the block comes, and then judged and
+      passed on (`chain/columns.rs`): gossipsub does not bring it again. The specification
+      says a node SHOULD queue at least one per peer and subnet, and one is what is kept,
+      the newest: some 44 KB at 21 blobs. In all it is 8 MiB a peer and 32 MiB, by the rule
+      for envelopes (decision 9). Kept is only what a block could make valid: on its own
+      subnet, for this slot or the last, with no more cells than a block may have blobs and
+      a proof for each. One whose block comes after `VERDICT_WINDOW` is kept for this node
+      alone: gossipsub has let go of it, and takes no second copy to send. So the
+      specification's MUST that a queued one is sent on holds within that window. Its MUST
+      that whoever sent an invalid one is downscored does not: nothing here scores peers
+      (decision 16).
     - **Out**: both column protocols are served from what is held. A proposer that
       self-builds extends the engine's blobs into cells (`compute_cells`; the proofs come
       from `engine_getPayloadV6`'s bundle), publishes all 128 sidecars and keeps its own.

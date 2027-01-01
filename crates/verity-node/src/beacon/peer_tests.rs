@@ -185,7 +185,7 @@ impl Scene {
             genesis_validators_root: GENESIS_ROOT,
             node_id: [0; 32],
             validating: true,
-            custody: Vec::new(),
+            custody: vec![scripted::COLUMN],
             custody_group_count: 8,
         };
         let start = clock.position().0;
@@ -567,6 +567,24 @@ async fn should_pass_on_a_payload_with_blobs_that_overtook_its_block() {
     sleep(Duration::from_millis(150)).await;
     scene.gossip_block(&proposal.block).await;
     scene.assert_relayed(2).await;
+}
+
+/// Gossipsub brings a column once.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_keep_and_pass_on_a_column_that_overtook_its_block() {
+    let anchor = block(9, [0; 32], 0xa0, 0);
+    let proposal = Proposal::on(&anchor, true);
+    let root = root(&proposal.block);
+    let mut scene = Scene::to_relay(anchor).await;
+    let kind = GossipKind::DataColumnSidecar(scripted::COLUMN as u8);
+    scene.gossip(kind, 0, column(root).to_ssz()).await;
+    sleep(Duration::from_millis(150)).await;
+    scene.gossip_block(&proposal.block).await;
+    scene.gossip_payload(&proposal.payload).await;
+    assert_eq!(scene.take().await, Taken::Block(root));
+    assert_eq!(scene.take().await, Taken::Payload(root));
+    scene.assert_relayed(3).await;
+    assert!(scene.asked.try_recv().is_err(), "nothing had to be fetched");
 }
 
 /// The payload waits for its column, and the forgery looks like a second copy of it.

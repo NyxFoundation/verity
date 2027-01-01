@@ -75,6 +75,7 @@ use super::engine::EngineClient;
 use early::Early;
 use payloads::HeldPayload;
 
+mod columns;
 mod early;
 mod payloads;
 
@@ -286,8 +287,9 @@ pub enum Gossip {
     AttesterSlashing(verity_types::beacon::AttesterSlashing),
     /// `execution_payload_bid`.
     Bid(SignedExecutionPayloadBid),
-    /// `data_column_sidecar_{subnet}`; no subnet for one fetched by request or built here.
-    Column(DataColumnSidecar, Option<u8>),
+    /// A data column fetched by request or built here. One that gossip brings is a
+    /// [`ChainHandle::gossip_column`].
+    Column(DataColumnSidecar),
 }
 
 /// Which sidecars a peer asks for.
@@ -348,6 +350,9 @@ enum Command {
     Envelope(Box<SeenEnvelope>, bool, Reply<()>),
     /// An envelope from gossip, and the peer it came from. Answered with the verdict.
     GossipEnvelope(PeerId, Box<SeenEnvelope>, Reply<()>),
+    /// A data column from gossip, the peer it came from and the subnet it came on. Answered
+    /// with the verdict.
+    GossipColumn(PeerId, Box<DataColumnSidecar>, u8, Reply<()>),
     /// One of this node's own attestations.
     Attestation(Box<Attestation>, Reply<()>),
     PayloadAttestation(Box<PayloadAttestationMessage>, Reply<()>),
@@ -409,6 +414,7 @@ impl After {
             // or a column alone does not.
             Command::Envelope(..)
             | Command::GossipEnvelope(..)
+            | Command::GossipColumn(..)
             | Command::Votes(..)
             | Command::PtcVote(..)
             | Command::Proposal(..)
@@ -543,6 +549,23 @@ impl ChainHandle {
         envelope: SeenEnvelope,
     ) -> Result<(), Invalid> {
         self.offer(|reply| Command::GossipEnvelope(from, Box::new(envelope), reply))
+            .await
+    }
+
+    /// Queues a data column that `from` sent on `subnet`, without waiting for room. `Ok`
+    /// means it may be passed on. For one that is ahead of its block the answer waits.
+    ///
+    /// # Errors
+    ///
+    /// [`BUSY`]; [`SEEN`]; [`das::UNKNOWN_BLOCK`] when it was given up before its block came;
+    /// or the [`Invalid`] it was refused with.
+    pub async fn gossip_column(
+        &self,
+        from: PeerId,
+        sidecar: DataColumnSidecar,
+        subnet: u8,
+    ) -> Result<(), Invalid> {
+        self.offer(|reply| Command::GossipColumn(from, Box::new(sidecar), subnet, reply))
             .await
     }
 
@@ -844,7 +867,8 @@ fn build(
         clock,
         queue,
         publish,
-        early_envelopes: Early::new(payloads::EARLY_ENVELOPES),
+        early_envelopes: Early::new(payloads::EARLY_ENVELOPES, UNKNOWN_BLOCK),
+        early_columns: Early::new(columns::EARLY_COLUMNS, das::UNKNOWN_BLOCK),
         held: HashMap::new(),
         blocks: HashMap::new(),
         envelopes: HashMap::new(),
@@ -991,6 +1015,8 @@ struct ChainTask {
     publish: watch::Sender<ChainView>,
     /// Envelopes from gossip whose block is not here yet.
     early_envelopes: Early<Box<SeenEnvelope>>,
+    /// Data columns from gossip whose block is not here yet.
+    early_columns: Early<Box<DataColumnSidecar>>,
     /// The payloads whose block is here and whose columns are not, by block root.
     held: HashMap<Bytes32, HeldPayload>,
     /// The signed blocks the store holds, as they arrived, for peers that ask. The
@@ -1064,6 +1090,7 @@ impl ChainTask {
                 // After the answer: the block is passed on without waiting for its payload.
                 if let Some(root) = imported {
                     self.judge_early(&root);
+                    self.judge_early_columns(&root);
                 }
             }
             Command::Envelope(seen, data_required, reply) => {
@@ -1071,6 +1098,9 @@ impl ChainTask {
             }
             Command::GossipEnvelope(from, seen, reply) => {
                 self.on_gossip_envelope(from, seen, reply);
+            }
+            Command::GossipColumn(from, sidecar, subnet, reply) => {
+                self.on_gossip_column(from, sidecar, subnet, reply);
             }
             Command::Attestation(attestation, reply) => {
                 let result = self
@@ -1304,13 +1334,10 @@ impl ChainTask {
                     after_ptc_deadline,
                 )
             }
-            Gossip::Column(sidecar, subnet) => {
+            Gossip::Column(sidecar) => {
                 let root = sidecar.beacon_block_root;
-                self.columns
-                    .on_sidecar(&self.kzg, &self.store, sidecar, subnet)?;
-                if self.columns.is_available(&self.store, &root) {
-                    self.release(&root);
-                }
+                self.keep_column(sidecar, None)?;
+                self.release(&root);
                 Ok(())
             }
         }
@@ -1639,6 +1666,8 @@ const fn payload_word(status: PayloadStatus) -> &'static str {
     }
 }
 
+#[cfg(test)]
+mod column_tests;
 #[cfg(test)]
 mod payload_tests;
 #[cfg(test)]
