@@ -92,6 +92,8 @@ rec_aggregation = { git = "https://github.com/leanEthereum/leanVM", rev = "e2592
 # revision above, and the two share no type. This revision has no git dependency of its own,
 # so it brings neither leanSig nor Plonky3 with it. `scripts/tier-rustc` is
 # a copy from this revision: look at it again when the revision moves.
+# `experimental_dispatch` is the part of it that picks the prover for the CPU, and says which.
+experimental_dispatch = { git = "https://github.com/leanEthereum/leanVM", rev = "8b49ee6b722003675d0eaeeb6ff005c05075c0e9", version = "0.1.0" }
 lean-vm = { package = "lean-pq", git = "https://github.com/leanEthereum/leanVM", rev = "8b49ee6b722003675d0eaeeb6ff005c05075c0e9", version = "0.24.0" }
 
 # --- BLS (beacon chain) ---------------------------------------------------------------------
