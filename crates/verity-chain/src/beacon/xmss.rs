@@ -83,7 +83,27 @@ pub fn verify(
     signature: &BlsSignature,
     xmss_signature: Option<&XmssSignature>,
 ) -> bool {
-    match (state.is_pq(), xmss_signature) {
+    verify_in(
+        bls,
+        state.is_pq(),
+        pubkey,
+        signing_root,
+        signature,
+        xmss_signature,
+    )
+}
+
+/// [`verify`] in the scheme from PQ on, or the one before it, for a caller without the
+/// state.
+pub fn verify_in(
+    bls: &impl Bls,
+    pq: bool,
+    pubkey: &BlsPubkey,
+    signing_root: &Bytes32,
+    signature: &BlsSignature,
+    xmss_signature: Option<&XmssSignature>,
+) -> bool {
+    match (pq, xmss_signature) {
         (true, Some(xmss_signature)) => {
             bls.xmss_verify(&xmss_pubkey(pubkey), &message(signing_root), xmss_signature)
         }

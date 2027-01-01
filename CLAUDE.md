@@ -361,6 +361,11 @@ The fork after Heze, on top of the Heze node and in the same modules. The design
   signature). It shares no type with the lean client's leanVM/leanSig, has no git
   dependency of its own, and sets jemalloc as the global allocator. `deny.toml` clarifies
   the license of each of its workspace crates.
+- **`.cargo/config.toml` names a compiler wrapper, and proofs are 25 times slower without
+  it** (`scripts/tier-rustc`, `docs/design/xmss.md` decision 9): 5 s instead of 0.15 s for a
+  block, which made proposals late and lost them. Nothing else breaks, so do not take it out
+  as unused. leanVM prints `this build of the prover does not use …` when it is missing: an
+  environment `RUSTC_WRAPPER` overrides it, and `cargo install --git` does not read it.
 - **A public key is 48 bytes in every fork's Rust type**: `XMSS_DEPOSIT_PREFIX` and the
   40-byte key from this fork on, the layout storing the 40. A signed container has
   `signature` and `xmss_signature: Option<_>`; `xmss::verify` accepts only the pair the

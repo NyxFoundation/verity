@@ -16,6 +16,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
+# The compiler wrapper that makes proofs fast, and the file that names it.
+COPY .cargo ./.cargo
+COPY scripts/tier-rustc ./scripts/tier-rustc
 COPY crates ./crates
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

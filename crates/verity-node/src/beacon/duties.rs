@@ -7,7 +7,7 @@
 //!
 //! | When in the slot | Duty |
 //! |---|---|
-//! | start | announce proposer preferences (once an epoch, when a target gas limit is set); propose: have the engine build a payload, sign the block around its bid — or around a builder's that pays more — then, once peers had time to import the block, reveal the payload in an envelope and publish its data columns |
+//! | start | propose: have the engine build a payload, sign the block around its bid — or around a builder's that pays more — then, once peers had time to import the block, reveal the payload in an envelope and publish its data columns; announce proposer preferences (once an epoch, when a target gas limit is set) |
 //! | 25 % (`ATTESTATION_DUE_BPS_GLOAS`) | attest to the head; sign the head root as a sync-committee member |
 //! | 50 % (`AGGREGATE_DUE_BPS_GLOAS`, `CONTRIBUTION_DUE_BPS_GLOAS`) | as a selected aggregator, broadcast the committee's aggregate or the sync subcommittee's contribution |
 //! | 75 % (`PAYLOAD_ATTESTATION_DUE_BPS`) | as a PTC member, say whether the slot's payload was seen in time and its data is here |
@@ -145,8 +145,10 @@ impl Duties {
     async fn slot(&mut self, slot: Slot, validators: &Validators) {
         tokio::time::sleep(self.clock.until(slot, 0)).await;
         if self.ready(slot) {
-            self.announce(slot, validators).await;
             self.propose(slot, validators).await;
+            // After the block, which is waited for: each of an epoch's announcements is
+            // a signature, and a record synced to disk before it.
+            self.announce(slot, validators).await;
         }
         tokio::time::sleep(self.clock.until(slot, ATTESTATION_DUE_BPS)).await;
         let votes = if self.ready(slot) {

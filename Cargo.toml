@@ -90,7 +90,8 @@ rec_aggregation = { git = "https://github.com/leanEthereum/leanVM", rev = "e2592
 # same repository beside the lean client's, and deliberately so: the beacon specification
 # fixes its sizes to this binding release (a 2264-byte signature), the lean devnets to the
 # revision above, and the two share no type. This revision has no git dependency of its own,
-# so it brings neither leanSig nor Plonky3 with it.
+# so it brings neither leanSig nor Plonky3 with it. `scripts/tier-rustc` is
+# a copy from this revision: look at it again when the revision moves.
 lean-vm = { package = "lean-pq", git = "https://github.com/leanEthereum/leanVM", rev = "8b49ee6b722003675d0eaeeb6ff005c05075c0e9", version = "0.24.0" }
 
 # --- BLS (beacon chain) ---------------------------------------------------------------------

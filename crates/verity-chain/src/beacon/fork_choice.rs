@@ -1732,6 +1732,20 @@ pub(crate) mod tests {
         );
     }
 
+    /// Adds a block like [`add`]'s whose post-state `edit` has changed.
+    pub(crate) fn add_with(
+        store: &mut Store,
+        root: u8,
+        slot: u64,
+        parent: Bytes32,
+        edit: impl FnOnce(&mut BeaconState),
+    ) {
+        add(store, root, slot, parent, true, true);
+        if let Some(entry) = store.blocks.get_mut(&[root; 32]) {
+            edit(&mut entry.state);
+        }
+    }
+
     fn requests() -> ExecutionRequests {
         ExecutionRequests {
             validator_pq_registrations: None,
