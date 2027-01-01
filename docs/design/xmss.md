@@ -252,9 +252,11 @@ joins it nor publishes on it — and is on the Waggle topic of the same name
   once. So the stream is opened again when it ends, after half a second to a second, and
   after twice as long each time it ends again, up to 32 to 64 seconds. That bounds what a
   peer that never accepts can cost, and what this node costs it. A stream that brings
-  nothing for three slots is opened again too, because TCP takes many minutes to find a
-  connection dead. `libp2p-stream` takes any connection to the peer for the next one, so
-  while a dead one is left it may take several tries of ten seconds each.
+  nothing for three and a half slots is opened again too, because TCP takes many minutes to
+  find a connection dead. It is not a whole number of slots: aggregates come at the same
+  time in each, and the gap would fall on the next one. `libp2p-stream` takes any
+  connection to the peer for the next stream, so while a dead one is left it may take
+  several tries of ten seconds each.
 - **One task tracks and decides** (`verity_node::beacon::woof`). Per aggregate: the
   header, the chunks held, and per peer what it holds, what it was sent and what it was
   told. Its own aggregate is pushed, each chunk to two subscribed peers spread over all
@@ -413,8 +415,9 @@ Verity follower without keys or engine, peered with both.
   start a network that crosses into this fork). A validating Verity with 64 keys and a
   following one, beside two Silver nodes, slots 6 to 177. Both moved at the first slot of
   each epoch. At the second change the follower was first and its subscription refused; it
-  was made again a second later. Aggregates went on between the two Verity nodes and from
-  Silver to both, and finality (epoch 3) was the same on all four.
+  was made again a second later. Aggregates went on between the two Verity nodes, and some
+  of Silver's reached both (why not all is below). Finality (epoch 3) was the same on all
+  four.
 - **Silver received no aggregate after the first such change**, from the other Silver node
   either. It accepts subscriptions to the new topic. It opened no stream of its own at the
   change; after a later new connection it opened some, again and again at doubling
@@ -423,6 +426,18 @@ Verity follower without keys or engine, peered with both.
 - The follower was then killed and started again with its key, inside the ten seconds its
   old QUIC connection takes to fail. The other Verity node subscribed at it again when that
   connection was gone, and aggregates arrived from it from the next slot on.
+- **Silver drops whatever Verity says on Waggle after such a change**, with `why="fork
+  digest"` in its log. A node writes for a peer on the stream that peer opened, and the one
+  Silver opened belongs to the old digest. So Verity's aggregates do not count there, and
+  its requests are not answered: Silver pushes 42 or 43 of the 64 chunks to each of three
+  peers, and what the others do not make up stays missing. Two Verity nodes that exchange
+  chunks completed an aggregate in 372 of 529 slots that had Silver's alone, against 33 of
+  33 before the change (in the run below). Votes still come over gossip.
+- **For six and a half hours on a network set up the same way** (2027-01-01, slots 6 to
+  1,947, both changes in it). No connection was lost, and every epoch was finalized in turn. 618 of 624
+  blocks Verity proposed were canonical: all 543 from epoch 7 on, and six lost before it,
+  while other work kept the machine busy. Five of those followed a block of its own that
+  was published 6.5 to 10.2 s into the slot.
 
 ## Compared with the specification again
 
@@ -509,10 +524,14 @@ registration whose target is another validator has zero material and is taken as
     closes, and gossipsub does not repeat it. Such a peer is then not heard again before
     every connection to it has closed. With two live connections under load, gossip with
     it can stop in both directions.
-  - `publish` succeeds all the while. The log warns `one of several connections to a peer
-    closed`. Closing every connection to the peer and connecting again cures it, and so
-    does stopping the node for 45 s. Started again at once after a kill, over QUIC, it did
-    not hear the go peer: the peer still held the old connection.
+  - `publish` succeeds all the while. When a connection closed, the log warns `one of
+    several connections to a peer closed`. When the older one died without closing, or
+    both live and gossip stops all the same, there is no warning. The one hint then is
+    `another connection to a connected peer`, from when the second was made.
+  - **What to do: stop the node, wait 45 s, and start it.** Started again at once after a
+    kill, over QUIC, it did not hear the go peer: the peer still held the old connection.
+    Closing every connection to the peer and connecting again cures it as well, but the
+    beacon node has no command for that.
   - Waggle goes on: its subscriptions are made again.
 - **What peers say on Waggle waits without a bound** between the event buffer and the WOOF
   task (`WoofHandle`), which validates one header at a time. A peer that sends faster than
