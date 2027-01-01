@@ -80,10 +80,13 @@ const RENEW_AFTER: Duration = Duration::from_millis(500);
 /// The longest that wait grows by doubling. A stream that lasted this long starts it over.
 const RENEW_AFTER_MAX: Duration = Duration::from_secs(32);
 
-/// How long a subscription may bring nothing before it is made again: three slots. A
-/// subscriber is told of an aggregate in nearly every slot, and TCP takes many minutes to
-/// find a connection dead. Nothing is lost when the peer was only quiet.
-const QUIET: Duration = Duration::from_secs(36);
+/// How long a subscription may bring nothing before it is made again: three and a half
+/// slots. A subscriber is told of an aggregate in nearly every slot, and TCP takes many
+/// minutes to find a connection dead.
+///
+/// Not a whole number of slots: aggregates come at the same time in each, and the new
+/// subscription would be missing just when the next one is due.
+const QUIET: Duration = Duration::from_secs(42);
 
 /// `ObjectPieces`: what is said about one object. `pieces` is uncompressed here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -467,7 +470,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn should_give_a_subscription_up_when_it_was_quiet_for_three_slots() {
+    async fn should_give_a_subscription_up_when_it_was_quiet_for_three_and_a_half_slots() {
         let message = ObjectPieces {
             object_id: vec![1],
             metadata: None,

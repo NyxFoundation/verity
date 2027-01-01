@@ -5,14 +5,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionId, SwarmEvent};
 use libp2p::{Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, noise, tcp, yamux};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use verity_p2p::beacon::{
-    BeaconConfig, BeaconEvent, BeaconHandle, GossipKind, MetaData, ObjectPieces,
+    BeaconConfig, BeaconEvent, BeaconHandle, GossipKind, GossipTopic, MetaData, ObjectPieces,
 };
 use verity_p2p::identity;
 
@@ -306,7 +306,7 @@ async fn should_ask_a_peer_that_refuses_less_and_less_often() {
 /// A peer that keeps the stream and says nothing on it may be gone, on a connection that
 /// did not close.
 #[tokio::test]
-async fn should_subscribe_again_after_three_slots_without_a_message() {
+async fn should_subscribe_again_after_three_and_a_half_slots_without_a_message() {
     let node = node(TCP).await;
     let mut peer = raw_peer();
     let mut incoming = peer
@@ -322,9 +322,54 @@ async fn should_subscribe_again_after_three_slots_without_a_message() {
     });
     let _first = incoming.next().await.expect("a subscription");
     let quiet = tokio::time::Instant::now();
-    let again = timeout(Duration::from_secs(45), incoming.next()).await;
+    let again = timeout(Duration::from_secs(51), incoming.next()).await;
     assert!(matches!(again, Ok(Some(_))), "not subscribed again");
-    assert!(quiet.elapsed() > Duration::from_secs(35), "too early");
+    assert!(quiet.elapsed() > Duration::from_secs(41), "too early");
+}
+
+/// The other way round there is nothing to hear: a subscriber says which topic it wants
+/// and need not say more. Its stream stays, however long that is.
+#[tokio::test]
+async fn should_go_on_serving_a_subscriber_that_says_nothing() {
+    let node = node(TCP).await;
+    let mut peer = raw_peer();
+    let id = *peer.local_peer_id();
+    let mut control = peer.behaviour().new_control();
+    connect(&mut peer, &node).await;
+    tokio::spawn(async move {
+        loop {
+            peer.select_next_some().await;
+        }
+    });
+    let mut stream = control
+        .open_stream(node.id(), WAGGLE)
+        .await
+        .expect("a stream");
+    // `TopicSubscription`, field 1, behind its length. Both lengths fit in one byte.
+    let topic = GossipTopic::new(KIND, [1; 4]).to_string();
+    let length = u8::try_from(topic.len()).expect("a short topic");
+    let mut frame = vec![length + 2, 0x0a, length];
+    frame.extend(topic.into_bytes());
+    stream.write_all(&frame).await.expect("an open stream");
+    stream.flush().await.expect("an open stream");
+    node.sees("not subscribed", |seen| seen.subscribers.contains(&id))
+        .await;
+
+    sleep(Duration::from_secs(45)).await;
+    let subscribed = node.seen.lock().expect("a lock").subscribers.contains(&id);
+    assert!(subscribed, "the subscription was ended");
+    let message = ObjectPieces {
+        object_id: vec![7],
+        metadata: None,
+        pieces: None,
+    };
+    let sent = node.handle.waggle(KIND, id, message);
+    sent.await.expect("queued");
+    // `ObjectPieces`, field 2, behind its length.
+    let mut heard = [0; 4];
+    let read = timeout(Duration::from_secs(5), stream.read_exact(&mut heard)).await;
+    assert!(matches!(read, Ok(Ok(()))), "nothing arrives");
+    assert_eq!(heard, [3, 0x12, 1, 7]);
 }
 
 /// Opening a stream to a peer that is gone would dial it.
