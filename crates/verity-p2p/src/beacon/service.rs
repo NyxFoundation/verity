@@ -44,7 +44,7 @@ use crate::config::MAX_PAYLOAD_SIZE;
 use crate::error::{BuildError, CommandError, PublishError, RequestError};
 use crate::service::{
     ConnectFailure, Direction, DisconnectReason, NetworkCounters, NetworkEvents, NetworkTask,
-    event_channels,
+    event_channels, log_another_connection, log_connection_lost,
 };
 use crate::wire::snappy::{compress_block, decompress_block};
 
@@ -571,7 +571,8 @@ impl Service {
         for kind in &topics {
             if moved || !self.topics.contains(kind) {
                 let topic = GossipTopic::new(*kind, fork_digest);
-                // Refused only by a subscription filter, and none is set.
+                // Refused only by the topic filter, which allows every topic of this network
+                // (`gossip::limits`).
                 let _ = gossipsub.subscribe(&IdentTopic::new(topic.to_string()));
             }
         }
@@ -665,13 +666,25 @@ impl Service {
                 cause,
                 ..
             } => {
-                self.waggle.close(&peer_id);
+                self.waggle.disconnected(&peer_id);
                 self.emit_control(BeaconEvent::PeerDisconnected {
                     peer: peer_id,
                     direction: Direction::of(&endpoint),
                     reason: DisconnectReason::of(cause.as_ref()),
                 });
             }
+            SwarmEvent::ConnectionEstablished {
+                peer_id,
+                connection_id,
+                num_established,
+                ..
+            } => log_another_connection(&peer_id, connection_id, num_established.get()),
+            SwarmEvent::ConnectionClosed {
+                peer_id,
+                connection_id,
+                num_established,
+                ..
+            } => log_connection_lost(&peer_id, connection_id, num_established),
             SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
                 self.emit(BeaconEvent::ConnectionFailed {
                     peer: peer_id,

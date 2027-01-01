@@ -2,7 +2,7 @@
 import pathlib, subprocess, sys, tarfile, io
 root=pathlib.Path(__file__).resolve().parents[2]
 out=pathlib.Path(sys.argv[1]).resolve(); out.mkdir(parents=True,exist_ok=True)
-for name,rev in [('rust','abdf7597eac67712b98f88bcd137b9b5def43d9b'),('asm',subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip())]:
+for name,rev in [('rust','3c0468e662396f311537432fe4c16b2a647f3e1d'),('asm',subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip())]:
     dest=out/name;dest.mkdir()
     (out/f"{name}-revision.txt").write_text(rev+"\n")
     data=subprocess.check_output(['git','archive',rev],cwd=root)

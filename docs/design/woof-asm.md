@@ -1,6 +1,6 @@
 ---
 title: WOOF assembly integration
-last_updated: 2026-12-31
+last_updated: 2027-01-01
 tags:
   - woof
   - assembly
@@ -270,7 +270,17 @@ nothing and close the stream. This exercises the real TCP/Noise/Yamux receive
 path; it does not add a production receive deadline or resource-budget policy.
 The existing workspace workflow also builds, lints, and measures coverage.
 
-The existing two dependency advisories and baseline workspace coverage deficit
-remain accepted exceptions for this unit. Their policies and the 80% threshold
-are unchanged. Producer ancestry is an additional explicit merge dependency,
+The libp2p update in `pq-devnet-5` at `3c0468e6` removes the two previous
+dependency advisories: cargo-deny must pass with no advisory exception. Only the
+baseline workspace coverage deficit remains an accepted exception; the 80%
+threshold is unchanged. Producer ancestry is an additional explicit merge dependency,
 not a replacement for checksum, pinned-byte comparison or native execution.
+
+
+The integration preserves #109's subscription renewal: replace and abort older
+tasks, renew after 42 seconds of silence, double the wait from 500 ms to 32 s
+with a factor in [1, 2), reset after a stream lasts 32 s, and stop on disconnect.
+Fallible assembly subscription encoding happens before spawning the renewing
+task. Accepted subscribers retain unlimited receive patience, while outgoing
+ObjectPieces keep their size checks and explicit encoding-error handling.
+The WOOF workflow runs the upstream TCP/QUIC `waggle_renewal` tests explicitly.

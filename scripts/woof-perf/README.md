@@ -1,14 +1,14 @@
 # WOOF performance experiment
 
 This manual workflow compares the current committed assembly integration against
-the original Rust implementation. It does not run on ordinary pull-request CI.
-The Rust source snapshot is `abdf7597eac67712b98f88bcd137b9b5def43d9b`, before
-any of the five assembly replacements. The assembly snapshot is
+the Rust implementation after the libp2p and Waggle renewal updates. It does not run on ordinary pull-request CI.
+The Rust source snapshot is `3c0468e662396f311537432fe4c16b2a647f3e1d`
+(`pq-devnet-5` after #108/#109), before any of the five assembly replacements. The assembly snapshot is
 the exact checked-out `HEAD`; uncommitted edits are not measured.
 Both use Rust 1.97.1, the default release profile and their committed lockfiles.
-Minor registry dependency updates between the commits remain an end-to-end
-comparison confound; the microbenchmark isolates the old algorithms in the same
-binary and dependency graph. No SSZ dependency is added.
+Both snapshots share the same third-party package versions; assembly adds only
+the workspace FFI crate and its dependency edges. The microbenchmark isolates
+the Rust algorithms (unchanged by #108/#109) in the same binary and dependency graph. No SSZ dependency is added.
 The workflow fails if any warm-delivery size has a descriptive 95% interval
 upper bound above **1.02** for assembly/Rust. Each runner must pass independently;
 CPU models must be checked in the artifacts to establish hardware diversity.
@@ -69,7 +69,11 @@ Start a comparison with
 Direct dispatch succeeded for this feature branch before the file was on develop;
 the earlier claim that a default-branch merge was required was incorrect.
 
-## Reviewed checked-slice results
+## Historical checked-slice results before the libp2p update
+
+These historical values use Rust baseline `abdf7597` and do not establish
+performance against the updated libp2p/Waggle stack. The new comparison must run
+once on all four runners, retaining every result without rerolling failures.
 
 [Run 52918113148](https://github.com/NyxFoundation/verity/actions/runs/52918113148)
 measured `08fcad499f7c6bc71042b263e54ec03030e7137c` directly, with checked chunk

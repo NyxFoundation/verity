@@ -242,6 +242,39 @@ mod tests {
         assert_eq!(address.to_string(), expected);
     }
 
+    /// The peer id is what every peer's configuration names this node by, so a key file must
+    /// give the same one whatever version of the networking stack reads it. Recorded with
+    /// libp2p-identity 0.2.14 on k256 0.13, the versions before libp2p 0.57.
+    #[test]
+    fn should_keep_the_peer_id_of_an_existing_node_key() {
+        let recorded = [
+            (
+                SECRET_HEX,
+                "16Uiu2HAkvi2sxT75Bpq1c7yV2FjnSQJJ432d6jeshbmfdJss1i6f",
+            ),
+            (
+                "0000000000000000000000000000000000000000000000000000000000000001",
+                "16Uiu2HAm3cuhhRL2msUuLF62KRSfneFDx94RsuouyW25Ho42cFMq",
+            ),
+            (
+                "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140",
+                "16Uiu2HAmLrE5CD5dZvDfuKsSYbcxys3kCdhkd7t1TYyQ9iUo8Cc7",
+            ),
+        ];
+        for (secret, peer_id) in recorded {
+            let file = write(secret);
+            let keypair = read_node_key(file.path()).expect("a valid secret");
+            assert_eq!(keypair.public().to_peer_id().to_string(), peer_id);
+        }
+
+        // The README record is signed with the first of these keys.
+        let address = parse_bootnode(README_ENR).expect("the README record parses");
+        assert_eq!(
+            address.to_string(),
+            format!("/ip4/127.0.0.1/udp/9000/quic-v1/p2p/{}", recorded[0].1)
+        );
+    }
+
     #[test]
     fn should_fall_back_to_the_udp_port_when_quic_is_absent() {
         let record = Record::builder()

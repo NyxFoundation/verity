@@ -1,4 +1,4 @@
-// Extracted without algorithm changes from abdf7597 waggle.rs.
+// Extracted from abdf7597 waggle.rs; these codecs are unchanged in 3c0468e6.
 use super::{decode_varint, write_varint};
 use std::io;
 const TOPIC_ID: u64 = 1;
