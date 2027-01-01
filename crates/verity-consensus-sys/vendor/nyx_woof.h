@@ -49,6 +49,15 @@ uint64_t nyx_woof_v1_compute_proof_chunks(nyx_woof_context_v1 *context);
  * Only x[10..12], scratch, and successful output may change.
  */
 uint64_t nyx_woof_v1_decode_topic_subscription(nyx_woof_context_v1 *context);
+
+/* See docs/topic-encoding-x64-contract.md for the complete contract.
+ * x[0] = 1; x[1..9,14..31] = 0; no scratch is used.
+ * x[10..13] = topic address/length, output address/capacity.
+ * Output contains the protobuf body, without the outer stream prefix.
+ * Return = x[10] = status; x[11..12] = encoded length/topic length, else 0,0.
+ * Only x[10..12] and the successful output body may change.
+ */
+uint64_t nyx_woof_v1_encode_topic_subscription(nyx_woof_context_v1 *context);
 #ifdef __cplusplus
 }
 #endif

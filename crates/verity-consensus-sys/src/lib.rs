@@ -1,10 +1,14 @@
-//! Safe views over the descriptor-only WOOF assembly. Cargo never invokes Lean.
+//! Safe boundaries to the proved WOOF assembly. Cargo never invokes Lean.
 
 #[allow(unsafe_code)]
 mod ffi;
 mod subscription;
+mod topic_encoding;
 
 pub use subscription::{TopicSubscriptionError, decode_topic_subscription};
+pub use topic_encoding::{
+    TopicEncodingError, encode_topic_subscription, topic_subscription_encoded_len,
+};
 
 pub const PROOF_CHUNKS: usize = 64;
 pub const MAX_PROOF_BYTES: usize = 1 << 20;

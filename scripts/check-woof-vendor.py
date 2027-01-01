@@ -16,6 +16,8 @@ PATHS = {
         "asm/x86-64/generated/nyx_woof_v1_compute_proof_chunks.s",
     "nyx_woof_v1_decode_topic_subscription.s":
         "asm/x86-64/generated/nyx_woof_v1_decode_topic_subscription.s",
+    "nyx_woof_v1_encode_topic_subscription.s":
+        "asm/x86-64/generated/nyx_woof_v1_encode_topic_subscription.s",
     "nyx_woof.h": "include/nyx_woof.h",
 }
 

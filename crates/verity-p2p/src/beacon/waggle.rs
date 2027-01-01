@@ -101,6 +101,7 @@ pub struct ObjectPieces {
     pub pieces: Option<Vec<u8>>,
 }
 
+#[cfg(test)]
 const TOPIC_ID: u64 = 1;
 const OBJECT_ID: u64 = 2;
 const PIECES_METADATA: u64 = 3;
@@ -134,10 +135,19 @@ fn fields(mut bytes: &[u8]) -> io::Result<Vec<(u64, &[u8])>> {
 }
 
 /// `TopicSubscription`.
-fn encode_subscription(topic: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    put(&mut out, TOPIC_ID, topic);
-    out
+fn encode_subscription(topic: &[u8]) -> io::Result<Vec<u8>> {
+    let size = verity_consensus_sys::topic_subscription_encoded_len(topic.len())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let framing = (usize::BITS - size.leading_zeros()).max(1).div_ceil(7) as usize;
+    // Verity's subscription budget includes framing and is checked before
+    // allocation. It is an operational policy, not a Waggle topic-size rule.
+    if size + framing > MAX_MESSAGE_LENGTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "waggle subscription too long",
+        ));
+    }
+    verity_consensus_sys::encode_topic_subscription(topic).map_err(io::Error::other)
 }
 
 fn decode_subscription(bytes: &[u8]) -> io::Result<&[u8]> {
@@ -343,10 +353,16 @@ impl Waggle {
     /// [`Waggle::disconnected`]. What was subscribed there before is replaced.
     pub(super) fn open(&mut self, peer: PeerId) {
         self.close(&peer);
-        let tasks = self.kinds.iter().map(|kind| {
-            let subscription = encode_subscription(&self.topic(*kind));
+        let tasks = self.kinds.iter().filter_map(|kind| {
+            let subscription = match encode_subscription(&self.topic(*kind)) {
+                Ok(subscription) => subscription,
+                Err(error) => {
+                    tracing::warn!(%peer, %error, "failed to encode waggle subscription");
+                    return None;
+                }
+            };
             let (control, events) = (self.control.clone(), self.events.clone());
-            tokio::spawn(subscribe(control, peer, *kind, subscription, events)).abort_handle()
+            Some(tokio::spawn(subscribe(control, peer, *kind, subscription, events)).abort_handle())
         });
         let tasks = tasks.collect();
         self.opened.insert(peer, tasks);
@@ -540,7 +556,7 @@ mod tests {
     #[test]
     fn should_encode_the_two_messages_as_the_schema_numbers_their_fields() {
         // message TopicSubscription { required bytes topicID = 1; }
-        assert_eq!(encode_subscription(b"ab"), [0x0a, 2, b'a', b'b']);
+        assert_eq!(encode_subscription(b"ab").unwrap(), [0x0a, 2, b'a', b'b']);
         // message ObjectPieces { bytes objectID = 2; piecesMetadata = 3; pieces = 4; }
         let message = ObjectPieces {
             object_id: vec![7],
@@ -561,7 +577,7 @@ mod tests {
         assert!(encoded.len() < 4000);
         assert_eq!(ObjectPieces::decode(&encoded).unwrap(), message);
         assert_eq!(
-            decode_subscription(&encode_subscription(b"/eth2/x")).unwrap(),
+            decode_subscription(&encode_subscription(b"/eth2/x").unwrap()).unwrap(),
             b"/eth2/x"
         );
     }

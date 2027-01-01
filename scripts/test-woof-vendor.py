@@ -59,7 +59,7 @@ class ProvenanceTests(unittest.TestCase):
                 patch.object(VENDOR.urllib.request, "urlopen", side_effect=response) as fetch:
             VENDOR.main()
             ancestry.assert_not_called()
-            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(fetch.call_count, 4)
 
     def test_should_check_ancestry_separately_from_artifact_downloads(self):
         with patch.object(sys, "argv", ["check-woof-vendor.py", "--ancestry"]), \
