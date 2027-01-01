@@ -175,7 +175,12 @@ extending this. Facts that break interop silently when wrong:
   revealed it and drops a peer after a few empty answers; Lighthouse scores a short
   column answer down and disconnects at the third. Do not answer `ResourceUnavailable`
   instead: Lighthouse accepts it, Nimbus drops the peer at once.
-- **A proposer publishes its columns and envelope before verifying its own columns.**
+- **A proposer reveals its payload two seconds after its block, the envelope ahead of the
+  columns** (`verity_node::beacon::duties::reveal`; less behind a late block). Do not take
+  the wait out: Lighthouse passes on no envelope that it has before the block is imported,
+  and Prysm and Lodestar hold one with blobs for up to four seconds. It is a task of its
+  own, so that the slot's votes are on time.
+- **A proposer publishes its envelope and columns before verifying its own columns.**
   Verifying first cost 2.7 s for 21 blobs and the payload missed the PTC deadline.
 - **A blob devnet needs `supernode: true` on every Lighthouse participant.** With one
   supernode the Lighthouse nodes ban each other (`NotEnoughResponsesReturned`) and

@@ -1,6 +1,6 @@
 ---
 title: Gloas Interop
-last_updated: 2026-12-31
+last_updated: 2027-01-02
 tags:
   - gloas
   - networking
@@ -162,7 +162,7 @@ the gossip it validated, and finds its peers by discovery.*
 
     | When in the slot | Duty |
     |---|---|
-    | start | announce proposer preferences (once an epoch, decision 17); propose: `forkchoiceUpdated` with payload attributes, `engine_getPayloadV6`, a self-build bid or a builder's, the block filled from the pool, then the payload's data columns and its envelope |
+    | start | announce proposer preferences (once an epoch, decision 17); propose: `forkchoiceUpdated` with payload attributes, `engine_getPayloadV6`, a self-build bid or a builder's, the block filled from the pool, and two seconds later the payload's envelope and its data columns (decision 22) |
     | 25 % | attest to the head (`SingleAttestation` on its subnet); sign the head root as a sync-committee member |
     | 50 % | as a selected aggregator, broadcast the committee's aggregate or the sync subcommittee's contribution (decision 15) |
     | 75 % | as a PTC member, say whether the slot's payload arrived in time and its data is here |
@@ -280,7 +280,7 @@ the gossip it validated, and finds its peers by discovery.*
     - **Out**: both column protocols are served from what is held. A proposer that
       self-builds extends the engine's blobs into cells (`compute_cells`; the proofs come
       from `engine_getPayloadV6`'s bundle), publishes all 128 sidecars and keeps its own.
-      The sidecars and the envelope are published *before* the node verifies its own
+      The envelope and the sidecars are published *before* the node verifies its own
       columns — the one place it publishes what it has not yet checked. The check takes
       seconds for a full block and the payload is due at the PTC's deadline; an engine
       whose proofs do not match its own blobs is found by every other node as well, and
@@ -376,6 +376,66 @@ the gossip it validated, and finds its peers by discovery.*
       range from it — 63 of those slots below the first node's finalized block, held
       nowhere but its database. That devnet carried no blobs: columns are written and
       served by the same path but only the storage tests have exercised it.
+22. **A payload waits for its block to get around** (2027-01-02, #126). The proposer
+    published the envelope some 15 ms after the block. What a client does with an envelope
+    whose block it has not imported differs, and the specification lets it: the gossip rule
+    is IGNORE, and the client may queue it.
+    - **Lighthouse does not pass it on.** It tells gossipsub to ignore the message and then
+      queues it. Gossipsub drops an ignored message, so the accept after the block's import
+      has nothing left to forward (`gossip_methods.rs`, the same in `orb-devnet-1`,
+      `orb-devnet-2` and the release; sigp/lighthouse#10906 is open for it). Its own peers
+      hear the payload from someone else, or ask for it.
+    - **Prysm, Lodestar and Silver do**, once they have the block. With blobs, Prysm and
+      Lodestar took 0.3 to 4.2 s for it.
+
+    Measured at a follower that knows that client alone, with the envelope sent at varied
+    times after the block (2027-01-01, no delay on the links, a Gloas devnet of the
+    `orb-devnet-1` images, and one of `pq-devnet-5` for Silver):
+
+    | Envelope sent after the block | Lighthouse | Prysm | Lodestar | Silver |
+    |---|---|---|---|---|
+    | 0 to 15 ms | 0 of 9 | 9 of 9 | 9 of 9 | 5 of 5 |
+    | 25 to 75 ms | 6 of 10 | 10 of 10 | 10 of 10 | 4 of 4 |
+    | 100 ms and more | 35 of 35 | 35 of 35 | 35 of 35 | 9 of 9 |
+
+    The block's size is what the wait is for. On an Izar devnet of 2,048 validators, whose
+    blocks grow to 1.5 MB, Lighthouse took up to 0.4 s to import one, and an envelope 200 ms
+    behind its block was not passed on. With 50 Mbit/s and 40 ms on the links, such a block
+    was at the second hop after 1.3 s; 500 ms were then too little in 4 of 5 proposals, and
+    1 s and 2 s were enough in all 9.
+
+    So the payload is revealed **two seconds after the block**, or when half the time is gone
+    that the block left until `PAYLOAD_DUE_BPS`, whichever is sooner (`duties/reveal.rs`).
+    Behind a block that comes after that, the next slot's start is what counts. A fixed
+    wait, because gossipsub gives no sign that a peer has imported a message: peers do not
+    send a block back to where they had it from, `IHAVE` goes only to peers outside the
+    mesh, and `IDONTWANT` is sent on receipt.
+    - The envelope goes out **before the data columns**. It counts only if it was seen by
+      `PAYLOAD_DUE_BPS`; the columns have until the PTC votes. Behind twelve blobs' columns
+      it reached the followers 38 to 130 ms after it was sent (medians), ahead of them 5 to 18.
+    - The cells are computed during the wait, and the wait is a task of its own: the
+      attestation of a late proposer is not held up.
+    - Columns that come before the block have the same fate at Lighthouse, by its source;
+      this was not measured. They are sent after the envelope, so the wait covers them.
+
+    **Before and after**, on that Izar devnet without the slow links, with the same code on
+    `orb-devnet-1`: a Verity proposer that knows one Lighthouse node, a second one behind it,
+    and another Verity validator that knows the second alone.
+
+    | | Before | After |
+    |---|---|---|
+    | Payloads heard by gossip behind one Lighthouse node, and behind two | 0 of 16 | 9 of 9 |
+    | PTC votes that the payload was there, of the Verity validator behind Lighthouse | 0 of 49 | 32 of 32 |
+    | The same, of the Lighthouse validators | 265 of 276 | 138 of 138 |
+    | Next block built on the payload | 16 of 16 | 9 of 9 |
+
+    Lighthouse's own nodes mostly had the payload in time even so, by asking for it, and a
+    Verity node asks at 9 s, after the vote. Blocks sent 4.0, 5.0 and 5.5 s into the slot on
+    purpose had their payloads pass both nodes 0.25 to 1 s later, and every PTC vote
+    (100 of 100 in 5 slots) for them. Between two Silver nodes (`pq-devnet-5`), where this
+    machine's blocks came 3.4 to 5.9 s into the slot, all 21 payloads were heard, voted
+    there (85 of 85) and built on.
+
 ## What the wire needs that is easy to get wrong
 
 - **Fork digest** (Fulu, EIP-7892): `compute_fork_data_root(version, genesis_validators_root)`
