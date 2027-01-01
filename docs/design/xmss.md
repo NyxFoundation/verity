@@ -488,6 +488,11 @@ Verity follower without keys or engine, peered with both.
   came by gossip six times of six, against one of six: the other node had it 6.5 to 30 s into
   the slot, by sync, and attested to the block before once. Neither had a message twice, and
   neither lost a peer.
+- **A missed payload, by root and not** (2027-01-01, in two of those runs, with the payload of
+  every third slot dropped on purpose). Asked for by root the node held it again 9 s into the
+  slot, 13.8 s at the longest, and 11 of its 13 blocks right after one built on it and stayed.
+  Left to the next block and the range sync it took 19 s in the median and 97 s at the
+  longest, and none of nine did.
 - **For six and a half hours on a network set up the same way** (2027-01-01, before that
   fix, slots 6 to 1,947, both changes in it). No connection was lost, and every epoch was
   finalized in turn. 618 of 624 blocks Verity proposed were canonical: all 543 from epoch 7

@@ -1,6 +1,6 @@
-//! What a peer sees of this node around a change of fork digest, over real connections: the
-//! peer task and its conversations as they run, a peer that is a bare network task, and a
-//! chain that judges linkage alone (`chain::scripted`).
+//! What a peer sees of this node around a change of fork digest and when a payload is
+//! missed, over real connections: the peer task and its conversations as they run, a peer
+//! that is a bare network task, and a chain that judges linkage alone (`chain::scripted`).
 
 use libssz::SszEncode;
 use tokio::sync::mpsc;
@@ -13,6 +13,8 @@ use super::*;
 const SLOT_MS: u64 = 1000;
 /// The first slot of the epoch the digest changes at.
 const CHANGE: Slot = Slot(32);
+/// A slot away from it.
+const ELSEWHERE: Slot = Slot(10);
 /// Generous: a local connection is fast, but CI machines are not.
 const STAGE: Duration = Duration::from_secs(20);
 const GENESIS_ROOT: Bytes32 = [7; 32];
@@ -389,4 +391,35 @@ async fn should_name_the_new_digest_from_the_first_moment_of_the_change() {
     assert_eq!(scene.say_status(digest(0)).await, digest(0));
     scene.at(CHANGE, 5).await;
     assert_eq!(scene.say_status(digest(1)).await, digest(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn should_fetch_a_missed_payload_before_the_next_slot() {
+    let anchor = block(9, [0; 32], 0xa0, 0);
+    let first = block(ELSEWHERE.0, root(&anchor), 0xa1, 0xa0);
+    let mut scene = Scene::before(ELSEWHERE, anchor, vec![envelope(root(&first), 0xa1)]).await;
+    scene.at(ELSEWHERE, 50).await;
+    scene.gossip_block(&first).await;
+    assert_eq!(scene.take().await, Taken::Block(root(&first)));
+    assert_eq!(scene.take().await, Taken::Payload(root(&first)));
+    assert_eq!(scene.clock.position().0, ELSEWHERE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn should_fetch_the_payload_a_block_builds_on_and_then_take_the_block() {
+    let anchor = block(9, [0; 32], 0xa0, 0);
+    let first = block(ELSEWHERE.0, root(&anchor), 0xa1, 0xa0);
+    let second = block(ELSEWHERE.0 + 1, root(&first), 0xa2, 0xa1);
+    let mut scene = Scene::before(ELSEWHERE, anchor, vec![envelope(root(&first), 0xa1)]).await;
+    // Both in the first slot, before the payload is overdue.
+    scene.at(ELSEWHERE, 20).await;
+    scene.gossip_block(&first).await;
+    assert_eq!(scene.take().await, Taken::Block(root(&first)));
+    scene.gossip_block(&second).await;
+    assert_eq!(scene.take().await, Taken::Payload(root(&first)));
+    assert_eq!(scene.take().await, Taken::Block(root(&second)));
+    assert!(
+        matches!(scene.asked.try_recv(), Ok(Request::EnvelopesByRoot(_))),
+        "by root, and no range sync first"
+    );
 }
