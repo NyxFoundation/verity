@@ -346,3 +346,30 @@ fn should_disseminate_an_aggregate_on_the_topic_of_its_slots_digest_when_that_ch
     assert!(!knows(&tracker, Slot(95)));
     assert!(knows(&tracker, Slot(96)));
 }
+
+#[test]
+fn should_ask_for_a_heard_aggregate_on_the_topic_of_its_slots_digest() {
+    let (_, id, _, _) = aggregate_of(Slot(40), 6400);
+    let (before, after) = ([1; 4], [2; 4]);
+    let mut tracker = Tracker {
+        digests: ForkDigests::of([(0, before), (1, after)]),
+        ..Tracker::default()
+    };
+    let (former, next) = (peer(), peer());
+    tracker.subscription(before, former, true);
+    tracker.subscription(after, next, true);
+    assert!(tracker.track(&id, id.slot));
+    // Both announce it; only the one on the topic of slot 40 is asked.
+    let all = ProofChunkMetadata {
+        have: ALL,
+        request: 0,
+    };
+    let now = Instant::now();
+    let asked: Vec<PeerId> = [former, next]
+        .into_iter()
+        .flat_map(|peer| tracker.on_message(peer, &id, Some(all), None, None, now).0)
+        .filter(|(_, message, _)| decode(message).0.request != 0)
+        .map(|(to, ..)| to)
+        .collect();
+    assert_eq!(asked, [next]);
+}

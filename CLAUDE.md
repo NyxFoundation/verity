@@ -302,8 +302,12 @@ is `docs/design/heze.md`. Facts that are easy to get wrong:
   the root of the *Gloas* `ExecutionRequests`.
 - **A response chunk is typed by its own slot's fork digest** (`ForkDigests`), not the
   node's current one. **Gossip topics, `MetaData` and the ENR move at the fork** (since
-  2026-12-22: the peer task's `rejoin`, every second against the clock). Unit-tested
-  only — no node has yet been run across a live fork with it.
+  2026-12-22: the peer task's `rejoin`, at every slot's start). **Around the change the node
+  is on both digests' gossip topics** (an epoch ahead, two epochs after: `Wire`), publishes
+  on the topic of the message's own slot, and takes a `Status` that names the digest of two
+  slots earlier or later. Do not compare a peer's digest with the one in force alone: that
+  sent good peers away (#120). Run across `BLOB_SCHEDULE` changes beside Silver, not
+  across a live fork.
 - **Run the vectors for both forks**: `VERITY_CONSENSUS_SPEC_FORK=heze` selects the Heze
   ones, unset is Gloas. Same release, same pin, same harnesses, not in CI.
 - **The devnet generation for this revision is `hegota-devnet-1`** (Heze with the

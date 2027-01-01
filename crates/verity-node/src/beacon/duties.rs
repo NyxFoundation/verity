@@ -43,7 +43,7 @@ use verity_chain::beacon::validator::{
 };
 use verity_chain::beacon::woof;
 use verity_crypto::kzg::Kzg;
-use verity_p2p::beacon::{BeaconHandle, GossipKind};
+use verity_p2p::beacon::{BeaconHandle, GossipKind, GossipTopic};
 use verity_types::beacon::{
     AggregateAndProof, Attestation, AttestationProof, ContributionAndProof, DataColumnSidecar,
     Epoch, ExecutionAddress, KzgProof, NUMBER_OF_COLUMNS, PayloadAttestationMessage,
@@ -54,7 +54,7 @@ use verity_types::beacon::{
 use verity_types::{Bytes32, Slot, ValidatorIndex};
 
 use super::chain::{BlstVerifier, ChainHandle, Clock, Gossip, Validators};
-use super::config::epoch_of;
+use super::config::{ForkDigests, epoch_of};
 use super::engine::EngineClient;
 use super::signer::Signer;
 use super::woof::WoofHandle;
@@ -103,6 +103,8 @@ pub struct Duties {
     pub network: BeaconHandle,
     /// Where this node's aggregates are broadcast from PQ on.
     pub woof: WoofHandle,
+    /// Every digest of the network: a message's topic is of its own slot's.
+    pub fork_digests: ForkDigests,
     /// The engine payloads are built by.
     pub engine: EngineClient,
     /// The keys, behind their slashing protection.
@@ -376,8 +378,10 @@ impl Duties {
             && self.syncing.try_lock().is_ok()
     }
 
+    /// Publishes a message of `slot` on the topic of the digest in force then.
     async fn publish(&self, kind: GossipKind, what: &'static str, slot: Slot, payload: Vec<u8>) {
-        if let Err(error) = self.network.publish(kind, payload).await {
+        let topic = GossipTopic::new(kind, self.fork_digests.at(slot));
+        if let Err(error) = self.network.publish(topic, payload).await {
             tracing::warn!(slot = slot.0, %error, "{what} not published");
         }
     }
@@ -414,10 +418,12 @@ impl Duties {
             // bid for the slot be measured against them.
             match self.chain.submit(Gossip::Preferences(signed)).await {
                 Ok(()) => {
+                    // On the topic of now, whatever the fork of the slot proposed: nobody
+                    // has to be on the next one's yet.
                     self.publish(
                         GossipKind::ProposerPreferences,
                         "proposer preferences",
-                        proposal_slot,
+                        slot,
                         payload,
                     )
                     .await;
@@ -632,7 +638,8 @@ impl Duties {
         for sidecar in das::sidecars(block_root, slot, &cells, &proofs) {
             // A subnet none of this node's peers is on has nobody to publish to.
             let kind = GossipKind::DataColumnSidecar(sidecar.index as u8);
-            if self.network.publish(kind, sidecar.to_ssz()).await.is_ok() {
+            let topic = GossipTopic::new(kind, self.fork_digests.at(slot));
+            if self.network.publish(topic, sidecar.to_ssz()).await.is_ok() {
                 published += 1;
             }
             if self.chain.custody().contains(&sidecar.index) {

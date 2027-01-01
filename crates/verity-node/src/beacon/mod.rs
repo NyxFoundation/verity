@@ -49,6 +49,7 @@ pub mod engine;
 pub mod enr;
 pub mod range;
 pub mod signer;
+pub mod wire;
 pub mod woof;
 
 use std::collections::{HashMap, HashSet};
@@ -69,13 +70,14 @@ use verity_crypto::kzg::Kzg;
 use verity_db::{BeaconRepository, ColumnFamily, RocksBackend};
 use verity_p2p::beacon::{
     BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, Chunk, GOODBYE_CLIENT_SHUTDOWN,
-    GOODBYE_IRRELEVANT_NETWORK, GossipKind, GossipTopic, MAX_REQUEST_BLOCKS, MessageId, MetaData,
-    Request, Response, Status, StatusChannel, VERDICT_WINDOW,
+    GOODBYE_IRRELEVANT_NETWORK, GossipKind, GossipTopic, MAX_REQUEST_BLOCKS, MessageId, Request,
+    Response, Status, StatusChannel, VERDICT_WINDOW,
 };
 use verity_p2p::gossip::limits::MAX_PUBLISH_MESSAGES;
 use verity_p2p::multiaddr::Protocol;
 use verity_p2p::{Multiaddr, PeerId, identity::Keypair};
-use verity_types::beacon::{Epoch, ExecutionAddress, ForkDigest, SignedBeaconBlock};
+use verity_types::beacon::preset::SLOTS_PER_EPOCH;
+use verity_types::beacon::{ExecutionAddress, ForkDigest, SignedBeaconBlock};
 use verity_types::{Bytes32, Slot};
 
 pub use anchor::{Anchor, fetch_anchor};
@@ -87,6 +89,7 @@ use discovery::Discovery;
 use duties::Duties;
 use engine::EngineClient;
 use signer::Signer;
+use wire::{Joined, Wire};
 use woof::WoofHandle;
 
 use crate::error::{ConfigError, NodeError};
@@ -95,8 +98,8 @@ use config::{ForkDigests, epoch_of};
 
 /// How often every connected peer is pinged.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
-/// The sequence number of this node's `MetaData`, which never changes while it runs. A
-/// `Ping` carries it: Prysm refuses one that names a number below the `MetaData` it holds.
+/// The sequence number of this node's `MetaData` at the start. A `Ping` carries the present
+/// one: Prysm refuses one that names a number below the `MetaData` it holds.
 const METADATA_SEQ: u64 = 1;
 
 /// How many times one sync asks the peer where its head is now and goes on to it. A peer
@@ -155,8 +158,16 @@ const EVENT_BUFFER: usize = chain::QUEUE + MAX_PUBLISH_MESSAGES;
 /// forwarded it is asked for them: they are published alongside it.
 const COLUMN_GRACE: Duration = Duration::from_millis(500);
 
+/// How many slots from a change of fork digest a peer may still be on, or already be on, the
+/// digest of the other side: clocks differ, and a `Status` takes its time.
+const DIGEST_LEEWAY: u64 = 2;
+
 /// A gossip message that is not the SSZ its topic promises.
 const UNDECODABLE: Invalid = Invalid("not the SSZ its topic promises");
+/// A block or a payload on the topic of another digest than its slot's. A peer that decodes
+/// by the topic's fork finds it invalid, so it is not passed on; nor is it taken, because the
+/// copy on its own topic would then be a duplicate and not be passed on either.
+const OTHER_TOPIC: Invalid = Invalid("on the topic of another fork digest than its slot's");
 /// A gossip block imported only after a range sync fetched what it builds on: valid, and
 /// too old by then to be worth passing on.
 const LATE: Invalid = Invalid("imported after a sync, too late to pass on");
@@ -464,7 +475,6 @@ impl BeaconNode {
                     record_key,
                     port,
                     &config.bootnodes,
-                    fork_digest,
                     update_key,
                 )
                 .await
@@ -504,9 +514,9 @@ impl BeaconNode {
         let task = PeerTask {
             handle: handle.clone(),
             events,
-            fork_digest,
             fork_digests: config.spec.fork_digests(anchor.genesis_validators_root),
-            clock: Clock::new(anchor.genesis_time, config.spec.clone()),
+            clock: Arc::new(Clock::new(anchor.genesis_time, config.spec.clone())),
+            checked: current_slot,
             wire,
             record: fields,
             joined,
@@ -528,6 +538,7 @@ impl BeaconNode {
                     chain: chain.clone(),
                     network: handle.clone(),
                     woof,
+                    fork_digests: config.spec.fork_digests(anchor.genesis_validators_root),
                     engine,
                     signer,
                     fee_recipient: validator.fee_recipient,
@@ -575,7 +586,7 @@ impl BeaconNode {
         self.chain.watch()
     }
 
-    /// The fork digest the node is on.
+    /// The fork digest the node started on.
     #[must_use]
     pub const fn fork_digest(&self) -> ForkDigest {
         self.fork_digest
@@ -627,159 +638,14 @@ impl BeaconNode {
     }
 }
 
-/// How often the fork and the subnets the node is on are checked against the clock: well
-/// inside a slot, so that a fork's first slot is heard.
-const REJOIN_INTERVAL: Duration = Duration::from_secs(1);
-
-/// How many epochs before a change of digest the Waggle topics of the next are joined.
-const JOIN_AHEAD: Epoch = 1;
-/// How many epochs after it those of the former are left.
-const STAY_AFTER: Epoch = 2;
-
-/// What decides the fork and the subnets a node is on at an epoch.
-struct Wire {
-    spec: NetworkSpec,
-    genesis_validators_root: Bytes32,
-    /// The record's identifier: the long-lived attestation subnets follow from it.
-    node_id: Bytes32,
-    /// Whether the node performs duties. An attester's committee and its subnet change
-    /// with every slot and an aggregator must hear its own, so a validating node joins
-    /// every attestation subnet — and before PQ every sync-committee one — where the
-    /// specification has it join each for the length of a duty.
-    validating: bool,
-    custody: Vec<u64>,
-    custody_group_count: u64,
-}
-
-/// The fork and the channels a node is on.
-struct Joined {
-    fork_digest: ForkDigest,
-    topics: Vec<GossipKind>,
-    /// The topics joined over Waggle instead, those of a digest to come or gone included.
-    waggle: Vec<GossipTopic>,
-    metadata: MetaData,
-}
-
-impl Wire {
-    /// What the node is on at `epoch`, its `MetaData` numbered `seq_number`.
-    fn at(&self, epoch: Epoch, seq_number: u64) -> Joined {
-        // [Modified in PQ:EIP8390:EIP8530] Sixteen attestation subnets and no sync
-        // committee, on the wire as in the state.
-        let pq = self.spec.is_pq(epoch);
-        let attestation_subnets: Vec<u8> = if self.validating {
-            let count = if pq {
-                verity_chain::beacon::validator::ATTESTATION_SUBNET_COUNT_PQ as u8
-            } else {
-                verity_p2p::beacon::topic::ATTESTATION_SUBNET_COUNT
-            };
-            (0..count).collect()
-        } else {
-            verity_chain::beacon::validator::subscribed_subnets(&self.node_id, epoch, pq)
-        };
-        let sync_subnets = if self.validating && !pq {
-            verity_p2p::beacon::topic::SYNC_COMMITTEE_SUBNET_COUNT
-        } else {
-            0
-        };
-
-        let mut topics = GossipKind::ALL.to_vec();
-        // [Modified in PQ:EIP8529] Aggregates are on a Waggle topic of the same name, and
-        // the gossipsub one is neither joined nor published on.
-        if pq {
-            topics.retain(|kind| {
-                !matches!(
-                    kind,
-                    GossipKind::SyncContribution | GossipKind::AggregateAndProof
-                )
-            });
-        }
-        topics.extend(
-            attestation_subnets
-                .iter()
-                .copied()
-                .map(GossipKind::Attestation),
-        );
-        topics.extend((0..sync_subnets).map(GossipKind::SyncCommittee));
-        topics.extend(
-            self.custody
-                .iter()
-                .map(|column| GossipKind::DataColumnSidecar(*column as u8)),
-        );
-
-        let mut metadata = MetaData {
-            seq_number,
-            custody_group_count: self.custody_group_count,
-            ..MetaData::default()
-        };
-        for subnet in attestation_subnets {
-            let _ = metadata.attnets.set(usize::from(subnet), true);
-        }
-        for subnet in 0..usize::from(sync_subnets) {
-            let _ = metadata.syncnets.set(subnet, true);
-        }
-        Joined {
-            fork_digest: self.spec.fork_digest(self.genesis_validators_root, epoch),
-            topics,
-            waggle: self.waggle_topics(epoch),
-            metadata,
-        }
-    }
-
-    /// The Waggle topics to be on at `epoch`: that of the digest in force, the next one's
-    /// from [`JOIN_AHEAD`] before it is, and a former one's for [`STAY_AFTER`] after it was
-    /// (`specs/altair/p2p-interface.md`, "Transitioning the gossip", which EIP-8529 refers
-    /// to). Oldest first.
-    fn waggle_topics(&self, epoch: Epoch) -> Vec<GossipTopic> {
-        let mut topics = Vec::new();
-        for epoch in epoch.saturating_sub(STAY_AFTER)..=epoch.saturating_add(JOIN_AHEAD) {
-            let digest = self.spec.fork_digest(self.genesis_validators_root, epoch);
-            let topic = GossipTopic::new(GossipKind::AggregateAndProof, digest);
-            if self.spec.is_pq(epoch) && !topics.contains(&topic) {
-                topics.push(topic);
-            }
-        }
-        topics
-    }
-
-    /// `fields` as a record made at `epoch` on `joined` has them: the fork, the next
-    /// one, and the subnets. Addresses and ports are kept.
-    fn record_fields(
-        &self,
-        joined: &Joined,
-        epoch: Epoch,
-        fields: enr::RecordFields,
-    ) -> enr::RecordFields {
-        let mut attnets = [0u8; 8];
-        let mut syncnets = 0u8;
-        for kind in &joined.topics {
-            match kind {
-                GossipKind::Attestation(subnet) => {
-                    attnets[usize::from(subnet / 8)] |= 1 << (subnet % 8)
-                }
-                GossipKind::SyncCommittee(subnet) => syncnets |= 1 << subnet,
-                _ => {}
-            }
-        }
-        enr::RecordFields {
-            epoch,
-            fork_digest: joined.fork_digest,
-            next_fork_digest: self
-                .spec
-                .next_fork_digest(self.genesis_validators_root, epoch),
-            attnets,
-            syncnets: (!self.spec.is_pq(epoch)).then_some(syncnets),
-            ..fields
-        }
-    }
-}
-
 /// The task that owns the peer table.
 struct PeerTask {
     handle: BeaconHandle,
     events: BeaconEvents,
-    fork_digest: ForkDigest,
     fork_digests: ForkDigests,
-    clock: Clock,
+    clock: Arc<Clock>,
+    /// The last slot the fork and the subnets were checked against.
+    checked: Slot,
     /// What decides the fork and the subnets the node is on at an epoch.
     wire: Wire,
     /// The record's fields as they were last made.
@@ -809,8 +675,6 @@ impl PeerTask {
         ping.tick().await;
         let mut discover = tokio::time::interval(DISCOVERY_INTERVAL);
         discover.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut epoch = tokio::time::interval(REJOIN_INTERVAL);
-        epoch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
@@ -821,7 +685,9 @@ impl PeerTask {
                 },
                 _ = ping.tick() => self.ping_all(),
                 _ = discover.tick() => self.discover(),
-                _ = epoch.tick() => self.rejoin().await,
+                () = tokio::time::sleep(self.clock.until(Slot(self.checked.0 + 1), 0)) => {
+                    self.rejoin().await;
+                }
             }
         }
         self.say_goodbye().await;
@@ -877,12 +743,12 @@ impl PeerTask {
                 tokio::spawn(self.conversation().serve(peer, request, channel));
             }
             BeaconEvent::Gossip {
-                kind,
+                topic,
                 source,
                 id,
                 payload,
             } => {
-                tokio::spawn(self.conversation().on_gossip(kind, source, id, payload));
+                tokio::spawn(self.conversation().on_gossip(topic, source, id, payload));
             }
             // Aggregates are the one thing on Waggle.
             BeaconEvent::Waggle {
@@ -911,7 +777,13 @@ impl PeerTask {
         self.dialed
             .retain(|_, dialed| now.duration_since(*dialed) < REDIAL_AFTER);
         let local = self.handle.local_peer_id();
-        for (peer, address) in discovery.known() {
+        // A record keeps the former digest until its owner signs another and it gets around.
+        let stale = wire::STAY_AFTER * SLOTS_PER_EPOCH as u64;
+        let digests = self.fork_digests.between(
+            Slot(self.checked.0.saturating_sub(stale)),
+            Slot(self.checked.0 + DIGEST_LEEWAY),
+        );
+        for (peer, address) in discovery.known(&digests) {
             if peer == local || self.connected.contains(&peer) || self.dialed.contains_key(&peer) {
                 continue;
             }
@@ -929,21 +801,19 @@ impl PeerTask {
         tokio::spawn(discovery.walk());
     }
 
-    /// Moves the node to the fork and the subnets of the epoch the clock is in, when
-    /// they are not the ones it is on: the topics, `MetaData`, the record, and the digest
-    /// `Status` and discovery go by. A fork changes all of them; the long-lived
-    /// attestation subnets move every 256 epochs.
+    /// Moves the node to the fork and the subnets of the epoch the clock is in, when they
+    /// are not the ones it is on: the topics, `MetaData`, and the record. A fork changes all
+    /// of them; the long-lived attestation subnets move every 256 epochs.
     async fn rejoin(&mut self) {
-        let epoch = epoch_of(self.clock.position().0);
-        let next = self.wire.at(epoch, self.joined.metadata.seq_number);
-        let moved =
-            next.fork_digest != self.joined.fork_digest || next.topics != self.joined.topics;
-        if !moved && next.waggle == self.joined.waggle {
+        self.checked = self.clock.position().0;
+        let epoch = epoch_of(self.checked);
+        let mut next = self.wire.at(epoch, self.joined.metadata.seq_number);
+        if next == self.joined {
             return;
         }
-        // What a peer was told changed with a move, so the number that says so moves too.
-        let seq_number = self.joined.metadata.seq_number + u64::from(moved);
-        let next = self.wire.at(epoch, seq_number);
+        let subnets_moved = next.metadata != self.joined.metadata;
+        // The number says that what a peer was told of this node has changed.
+        next.metadata.seq_number += u64::from(subnets_moved);
         if self
             .handle
             .rejoin(
@@ -957,36 +827,29 @@ impl PeerTask {
         {
             return;
         }
-        tracing::info!(
-            epoch,
-            topics = ?next.waggle.iter().map(GossipTopic::to_string).collect::<Vec<_>>(),
-            "on these waggle topics"
-        );
-        if !moved {
-            self.joined = next;
-            return;
-        }
-        self.record = self.wire.record_fields(&next, epoch, self.record);
-        if let Some(discovery) = &mut self.discovery
-            && let Err(reason) = discovery.rejoin(&self.record, &self.wire.spec)
-        {
-            tracing::warn!(%reason, "the record was not moved to the fork");
+        if subnets_moved || next.fork_digest != self.joined.fork_digest {
+            self.record = self.wire.record_fields(&next, epoch, self.record);
+            if let Some(discovery) = &mut self.discovery
+                && let Err(reason) = discovery.rejoin(&self.record, &self.wire.spec)
+            {
+                tracing::warn!(%reason, "the record was not moved to the fork");
+            }
         }
         tracing::info!(
             epoch,
             fork_digest = %hex::encode(next.fork_digest),
             was = %hex::encode(self.joined.fork_digest),
-            topics = next.topics.len(),
+            gossip_topics = next.topics.len(),
+            waggle_topics = ?next.waggle.iter().map(GossipTopic::to_string).collect::<Vec<_>>(),
             "rejoined the network"
         );
-        self.fork_digest = next.fork_digest;
         self.joined = next;
     }
 
     fn conversation(&self) -> Conversation {
         Conversation {
             handle: self.handle.clone(),
-            fork_digest: self.fork_digest,
+            clock: Arc::clone(&self.clock),
             fork_digests: self.fork_digests.clone(),
             chain: self.chain.clone(),
             counters: Arc::clone(&self.counters),
@@ -1043,9 +906,8 @@ impl PeerTask {
 /// One peer's handshake and what follows it. Owns nothing but handles.
 struct Conversation {
     handle: BeaconHandle,
-    /// The digest of the fork the node is on: its topics, and its `Status`.
-    fork_digest: ForkDigest,
-    /// Every digest of the network: what a response chunk is typed by.
+    clock: Arc<Clock>,
+    /// Every digest of the network: what `Status` names, and a response chunk is typed by.
     fork_digests: ForkDigests,
     chain: ChainHandle,
     counters: Arc<BeaconCounters>,
@@ -1054,9 +916,22 @@ struct Conversation {
 
 impl Conversation {
     /// What this node tells a peer about itself: the head and finalized checkpoint the
-    /// chain task holds, and the first slot it serves.
+    /// chain task holds, and the first slot it serves. The digest is the one the clock says
+    /// is in force.
     fn status(&self) -> Status {
-        self.chain.view().status(self.fork_digest)
+        let now = self.clock.position().0;
+        self.chain.view().status(self.fork_digests.at(now))
+    }
+
+    /// Whether a peer on `fork_digest` is on this network's fork, [`DIGEST_LEEWAY`] allowed.
+    fn is_relevant(&self, fork_digest: ForkDigest) -> bool {
+        let now = self.clock.position().0.0;
+        self.fork_digests
+            .between(
+                Slot(now.saturating_sub(DIGEST_LEEWAY)),
+                Slot(now + DIGEST_LEEWAY),
+            )
+            .contains(&fork_digest)
     }
 
     /// Answers a peer's request for blocks, payload envelopes or data-column sidecars
@@ -1152,9 +1027,10 @@ impl Conversation {
 
     /// One gossip message: decoded, put to the chain task, and — on its verdict — passed
     /// on to this node's peers or dropped here.
-    async fn on_gossip(self, kind: GossipKind, source: PeerId, id: MessageId, payload: Vec<u8>) {
+    async fn on_gossip(self, topic: GossipTopic, source: PeerId, id: MessageId, payload: Vec<u8>) {
+        let kind = topic.kind;
         let received = Instant::now();
-        let result = self.judge(kind, source, &payload).await;
+        let result = self.judge(topic, source, &payload).await;
         if let Err(reason) = result {
             tracing::debug!(?kind, %reason, %source, "gossip not passed on");
         }
@@ -1184,7 +1060,18 @@ impl Conversation {
     }
 
     /// Whether a gossip message may be passed on: the verdict of the handler it is for.
-    async fn judge(&self, kind: GossipKind, source: PeerId, payload: &[u8]) -> Result<(), Invalid> {
+    async fn judge(
+        &self,
+        topic: GossipTopic,
+        source: PeerId,
+        payload: &[u8],
+    ) -> Result<(), Invalid> {
+        let kind = topic.kind;
+        let on_its_topic = |slot: Slot| {
+            (self.fork_digests.at(slot) == topic.fork_digest)
+                .then_some(())
+                .ok_or(OTHER_TOPIC)
+        };
         let vote = |result: Result<(), Invalid>| {
             if result.is_ok() {
                 BeaconCounters::bump(&self.counters.gossip_votes);
@@ -1193,13 +1080,16 @@ impl Conversation {
         };
         match kind {
             GossipKind::BeaconBlock => {
-                let block = self.decode(kind, source, payload)?;
+                let block: SignedBeaconBlock = self.decode(kind, source, payload)?;
                 BeaconCounters::bump(&self.counters.gossip_blocks);
+                on_its_topic(block.message.slot)?;
                 self.on_gossip_block(source, block).await
             }
             GossipKind::ExecutionPayload => {
-                let envelope = self.decode(kind, source, payload)?;
+                let envelope: verity_types::beacon::SignedExecutionPayloadEnvelope =
+                    self.decode(kind, source, payload)?;
                 BeaconCounters::bump(&self.counters.gossip_envelopes);
+                on_its_topic(Slot(envelope.message.payload.slot_number))?;
                 self.on_gossip_envelope(source, envelope).await
             }
             GossipKind::PayloadAttestationMessage => {
@@ -1361,7 +1251,7 @@ impl Conversation {
         let ours = self.status();
         match self.handle.request(peer, Request::Status(ours)).await {
             Ok(Response::Status(theirs)) => {
-                if theirs.fork_digest == self.fork_digest {
+                if self.is_relevant(theirs.fork_digest) {
                     BeaconCounters::bump(&self.counters.statuses_sent);
                 }
                 self.after_status(peer, theirs).await;
@@ -1372,12 +1262,12 @@ impl Conversation {
 
     /// What follows once the peer's status is known, whoever asked first.
     async fn after_status(self, peer: PeerId, theirs: Status) {
-        if theirs.fork_digest != self.fork_digest {
+        if !self.is_relevant(theirs.fork_digest) {
             BeaconCounters::bump(&self.counters.irrelevant_peers);
             tracing::warn!(
                 %peer,
                 theirs = %hex::encode(theirs.fork_digest),
-                ours = %hex::encode(self.fork_digest),
+                ours = %hex::encode(self.status().fork_digest),
                 "peer is on another fork; saying goodbye"
             );
             let _ = self
@@ -1482,120 +1372,4 @@ impl Conversation {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn wire(validating: bool) -> Wire {
-        Wire {
-            spec: NetworkSpec {
-                pq_fork_epoch: 5,
-                pq_fork_version: Some([0xe0, 0, 0, 0x38]),
-                gloas_fork_version: [0x80, 0, 0, 0x38],
-                gloas_fork_epoch: 0,
-                next_fork_version: Some([0x90, 0, 0, 0x38]),
-                next_fork_epoch: 1,
-                blob_schedule: Vec::new(),
-                electra_blob_parameters: verity_types::beacon::BlobParameters {
-                    epoch: 0,
-                    max_blobs_per_block: 9,
-                },
-                slot_duration_ms: 12_000,
-                chain: verity_chain::beacon::ChainConfig::default(),
-            },
-            genesis_validators_root: [7; 32],
-            node_id: [0xb4; 32],
-            validating,
-            custody: vec![3, 9],
-            custody_group_count: 8,
-        }
-    }
-
-    fn attestation_subnets(joined: &Joined) -> usize {
-        joined
-            .topics
-            .iter()
-            .filter(|kind| matches!(kind, GossipKind::Attestation(_)))
-            .count()
-    }
-
-    #[test]
-    fn should_move_to_each_fork_s_digest_and_channels_at_its_epoch() {
-        let wire = wire(true);
-        let (gloas, heze, pq) = (wire.at(0, 1), wire.at(1, 1), wire.at(5, 1));
-        assert_ne!(gloas.fork_digest, heze.fork_digest);
-        assert_ne!(heze.fork_digest, pq.fork_digest);
-        assert_eq!(wire.at(4, 1).fork_digest, heze.fork_digest);
-
-        // A validating node hears every subnet of its fork: 64 and four, then sixteen and
-        // no sync committee at all.
-        assert_eq!(attestation_subnets(&heze), 64);
-        assert!(heze.topics.contains(&GossipKind::SyncCommittee(3)));
-        assert!(heze.topics.contains(&GossipKind::SyncContribution));
-        assert_eq!(attestation_subnets(&pq), 16);
-        assert!(!pq.topics.contains(&GossipKind::SyncCommittee(0)));
-        assert!(!pq.topics.contains(&GossipKind::SyncContribution));
-        assert!(pq.topics.contains(&GossipKind::AttesterSlashing));
-        assert!(pq.topics.contains(&GossipKind::DataColumnSidecar(9)));
-        assert_eq!(pq.metadata.syncnets.count_ones(), 0);
-
-        let fields = enr::RecordFields {
-            address: None,
-            tcp_port: 9000,
-            udp_port: 9000,
-            quic_port: 9001,
-            epoch: 0,
-            fork_digest: [0; 4],
-            next_fork_digest: [0; 4],
-            custody_group_count: 8,
-            attnets: [0; 8],
-            syncnets: None,
-        };
-        let before = wire.record_fields(&heze, 4, fields);
-        assert_eq!(before.syncnets, Some(0x0f));
-        assert_eq!(before.attnets, [0xff; 8]);
-        assert_eq!(before.next_fork_digest, pq.fork_digest);
-        let after = wire.record_fields(&pq, 5, before);
-        assert_eq!(after.syncnets, None);
-        assert_eq!(after.attnets, [0xff, 0xff, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(after.fork_digest, pq.fork_digest);
-    }
-
-    #[test]
-    fn should_be_on_the_next_waggle_topic_an_epoch_ahead_and_on_the_former_two_epochs_more() {
-        let mut wire = wire(true);
-        wire.spec.blob_schedule = vec![verity_types::beacon::BlobParameters {
-            epoch: 20,
-            max_blobs_per_block: 15,
-        }];
-        let topic = |epoch| {
-            let digest = wire.at(epoch, 1).fork_digest;
-            GossipTopic::new(GossipKind::AggregateAndProof, digest)
-        };
-        // Before this fork there is no such topic, and its first one is joined ahead of it.
-        let (pq, blobs) = (topic(5), topic(20));
-        assert_ne!(pq, blobs);
-        for (epoch, expected) in [
-            (3, vec![]),
-            (4, vec![pq]),
-            (5, vec![pq]),
-            (18, vec![pq]),
-            (19, vec![pq, blobs]),
-            (20, vec![pq, blobs]),
-            (21, vec![pq, blobs]),
-            (22, vec![blobs]),
-        ] {
-            assert_eq!(wire.at(epoch, 1).waggle, expected, "epoch {epoch}");
-        }
-    }
-
-    #[test]
-    fn should_keep_a_follower_on_its_long_lived_subnets_only() {
-        let wire = wire(false);
-        let (heze, pq) = (wire.at(1, 1), wire.at(5, 1));
-        assert_eq!(attestation_subnets(&heze), 2);
-        assert_eq!(heze.metadata.attnets.count_ones(), 2);
-        assert!(!heze.topics.contains(&GossipKind::SyncCommittee(0)));
-        assert_eq!(attestation_subnets(&pq), 1);
-        assert_eq!(pq.metadata.attnets.count_ones(), 1);
-    }
-}
+mod peer_tests;

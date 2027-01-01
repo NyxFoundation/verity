@@ -18,7 +18,7 @@ use verity_types::{Slot, ValidatorIndex};
 use super::super::EVENT_BUFFER;
 use super::super::chain::{ChainHandle, Clock, Gossip};
 use super::super::config::{ForkDigests, NetworkSpec};
-use super::WoofHandle;
+use super::{AggregatePiece, ObjectPieces, PeerId, SszEncode, WoofHandle, woof};
 
 const FORK_DIGEST: [u8; 4] = [0x25, 0x4f, 0xa0, 0xbf];
 const STAGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -187,4 +187,34 @@ async fn should_reconstruct_a_pushed_and_a_relayed_aggregate_over_tcp() {
 #[tokio::test]
 async fn should_reconstruct_a_pushed_and_a_relayed_aggregate_over_quic() {
     disseminate(QUIC).await;
+}
+
+#[tokio::test]
+async fn should_ignore_an_aggregate_on_the_topic_of_another_digest_than_its_slots() {
+    let mut node = node(TCP).await;
+    let (header, chunks) = woof::split(&aggregate(7))
+        .expect("within the limit")
+        .expect("a proof");
+    let id = woof::id(&header.message);
+    let message = ObjectPieces {
+        object_id: id.to_ssz(),
+        metadata: None,
+        pieces: Some(
+            AggregatePiece {
+                chunk: chunks[0].clone(),
+                signed_header: vec![header].try_into().expect("one header"),
+            }
+            .to_ssz(),
+        ),
+    };
+    let peer = PeerId::random();
+    node.woof.message([9; 4], peer, message.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(node.accepted.try_recv().is_err(), "nothing is made of it");
+    // The same on the topic of its slot's digest is read.
+    node.woof.message(FORK_DIGEST, peer, message);
+    assert!(matches!(
+        next(&mut node.accepted).await,
+        Gossip::AggregateHeader(_)
+    ));
 }
