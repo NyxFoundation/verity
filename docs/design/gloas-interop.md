@@ -306,7 +306,7 @@ the gossip it validated, and finds its peers by discovery.*
       (decision 16).
     - **Before and after** (2027-01-02, #132 to #134). A relay that knows one node alone,
       and a follower behind it, once for the former build and once for this one, side by
-      side. Blocks had 9 to 15 blobs. Beside Lighthouse on Gloas (`orb-devnet-1` images), and
+      side. Most blocks had 6 to 15 blobs. Beside Lighthouse on Gloas (`orb-devnet-1` images), and
       beside Silver on `pq-devnet-5`, as the two share no fork:
 
       | | Before | After |
