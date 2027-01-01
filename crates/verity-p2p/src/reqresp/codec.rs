@@ -16,10 +16,14 @@
 //! with `INVALID_REQUEST`. An `Err` of the codec would drop the stream without a word.
 
 use std::io;
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+use std::sync::LazyLock;
 
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::request_response;
 use libssz::{SszDecode, SszEncode};
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+use snappy_asm::Clmul;
 
 use crate::config::{
     FrameLimit, MAX_BLOCKS_RESPONSE_SIZE, MAX_ERROR_MESSAGE_SIZE, MAX_PAYLOAD_SIZE,
@@ -145,6 +149,44 @@ where
 ///
 /// A payload of length 0 is not read here: [`Lookahead::read_payload`] is the way in.
 pub(crate) async fn read_chunk_payload_with_total<T>(
+    io: &mut T,
+    max_chunk: usize,
+    remaining_total: usize,
+    frames: FrameLimit,
+) -> io::Result<Vec<u8>>
+where
+    T: AsyncRead + Unpin + Send,
+{
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    if let Some(cpu) = *PROVED {
+        return read_proved(cpu, io, max_chunk.min(remaining_total), frames).await;
+    }
+    read_in_rust(io, max_chunk, remaining_total, frames).await
+}
+
+/// The proved reader, on a CPU with the instructions it uses (SSE2 and PCLMULQDQ).
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+static PROVED: LazyLock<Option<Clmul>> = LazyLock::new(Clmul::detect);
+
+/// Reads the length and the frames through the proved step of `snappy-asm`. It takes the
+/// same bytes off the stream as [`read_in_rust`] and accepts the same messages.
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+async fn read_proved<T>(
+    cpu: Clmul,
+    io: &mut T,
+    max: usize,
+    frames: FrameLimit,
+) -> io::Result<Vec<u8>>
+where
+    T: AsyncRead + Unpin + Send,
+{
+    let incoming = cpu.receive_length(io, max).await?;
+    let max_compressed = frames.max_compressed(incoming.length());
+    incoming.receive(io, max_compressed).await
+}
+
+/// The reader for every other machine.
+async fn read_in_rust<T>(
     io: &mut T,
     max_chunk: usize,
     remaining_total: usize,
@@ -583,6 +625,69 @@ mod tests {
         let error = read_request(Protocol::BlocksByRange, &with_skipped(most + 1))
             .expect_err("over the limit");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// What a reader makes of `wire`, and how many bytes it took when it accepts.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    fn outcomes(wire: &[u8], max: usize, frames: FrameLimit) -> [Option<(Vec<u8>, u64)>; 2] {
+        let cpu = PROVED.expect("the tests run on a CPU with PCLMULQDQ");
+        let (mut proved, mut rust) = (Cursor::new(wire), Cursor::new(wire));
+        let accepted = [
+            block_on(read_proved(cpu, &mut proved, max, frames)),
+            block_on(read_in_rust(&mut rust, max, max, frames)),
+        ];
+        let [a, b] = accepted.map(Result::ok);
+        [
+            a.map(|data| (data, proved.position())),
+            b.map(|data| (data, rust.position())),
+        ]
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn should_read_the_same_with_the_proved_reader_and_the_rust_one() {
+        let text = |size: usize| -> Vec<u8> { (0..size).map(|i| (i * i / 7) as u8).collect() };
+        for limit in [FrameLimit::ConsensusSpecs, FrameLimit::LeanSpec] {
+            for size in [1, 80, 700, 65_536, 65_537, 200_000] {
+                for payload in [text(size), vec![7; size]] {
+                    let mut wire = encode_chunk_payload(&payload).expect("encode");
+                    let end = wire.len() as u64;
+                    wire.extend_from_slice(b"next");
+                    let [proved, rust] = outcomes(&wire, size, limit);
+                    assert_eq!(proved, Some((payload, end)));
+                    assert_eq!(proved, rust);
+                    assert_eq!(outcomes(&wire, size - 1, limit), [None, None]);
+                    assert_eq!(
+                        outcomes(&wire[..end as usize - 1], size, limit),
+                        [None, None]
+                    );
+                }
+            }
+            // Every byte of a message changed, and a skipped frame that fills each limit.
+            let payload = text(300);
+            let wire = encode_chunk_payload(&payload).expect("encode");
+            for at in 0..wire.len() {
+                for change in [1, 2, 0x80, 0xff] {
+                    let mut changed = wire.clone();
+                    changed[at] ^= change;
+                    let [proved, rust] = outcomes(&changed, 1000, limit);
+                    assert_eq!(proved, rust, "byte {at} changed by {change}");
+                }
+            }
+            let prefix = 2;
+            let most = limit.max_compressed(300) - (wire.len() - prefix) - 4;
+            for (skipped, accepted) in [(most, true), (most + 1, false)] {
+                let frame = [
+                    &[0xfe, skipped as u8, (skipped >> 8) as u8, 0][..],
+                    &vec![0; skipped],
+                ]
+                .concat();
+                let padded = [&wire[..prefix + 10], &frame, &wire[prefix + 10..]].concat();
+                let [proved, rust] = outcomes(&padded, 300, limit);
+                assert_eq!(proved.is_some(), accepted);
+                assert_eq!(proved, rust);
+            }
+        }
     }
 }
 
