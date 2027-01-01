@@ -1,6 +1,6 @@
 ---
 title: Gloas Interop
-last_updated: 2026-12-31
+last_updated: 2027-01-02
 tags:
   - gloas
   - networking
@@ -162,7 +162,7 @@ the gossip it validated, and finds its peers by discovery.*
 
     | When in the slot | Duty |
     |---|---|
-    | start | announce proposer preferences (once an epoch, decision 17); propose: `forkchoiceUpdated` with payload attributes, `engine_getPayloadV6`, a self-build bid or a builder's, the block filled from the pool, then the payload's data columns and its envelope |
+    | start | propose: `forkchoiceUpdated` with payload attributes, `engine_getPayloadV6`, a self-build bid or a builder's, the block filled from the pool, then the payload's data columns and its envelope; announce proposer preferences (once an epoch, decision 17) |
     | 25 % | attest to the head (`SingleAttestation` on its subnet); sign the head root as a sync-committee member |
     | 50 % | as a selected aggregator, broadcast the committee's aggregate or the sync subcommittee's contribution (decision 15) |
     | 75 % | as a PTC member, say whether the slot's payload arrived in time and its data is here |
@@ -250,6 +250,13 @@ the gossip it validated, and finds its peers by discovery.*
     `verity_p2p::beacon::VERDICT_WINDOW` (three seconds), and the chain task is kept fast
     enough to answer inside it — `get_head` runs at once after a block, a payload or a
     column, and after votes only when the queue is empty.
+
+    **An epoch's proposer preferences are judged by one look at its proposers**
+    (`gossip::EpochProposers`: who proposes each slot, and with what key), kept by epoch
+    and dependent block. Reading them takes the dependent block's state across an epoch,
+    and all of an epoch's messages come at once, in front of its first block. What a peer
+    forges costs no more than that either: a message is looked at only when it names a
+    block the chain holds and the epoch's shuffling can depend on.
 17. **A builder's bid is taken when the operator asks for builders, and when it pays
     more.** A bid passes gossip validation only against the proposer's announced
     preferences, so announcing them is the switch: `--target-gas-limit` makes the node
