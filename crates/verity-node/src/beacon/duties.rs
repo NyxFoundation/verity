@@ -126,11 +126,26 @@ pub struct Duties {
     pub announced: Option<Epoch>,
 }
 
+/// Has the prover ready before the first proof is owed, and says so when it is a slow one.
+fn set_up_prover() {
+    if verity_crypto::xmss::set_up() {
+        tracing::info!("prover ready");
+    } else {
+        tracing::warn!(
+            "proofs take some 25 times as long as they could and proposals will be late: \
+             this binary was built without scripts/tier-rustc (CONTRIBUTING.md)"
+        );
+    }
+}
+
 impl Duties {
     /// Runs until `shutdown` fires.
     pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
         let validators: Validators = Arc::from(self.signer.indices());
         tracing::info!(count = validators.len(), "validator duties started");
+        if self.signer.is_xmss() {
+            tokio::task::spawn_blocking(set_up_prover);
+        }
         let mut slot = Slot(self.clock.position().0.0 + 1);
         loop {
             tokio::select! {

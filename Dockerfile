@@ -25,6 +25,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/verity/target \
     cargo build --release --locked --bin verity \
+    && { objdump -d target/release/verity | grep -q gf2p8 \
+        || { echo "the prover was built without its CPU tiers (.cargo/config.toml)" >&2; exit 1; }; } \
     && cp target/release/verity /usr/local/bin/verity
 
 FROM debian:bookworm-slim AS runtime

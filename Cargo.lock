@@ -7384,6 +7384,7 @@ version = "0.0.0"
 dependencies = [
  "backend",
  "blst",
+ "experimental_dispatch",
  "lean-pq",
  "leansig",
  "leansig_wrapper",

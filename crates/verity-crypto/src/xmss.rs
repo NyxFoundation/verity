@@ -12,6 +12,7 @@
 
 use core::ops::RangeInclusive;
 
+use experimental_dispatch::{Tier, tier};
 use lean_vm::{Aggregate, xmss};
 
 /// A leanXMSS public key.
@@ -20,6 +21,20 @@ pub type PublicKeyBytes = [u8; lean_vm::PUBLIC_KEY_LEN];
 pub type Message = [u8; lean_vm::MESSAGE_LEN];
 /// A leanXMSS signature.
 pub type SignatureBytes = [u8; xmss::SIGNATURE_LEN];
+
+/// Starts the prover and builds what proofs are made and checked with, once per process. It
+/// takes a few seconds, which the first proof or check takes longer otherwise.
+///
+/// Returns whether the prover uses this CPU's instructions. It does not when the build went
+/// without `scripts/tier-rustc`: everything works, and a proof takes some 25 times as long.
+#[must_use]
+pub fn set_up() -> bool {
+    // It fails for a caller that wants another number of threads, and nobody here does.
+    let _ = lean_vm::setup(0);
+    let faster = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("pclmulqdq");
+    // A build for such a CPU alone holds no tier beside its own code.
+    !faster || cfg!(target_feature = "avx2") || tier() != Tier::base
+}
 
 /// `xmss_verify`.
 #[must_use]
