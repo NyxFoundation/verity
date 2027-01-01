@@ -43,6 +43,9 @@ const BALANCE_PER_ADDITIONAL_CUSTODY_GROUP: u64 = 32_000_000_000;
 /// is held and applied when they are.
 pub const DATA_UNAVAILABLE: Invalid = Invalid("the payload's blob data is not available yet");
 
+/// The sidecar's block is not in the store.
+pub const UNKNOWN_BLOCK: Invalid = Invalid("the sidecar's block is unknown");
+
 /// The KZG cell-proof check, as a capability. Malformed input is `false`.
 pub trait Kzg {
     /// `verify_cell_kzg_proof_batch` for one column: cell `i` is the `column`-th cell of
@@ -143,6 +146,36 @@ pub fn sidecars(
         .collect()
 }
 
+/// Whether a sidecar from gossip whose block is not here may turn out valid: the checks of
+/// [`Columns::on_sidecar`] that do not need the block. No block of `max_blobs` blobs at most
+/// commits to more cells in a column, which bounds what there is to keep of one.
+///
+/// # Errors
+///
+/// The [`Invalid`] naming the check that failed.
+pub fn check_early(sidecar: &DataColumnSidecar, subnet: u8, max_blobs: u64) -> Result<(), Invalid> {
+    check_subnet(sidecar, Some(subnet))?;
+    ensure!(
+        !sidecar.column.is_empty()
+            && sidecar.column.len() as u64 <= max_blobs
+            && sidecar.column.len() == sidecar.kzg_proofs.len(),
+        "the sidecar's cells match no block's commitments"
+    );
+    Ok(())
+}
+
+fn check_subnet(sidecar: &DataColumnSidecar, subnet: Option<u8>) -> Result<(), Invalid> {
+    ensure!(
+        sidecar.index < NUMBER_OF_COLUMNS,
+        "the sidecar's column does not exist"
+    );
+    ensure!(
+        subnet.is_none_or(|subnet| u64::from(subnet) == sidecar.index),
+        "the sidecar is on the wrong subnet"
+    );
+    Ok(())
+}
+
 /// The column sidecars this node keeps, by block.
 #[derive(Debug)]
 pub struct Columns {
@@ -181,14 +214,7 @@ impl Columns {
         sidecar: DataColumnSidecar,
         subnet: Option<u8>,
     ) -> Result<(), Invalid> {
-        ensure!(
-            sidecar.index < NUMBER_OF_COLUMNS,
-            "the sidecar's column does not exist"
-        );
-        ensure!(
-            subnet.is_none_or(|subnet| u64::from(subnet) == sidecar.index),
-            "the sidecar is on the wrong subnet"
-        );
+        check_subnet(&sidecar, subnet)?;
         if self
             .get(&sidecar.beacon_block_root, sidecar.index)
             .is_some()
@@ -201,7 +227,7 @@ impl Columns {
         );
         let state = store
             .state(&sidecar.beacon_block_root)
-            .ok_or(Invalid("the sidecar's block is unknown"))?;
+            .ok_or(UNKNOWN_BLOCK)?;
         ensure!(
             store.slot_of(&sidecar.beacon_block_root) == Some(sidecar.slot),
             "the sidecar's slot is not its block's"

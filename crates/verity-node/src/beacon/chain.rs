@@ -22,8 +22,8 @@
 //! Gossip validation is this task's verdict too ([`Gossip`]): a message is passed on to
 //! peers only when the handler it was for accepted it (`verity_chain::beacon::gossip`).
 //!
-//! A payload from gossip is imported only once the columns this node samples for its
-//! block are here ([`DATA_UNAVAILABLE`] until then; the envelope waits). One fetched by
+//! A payload from gossip is passed on once it is held to its block, and imported only once
+//! the columns this node samples for that block are here (`payloads`). One fetched by
 //! range is imported with whatever columns the serving peer had: the chain it is fetched
 //! from has already built on it, and one peer need not custody this node's columns.
 //!
@@ -36,7 +36,7 @@
 //! through the same queue everything else arrives on, waiting for room rather than being
 //! dropped (the lean node's channel ①).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -58,6 +58,7 @@ use verity_chain::beacon::{
 };
 use verity_crypto::kzg::Kzg;
 use verity_db::{BeaconRepository, FinalizedCommit, RocksBackend};
+use verity_p2p::PeerId;
 use verity_p2p::beacon::Status;
 use verity_types::beacon::{
     Attestation, AttestationData, BeaconBlock, BlsPubkey, BlsSignature, Cell, Checkpoint,
@@ -71,6 +72,12 @@ use verity_types::{Bytes32, Slot, ZERO_HASH};
 
 use super::config::NetworkSpec;
 use super::engine::EngineClient;
+use early::Early;
+use payloads::HeldPayload;
+
+mod columns;
+mod early;
+mod payloads;
 
 mod ahead;
 
@@ -79,11 +86,6 @@ mod ahead;
 /// Sized for the burst a slot brings at its attestation deadline, when every sync-committee
 /// member's message and every attester's vote arrive together.
 pub(super) const QUEUE: usize = 2048;
-
-/// Envelopes kept while their block, or the columns of its blobs, are still on their way:
-/// a payload is gossiped within the same instant as its block and its columns, and can
-/// overtake either. The oldest is dropped first.
-const PENDING_ENVELOPES: usize = 8;
 
 /// The most sidecars one column request is answered with: a peer asking for more is given
 /// the first of them and asks again.
@@ -287,8 +289,9 @@ pub enum Gossip {
     AttesterSlashing(verity_types::beacon::AttesterSlashing),
     /// `execution_payload_bid`.
     Bid(SignedExecutionPayloadBid),
-    /// `data_column_sidecar_{subnet}`; no subnet for one fetched by request or built here.
-    Column(DataColumnSidecar, Option<u8>),
+    /// A data column fetched by request or built here. One that gossip brings is a
+    /// [`ChainHandle::gossip_column`].
+    Column(DataColumnSidecar),
 }
 
 /// Which sidecars a peer asks for.
@@ -321,11 +324,37 @@ pub enum BlocksQuery {
     Roots(Vec<Bytes32>),
 }
 
+/// A payload envelope and when this node first had it. The payload-timeliness committee
+/// votes by that, however long the envelope then waits for its block or its columns.
+#[derive(Debug, Clone)]
+pub struct SeenEnvelope {
+    /// The envelope.
+    pub envelope: SignedExecutionPayloadEnvelope,
+    /// When it arrived, in Unix milliseconds.
+    pub seen_ms: u64,
+}
+
+impl SeenEnvelope {
+    /// An envelope that arrived just now.
+    #[must_use]
+    pub fn now(envelope: SignedExecutionPayloadEnvelope) -> Self {
+        Self {
+            envelope,
+            seen_ms: Clock::now_ms(),
+        }
+    }
+}
+
 enum Command {
     /// A block, and whether it came by gossip.
     Block(Box<SignedBeaconBlock>, bool, Reply<Bytes32>),
     /// An envelope, and whether its block's data must be here first.
-    Envelope(Box<SignedExecutionPayloadEnvelope>, bool, Reply<()>),
+    Envelope(Box<SeenEnvelope>, bool, Reply<()>),
+    /// An envelope from gossip, and the peer it came from. Answered with the verdict.
+    GossipEnvelope(PeerId, Box<SeenEnvelope>, Reply<()>),
+    /// A data column from gossip, the peer it came from and the subnet it came on. Answered
+    /// with the verdict.
+    GossipColumn(PeerId, Box<DataColumnSidecar>, u8, Reply<()>),
     /// One of this node's own attestations.
     Attestation(Box<Attestation>, Reply<()>),
     PayloadAttestation(Box<PayloadAttestationMessage>, Reply<()>),
@@ -370,15 +399,13 @@ impl After {
     /// `None` for a command that changes nothing the view shows.
     const fn of(command: &Command) -> Option<Self> {
         match command {
-            Command::Block(..) | Command::Envelope(..) => Some(Self::Publish),
+            Command::Block(..) => Some(Self::Publish),
             Command::Attestation(..) | Command::PayloadAttestation(..) => Some(Self::Vote),
             Command::Gossip(message, _) => match **message {
                 // A slashing takes its attesters' weight away.
                 Gossip::Aggregate(_) | Gossip::Attestation(..) | Gossip::AttesterSlashing(_) => {
                     Some(Self::Vote)
                 }
-                // A column moves nothing by itself; the payload it releases does
-                // (`apply_pending`).
                 Gossip::Column(..)
                 | Gossip::AggregateHeader(_)
                 | Gossip::SyncMessage(..)
@@ -387,7 +414,12 @@ impl After {
                 | Gossip::ProposerSlashing(_)
                 | Gossip::Bid(_) => None,
             },
-            Command::Votes(..)
+            // A payload that is imported moves it, and says so itself (`admit`): an envelope
+            // or a column alone does not.
+            Command::Envelope(..)
+            | Command::GossipEnvelope(..)
+            | Command::GossipColumn(..)
+            | Command::Votes(..)
             | Command::PtcVote(..)
             | Command::Proposal(..)
             | Command::Produce(..)
@@ -478,10 +510,7 @@ impl ChainHandle {
     ///
     /// [`DATA_UNAVAILABLE`] while the block's columns are missing — the envelope is kept
     /// and applied when they arrive — or the [`Invalid`] the store rejected it with.
-    pub async fn import_envelope(
-        &self,
-        envelope: SignedExecutionPayloadEnvelope,
-    ) -> Result<(), Invalid> {
+    pub async fn import_envelope(&self, envelope: SeenEnvelope) -> Result<(), Invalid> {
         self.ask(|reply| Command::Envelope(Box::new(envelope), true, reply))
             .await
     }
@@ -495,7 +524,8 @@ impl ChainHandle {
         &self,
         envelope: SignedExecutionPayloadEnvelope,
     ) -> Result<(), Invalid> {
-        self.ask(|reply| Command::Envelope(Box::new(envelope), false, reply))
+        let envelope = Box::new(SeenEnvelope::now(envelope));
+        self.ask(|reply| Command::Envelope(envelope, false, reply))
             .await
     }
 
@@ -510,17 +540,37 @@ impl ChainHandle {
             .await
     }
 
-    /// Queues a gossip envelope without waiting: [`BUSY`] when the queue is full.
+    /// Queues an envelope that `from` sent by gossip, without waiting for room. `Ok` means
+    /// it may be passed on; it is imported once its block's columns are here, which the
+    /// answer does not wait for. For one that is ahead of its block the answer waits.
     ///
     /// # Errors
     ///
-    /// [`BUSY`], [`DATA_UNAVAILABLE`] (see [`Self::import_envelope`]), or the [`Invalid`]
-    /// the store rejected it with.
-    pub async fn offer_envelope(
+    /// [`BUSY`]; [`SEEN`]; [`UNKNOWN_BLOCK`] when it was given up before its block came; or
+    /// the [`Invalid`] it was refused with.
+    pub async fn gossip_envelope(
         &self,
-        envelope: SignedExecutionPayloadEnvelope,
+        from: PeerId,
+        envelope: SeenEnvelope,
     ) -> Result<(), Invalid> {
-        self.offer(|reply| Command::Envelope(Box::new(envelope), true, reply))
+        self.offer(|reply| Command::GossipEnvelope(from, Box::new(envelope), reply))
+            .await
+    }
+
+    /// Queues a data column that `from` sent on `subnet`, without waiting for room. `Ok`
+    /// means it may be passed on. For one that is ahead of its block the answer waits.
+    ///
+    /// # Errors
+    ///
+    /// [`BUSY`]; [`SEEN`]; [`das::UNKNOWN_BLOCK`] when it was given up before its block came;
+    /// or the [`Invalid`] it was refused with.
+    pub async fn gossip_column(
+        &self,
+        from: PeerId,
+        sidecar: DataColumnSidecar,
+        subnet: u8,
+    ) -> Result<(), Invalid> {
+        self.offer(|reply| Command::GossipColumn(from, Box::new(sidecar), subnet, reply))
             .await
     }
 
@@ -778,6 +828,20 @@ pub fn spawn(
     kzg: Arc<Kzg>,
     db: Option<BeaconDb>,
 ) -> (ChainHandle, JoinHandle<()>) {
+    let (handle, task) = build(store, spec, genesis_time, engine, custody, kzg, db);
+    (handle, tokio::task::spawn_blocking(move || task.run()))
+}
+
+/// The task [`spawn`] starts, and a handle to it.
+fn build(
+    store: Store,
+    spec: &NetworkSpec,
+    genesis_time: u64,
+    engine: Option<EngineClient>,
+    custody: Vec<u64>,
+    kzg: Arc<Kzg>,
+    db: Option<BeaconDb>,
+) -> (ChainHandle, ChainTask) {
     let clock = Clock {
         genesis_time,
         spec: spec.clone(),
@@ -810,7 +874,9 @@ pub fn spawn(
         clock,
         queue,
         publish,
-        pending: VecDeque::new(),
+        early_envelopes: Early::new(payloads::EARLY_ENVELOPES, UNKNOWN_BLOCK),
+        early_columns: Early::new(columns::EARLY_COLUMNS, das::UNKNOWN_BLOCK),
+        held: HashMap::new(),
         blocks: HashMap::new(),
         envelopes: HashMap::new(),
         stale: None,
@@ -825,7 +891,7 @@ pub fn spawn(
             view,
             custody: Arc::from(custody),
         },
-        tokio::task::spawn_blocking(move || task.run()),
+        task,
     )
 }
 
@@ -879,7 +945,9 @@ impl Clock {
         Self { genesis_time, spec }
     }
 
-    fn now_ms() -> u64 {
+    /// The wall clock, in Unix milliseconds.
+    #[must_use]
+    pub fn now_ms() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| {
@@ -922,9 +990,14 @@ impl Clock {
 
     /// How far into `slot` the wall clock is: zero before it, `u64::MAX` after it.
     fn elapsed_in(&self, slot: Slot) -> u64 {
-        let (now, into) = self.position();
-        match slot.cmp(&now) {
-            core::cmp::Ordering::Equal => into,
+        self.elapsed_at(slot, Self::now_ms())
+    }
+
+    /// How far into `slot` the moment `at_ms` is, in Unix milliseconds: zero before it,
+    /// `u64::MAX` after it.
+    fn elapsed_at(&self, slot: Slot, at_ms: u64) -> u64 {
+        match slot.cmp(&self.spec.slot_at(self.genesis_time, at_ms)) {
+            core::cmp::Ordering::Equal => at_ms.saturating_sub(self.start_ms(slot)),
             core::cmp::Ordering::Greater => 0,
             core::cmp::Ordering::Less => u64::MAX,
         }
@@ -949,8 +1022,12 @@ struct ChainTask {
     clock: Clock,
     queue: mpsc::Receiver<Command>,
     publish: watch::Sender<ChainView>,
-    /// Envelopes whose block, or whose block's columns, are not here yet.
-    pending: VecDeque<Box<SignedExecutionPayloadEnvelope>>,
+    /// Envelopes from gossip whose block is not here yet.
+    early_envelopes: Early<Box<SeenEnvelope>>,
+    /// Data columns from gossip whose block is not here yet.
+    early_columns: Early<Box<DataColumnSidecar>>,
+    /// The payloads whose block is here and whose columns are not, by block root.
+    held: HashMap<Bytes32, HeldPayload>,
     /// The signed blocks the store holds, as they arrived, for peers that ask. The
     /// anchor's is not among them: it was never received.
     blocks: HashMap<Bytes32, Arc<SignedBeaconBlock>>,
@@ -977,6 +1054,7 @@ impl ChainTask {
                 self.store.on_tick(slot);
                 self.pool.prune(slot);
                 self.seen.prune(slot);
+                self.prune_payloads(slot);
                 // The votes queued for the new slot now count.
                 self.stale = Some(After::Publish);
             }
@@ -1005,6 +1083,7 @@ impl ChainTask {
                 let known = self.store.len();
                 let elapsed = self.clock.elapsed_in(block.message.slot);
                 let mut result = self.store.on_block(&self.config, bls, &block, elapsed);
+                let imported = result.ok().filter(|_| self.store.len() != known);
                 if let Ok(root) = result {
                     let new = self.store.len() != known;
                     // One block per proposer and slot is passed on: a second is an
@@ -1016,26 +1095,25 @@ impl ChainTask {
                         result = Err(SEEN);
                     }
                     if new {
-                        self.apply_pending(root);
                         self.imported(&block);
                         self.blocks.insert(root, Arc::from(block));
                     }
                 }
                 let _ = reply.send(result);
-            }
-            Command::Envelope(envelope, data_required, reply) => {
-                let root = envelope.message.beacon_block_root;
-                let result = if self.store.has_payload(&root) {
-                    Err(SEEN)
-                } else {
-                    self.import_envelope(&envelope, data_required)
-                };
-                if result == Err(UNKNOWN_BLOCK) || result == Err(DATA_UNAVAILABLE) {
-                    self.keep_pending(envelope);
-                } else if result.is_ok() {
-                    self.envelopes.insert(root, Arc::from(envelope));
+                // After the answer: the block is passed on without waiting for its payload.
+                if let Some(root) = imported {
+                    self.judge_early(&root);
+                    self.judge_early_columns(&root);
                 }
-                let _ = reply.send(result);
+            }
+            Command::Envelope(seen, data_required, reply) => {
+                let _ = reply.send(self.on_envelope(*seen, data_required));
+            }
+            Command::GossipEnvelope(from, seen, reply) => {
+                self.on_gossip_envelope(from, seen, reply);
+            }
+            Command::GossipColumn(from, sidecar, subnet, reply) => {
+                self.on_gossip_column(from, sidecar, subnet, reply);
             }
             Command::Attestation(attestation, reply) => {
                 let result = self
@@ -1144,9 +1222,13 @@ impl ChainTask {
             }
             Command::PtcVote(slot, validators, reply) => {
                 let _ = reply.send(self.judged_head().and_then(|()| {
-                    validator::ptc_vote(&self.store, slot, &validators, |root| {
-                        self.columns.is_available(&self.store, root)
-                    })
+                    validator::ptc_vote(
+                        &self.store,
+                        slot,
+                        &validators,
+                        |root| self.is_payload_present(root),
+                        |root| self.columns.is_available(&self.store, root),
+                    )
                 }));
             }
             Command::Proposal(slot, validators, reply) => {
@@ -1273,13 +1355,10 @@ impl ChainTask {
                     after_ptc_deadline,
                 )
             }
-            Gossip::Column(sidecar, subnet) => {
+            Gossip::Column(sidecar) => {
                 let root = sidecar.beacon_block_root;
-                self.columns
-                    .on_sidecar(&self.kzg, &self.store, sidecar, subnet)?;
-                if self.columns.is_available(&self.store, &root) {
-                    self.apply_pending(root);
-                }
+                self.keep_column(sidecar, None)?;
+                self.release(&root);
                 Ok(())
             }
         }
@@ -1451,86 +1530,6 @@ impl ChainTask {
         );
     }
 
-    fn keep_pending(&mut self, envelope: Box<SignedExecutionPayloadEnvelope>) {
-        let root = envelope.message.beacon_block_root;
-        if self
-            .pending
-            .iter()
-            .any(|kept| kept.message.beacon_block_root == root)
-        {
-            return;
-        }
-        if self.pending.len() == PENDING_ENVELOPES {
-            self.pending.pop_front();
-        }
-        self.pending.push_back(envelope);
-    }
-
-    fn import_envelope(
-        &mut self,
-        envelope: &SignedExecutionPayloadEnvelope,
-        data_required: bool,
-    ) -> Result<(), Invalid> {
-        let block_root = envelope.message.beacon_block_root;
-        // `is_data_available`, where `on_execution_payload_envelope` asserts it.
-        if data_required
-            && self.store.contains(&block_root)
-            && !self.columns.is_available(&self.store, &block_root)
-        {
-            return Err(DATA_UNAVAILABLE);
-        }
-        let timely = self.store.slot_of(&block_root).is_some_and(|slot| {
-            self.clock.elapsed_in(slot) < self.config.slot_duration_ms * PAYLOAD_DUE_BPS / 10_000
-        });
-        match &self.engine {
-            Some(engine) => gossip::on_execution_payload_envelope(
-                &self.config,
-                &BlstVerifier,
-                engine,
-                &mut self.store,
-                &mut self.seen,
-                envelope,
-                timely,
-            ),
-            None => gossip::on_execution_payload_envelope(
-                &self.config,
-                &BlstVerifier,
-                &NoEngine,
-                &mut self.store,
-                &mut self.seen,
-                envelope,
-                timely,
-            ),
-        }
-    }
-
-    /// Applies the envelope that was waiting for the block just imported, or for the
-    /// column that just completed its data, if there is one. One whose columns are still
-    /// missing goes on waiting.
-    fn apply_pending(&mut self, block_root: Bytes32) {
-        let Some(position) = self
-            .pending
-            .iter()
-            .position(|envelope| envelope.message.beacon_block_root == block_root)
-        else {
-            return;
-        };
-        let Some(envelope) = self.pending.remove(position) else {
-            return;
-        };
-        match self.import_envelope(&envelope, true) {
-            Ok(()) => {
-                self.stale = Some(After::Publish);
-                self.envelopes.insert(block_root, Arc::from(envelope));
-                tracing::debug!(block_root = %short(&block_root), "held payload imported");
-            }
-            Err(reason) if reason == DATA_UNAVAILABLE => self.pending.push_back(envelope),
-            Err(reason) => {
-                tracing::debug!(block_root = %short(&block_root), %reason, "pending envelope rejected");
-            }
-        }
-    }
-
     /// Tells the engine the head when the execution block it ends in has moved, and
     /// publishes the view.
     ///
@@ -1689,7 +1688,13 @@ const fn payload_word(status: PayloadStatus) -> &'static str {
 }
 
 #[cfg(test)]
+mod column_tests;
+#[cfg(test)]
+mod payload_tests;
+#[cfg(test)]
 pub(super) mod scripted;
+#[cfg(test)]
+mod world;
 
 #[cfg(test)]
 mod tests {

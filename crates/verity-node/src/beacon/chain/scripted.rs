@@ -1,8 +1,9 @@
 //! A chain for tests that judges only what a block builds on, and of a payload only whether
-//! its column is here and its signature is [`envelope`]'s: no state, no engine. It answers the commands that following a chain takes and leaves the others
-//! unanswered, which their callers read as a chain task that stopped.
+//! its signature is [`envelope`]'s and its column is here: no state, no engine. It answers
+//! the commands that following a chain takes and leaves the others unanswered, which their
+//! callers read as a chain task that stopped.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use libssz_types::{ProgressiveList, SszBitvector, SszList};
 use tokio::sync::{mpsc, watch};
@@ -32,8 +33,12 @@ struct Scripted {
     envelopes: HashMap<Bytes32, SignedExecutionPayloadEnvelope>,
     /// The blocks with blobs whose one custody column is here.
     columns: HashSet<Bytes32>,
-    /// Envelopes ahead of their block or its column, kept as the chain task keeps them.
-    pending: VecDeque<SignedExecutionPayloadEnvelope>,
+    /// Envelopes ahead of their block, kept as the chain task keeps them.
+    early: Early<Box<SeenEnvelope>>,
+    /// The senders of columns ahead of their block, likewise.
+    early_columns: Early<()>,
+    /// Payloads whose column is not here.
+    held: HashMap<Bytes32, SignedExecutionPayloadEnvelope>,
     view: watch::Sender<ChainView>,
     taken: mpsc::UnboundedSender<Taken>,
 }
@@ -60,7 +65,9 @@ pub fn spawn(anchor: SignedBeaconBlock) -> (ChainHandle, mpsc::UnboundedReceiver
         blocks: HashMap::from([(root, anchor)]),
         envelopes: HashMap::from([(root, envelope(root, hash))]),
         columns: HashSet::new(),
-        pending: VecDeque::new(),
+        early: Early::new(payloads::EARLY_ENVELOPES, UNKNOWN_BLOCK),
+        early_columns: Early::new(columns::EARLY_COLUMNS, das::UNKNOWN_BLOCK),
+        held: HashMap::new(),
         view,
         taken,
     };
@@ -85,14 +92,42 @@ impl Scripted {
     fn handle(&mut self, command: Command) {
         match command {
             Command::Block(block, gossiped, reply) => {
-                let _ = reply.send(self.on_block(*block, gossiped));
-            }
-            Command::Envelope(envelope, _, reply) => {
-                let result = self.on_envelope(&envelope);
-                if result == Err(UNKNOWN_BLOCK) || result == Err(DATA_UNAVAILABLE) {
-                    self.keep_pending(*envelope);
-                }
+                let result = self.on_block(*block, gossiped);
                 let _ = reply.send(result);
+                if let Ok(root) = result {
+                    for (seen, from, reply) in self.early.take(&root) {
+                        self.on_gossip_envelope(from, seen, reply);
+                    }
+                    for ((), _, reply) in self.early_columns.take(&root) {
+                        self.on_column(root);
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+            }
+            Command::Envelope(seen, _, reply) => {
+                let result = self
+                    .judge(&seen.envelope)
+                    .and_then(|()| self.import_or_hold(seen.envelope));
+                let _ = reply.send(result);
+            }
+            Command::GossipEnvelope(from, seen, reply) => {
+                self.on_gossip_envelope(from, seen, reply);
+            }
+            Command::GossipColumn(from, sidecar, subnet, reply) => {
+                let root = sidecar.beacon_block_root;
+                if self.blocks.contains_key(&root) {
+                    self.on_column(root);
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let about = early::About {
+                        from,
+                        root,
+                        slot: sidecar.slot,
+                        subnet,
+                        bytes: 1,
+                    };
+                    self.early_columns.keep(sidecar.slot, about, (), reply);
+                }
             }
             Command::Envelopes(BlocksQuery::Roots(roots), reply) => {
                 let held = roots.iter().filter_map(|root| self.envelopes.get(root));
@@ -103,13 +138,19 @@ impl Scripted {
                 let _ = reply.send(Ok(missing.into_iter().collect()));
             }
             Command::Gossip(message, reply) => {
-                if let Gossip::Column(sidecar, _) = *message {
-                    self.columns.insert(sidecar.beacon_block_root);
-                    self.apply_pending(&sidecar.beacon_block_root);
+                if let Gossip::Column(sidecar) = *message {
+                    self.on_column(sidecar.beacon_block_root);
                     let _ = reply.send(Ok(()));
                 }
             }
             _ => {}
+        }
+    }
+
+    fn on_column(&mut self, root: Bytes32) {
+        self.columns.insert(root);
+        if let Some(held) = self.held.remove(&root) {
+            let _ = self.import_or_hold(held);
         }
     }
 
@@ -143,15 +184,33 @@ impl Scripted {
             }
         });
         let _ = self.taken.send(Taken::Block(root));
-        self.apply_pending(&root);
         Ok(root)
     }
 
-    fn on_envelope(&mut self, envelope: &SignedExecutionPayloadEnvelope) -> Result<(), Invalid> {
-        let root = envelope.message.beacon_block_root;
-        if self.lacks_column(&root) {
-            return Err(DATA_UNAVAILABLE);
+    fn on_gossip_envelope(&mut self, from: PeerId, seen: Box<SeenEnvelope>, reply: Reply<()>) {
+        let message = &seen.envelope.message;
+        if !self.blocks.contains_key(&message.beacon_block_root) {
+            let slot = Slot(message.payload.slot_number);
+            let about = early::About {
+                from,
+                root: message.beacon_block_root,
+                slot,
+                subnet: 0,
+                bytes: 1,
+            };
+            self.early.keep(slot, about, seen, reply);
+            return;
         }
+        let verdict = self.judge(&seen.envelope);
+        let _ = reply.send(verdict);
+        if verdict.is_ok() {
+            let _ = self.import_or_hold(seen.envelope);
+        }
+    }
+
+    /// Whether the payload is the first valid one of its block.
+    fn judge(&self, envelope: &SignedExecutionPayloadEnvelope) -> Result<(), Invalid> {
+        let root = envelope.message.beacon_block_root;
         if self.envelopes.contains_key(&root) {
             return Err(SEEN);
         }
@@ -161,36 +220,18 @@ impl Scripted {
         if envelope.signature != SIGNATURE {
             return Err(Invalid("the envelope's signature is invalid"));
         }
-        self.envelopes.insert(root, envelope.clone());
-        let _ = self.taken.send(Taken::Payload(root));
         Ok(())
     }
 
-    fn keep_pending(&mut self, envelope: SignedExecutionPayloadEnvelope) {
+    fn import_or_hold(&mut self, envelope: SignedExecutionPayloadEnvelope) -> Result<(), Invalid> {
         let root = envelope.message.beacon_block_root;
-        let kept = |kept: &SignedExecutionPayloadEnvelope| kept.message.beacon_block_root == root;
-        if self.pending.iter().any(kept) {
-            return;
+        if self.lacks_column(&root) {
+            self.held.insert(root, envelope);
+            return Err(DATA_UNAVAILABLE);
         }
-        if self.pending.len() == PENDING_ENVELOPES {
-            self.pending.pop_front();
-        }
-        self.pending.push_back(envelope);
-    }
-
-    fn apply_pending(&mut self, root: &Bytes32) {
-        let waits = |kept: &SignedExecutionPayloadEnvelope| kept.message.beacon_block_root == *root;
-        let Some(envelope) = self
-            .pending
-            .iter()
-            .position(waits)
-            .and_then(|position| self.pending.remove(position))
-        else {
-            return;
-        };
-        if self.on_envelope(&envelope) == Err(DATA_UNAVAILABLE) {
-            self.pending.push_back(envelope);
-        }
+        self.envelopes.insert(root, envelope);
+        let _ = self.taken.send(Taken::Payload(root));
+        Ok(())
     }
 }
 

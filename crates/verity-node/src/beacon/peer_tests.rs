@@ -185,7 +185,7 @@ impl Scene {
             genesis_validators_root: GENESIS_ROOT,
             node_id: [0; 32],
             validating: true,
-            custody: Vec::new(),
+            custody: vec![scripted::COLUMN],
             custody_group_count: 8,
         };
         let start = clock.position().0;
@@ -519,6 +519,44 @@ async fn should_pass_on_a_payload_that_overtook_its_block() {
     scene.assert_relayed(2).await;
 }
 
+/// Behind slow links a large block is more than a second later than a payload sent with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_pass_on_a_payload_that_was_far_ahead_of_its_block() {
+    let anchor = block(9, [0; 32], 0xa0, 0);
+    let proposal = Proposal::on(&anchor, false);
+    let scene = Scene::to_relay(anchor).await;
+    scene.gossip_payload(&proposal.payload).await;
+    sleep(Duration::from_millis(2000)).await;
+    scene.gossip_block(&proposal.block).await;
+    scene.assert_relayed(2).await;
+}
+
+/// The specification's gossip rules ask nothing of the payload's columns. They are asked for
+/// afterwards, and the payload is imported with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_pass_on_a_payload_before_its_columns_are_here() {
+    let anchor = block(9, [0; 32], 0xa0, 0);
+    let proposal = Proposal::on(&anchor, true);
+    let root = root(&proposal.block);
+    let mut scene = Scene::to_relay(anchor).await;
+    scene.gossip_block(&proposal.block).await;
+    assert_eq!(scene.take().await, Taken::Block(root));
+    scene.gossip_payload(&proposal.payload).await;
+    timeout(Duration::from_millis(400), async {
+        while scene.counters.gossip_relayed.load(Ordering::Relaxed) < 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("it is passed on while its column is missing");
+    assert!(scene.asked.try_recv().is_err() && scene.taken.try_recv().is_err());
+    assert_eq!(scene.take().await, Taken::Payload(root));
+    assert!(matches!(
+        scene.asked.try_recv(),
+        Ok(Request::ColumnsByRoot(_))
+    ));
+}
+
 /// Gossip brings no column here: the peer that forwarded the payload is asked for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn should_pass_on_a_payload_with_blobs_that_overtook_its_block() {
@@ -531,8 +569,25 @@ async fn should_pass_on_a_payload_with_blobs_that_overtook_its_block() {
     scene.assert_relayed(2).await;
 }
 
-/// The payload that waits for its column is applied first, and the forgery then looks like a
-/// second copy of it.
+/// Gossipsub brings a column once.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_keep_and_pass_on_a_column_that_overtook_its_block() {
+    let anchor = block(9, [0; 32], 0xa0, 0);
+    let proposal = Proposal::on(&anchor, true);
+    let root = root(&proposal.block);
+    let mut scene = Scene::to_relay(anchor).await;
+    let kind = GossipKind::DataColumnSidecar(scripted::COLUMN as u8);
+    scene.gossip(kind, 0, column(root).to_ssz()).await;
+    sleep(Duration::from_millis(150)).await;
+    scene.gossip_block(&proposal.block).await;
+    scene.gossip_payload(&proposal.payload).await;
+    assert_eq!(scene.take().await, Taken::Block(root));
+    assert_eq!(scene.take().await, Taken::Payload(root));
+    scene.assert_relayed(3).await;
+    assert!(scene.asked.try_recv().is_err(), "nothing had to be fetched");
+}
+
+/// The payload waits for its column, and the forgery looks like a second copy of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn should_not_pass_on_a_forged_payload_that_came_while_its_column_was_missing() {
     let anchor = block(9, [0; 32], 0xa0, 0);
@@ -546,7 +601,7 @@ async fn should_not_pass_on_a_forged_payload_that_came_while_its_column_was_miss
     scene.assert_relayed(2).await;
 }
 
-/// The chain task keeps one early payload for a block, and the forgery has the place.
+/// Each is judged for itself when the block comes.
 #[tokio::test(flavor = "multi_thread")]
 async fn should_pass_on_an_early_payload_that_a_forged_one_was_ahead_of() {
     let anchor = block(9, [0; 32], 0xa0, 0);
@@ -560,9 +615,9 @@ async fn should_pass_on_an_early_payload_that_a_forged_one_was_ahead_of() {
     scene.assert_relayed(2).await;
 }
 
-/// The chain task keeps a handful of early payloads, and forgeries push this one out.
+/// Forgeries do not push it out.
 #[tokio::test(flavor = "multi_thread")]
-async fn should_pass_on_an_early_payload_that_forged_ones_pushed_out() {
+async fn should_pass_on_an_early_payload_among_many_forged_ones() {
     let anchor = block(9, [0; 32], 0xa0, 0);
     let proposal = Proposal::on(&anchor, false);
     let scene = Scene::to_relay(anchor).await;

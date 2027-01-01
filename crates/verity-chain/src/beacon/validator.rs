@@ -421,7 +421,9 @@ pub struct PtcVote {
 /// The payload-timeliness vote of `slot`. `None` when no block of that slot is the head:
 /// a PTC member that saw no block does not vote.
 ///
-/// `data_available` is `is_data_available` for the block of `slot`, which the caller that
+/// `payload_seen` is whether a valid envelope of the block of `slot` was seen before
+/// `PAYLOAD_DUE_BPS`: [`Store::is_payload_timely`], or one the caller keeps until its columns
+/// are here. `data_available` is `is_data_available` for that block, which the caller that
 /// holds the columns answers (`super::das`). It is asked whether or not the payload was
 /// seen: the commitments are the bid's, and the bid is in the block.
 ///
@@ -432,6 +434,7 @@ pub fn ptc_vote(
     store: &Store,
     slot: Slot,
     validators: &[u64],
+    payload_seen: impl Fn(&Bytes32) -> bool,
     data_available: impl Fn(&Bytes32) -> bool,
 ) -> Result<Option<PtcVote>, Invalid> {
     let head = store.head();
@@ -447,13 +450,12 @@ pub fn ptc_vote(
         .copied()
         .filter(|validator| ptc.iter().any(|member| member.0 == *validator))
         .collect();
-    let payload_present = store.is_payload_timely(&head.root);
     Ok(Some(PtcVote {
         signing: Signing::of(state),
         data: PayloadAttestationData {
             beacon_block_root: head.root,
             slot,
-            payload_present,
+            payload_present: payload_seen(&head.root),
             blob_data_available: data_available(&head.root),
         },
         members,

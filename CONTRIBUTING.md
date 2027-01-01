@@ -98,9 +98,17 @@ which is compiled from source rather than linked against a system library:
   `libclang-dev`; CI runner images already carry it.
 
 `.cargo/config.toml` sets a compiler wrapper, `scripts/tier-rustc`, that compiles leanVM's
-prover for each kind of CPU it may run on. An environment variable `RUSTC_WRAPPER` (for
-`sccache`, say) takes its place, and proofs are then some 25 times slower and a test in
-`verity-crypto` fails.
+prover for each kind of CPU it may run on. Without it everything works and proofs are some 25
+times slower. Cargo leaves it out, and says nothing, when:
+
+- it is started outside of this repository, with `--manifest-path` or as `cargo install --git`:
+  it reads the file from the working directory upward. Build from inside the repository, or set
+  `RUSTC_WRAPPER` to the full path of the script.
+- the environment sets `RUSTC_WRAPPER` or `CARGO_BUILD_RUSTC_WRAPPER` to something else
+  (`sccache`, say).
+
+`verity beacon` warns at startup when it has XMSS keys and a slow prover. A test in
+`verity-crypto` fails, and the image does not build.
 
 The first Rust build after a clean checkout therefore takes several minutes longer than the
 crate count suggests, and is cached afterwards.

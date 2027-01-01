@@ -15,7 +15,7 @@ use verity_types::beacon::{
 };
 use verity_types::{Bytes32, Slot};
 
-use super::super::chain::{ChainHandle, Clock, Gossip};
+use super::super::chain::{ChainHandle, Clock, Gossip, SeenEnvelope};
 use super::super::config::ForkDigests;
 
 /// How long after its block the payload is revealed, when the slot leaves the time.
@@ -70,12 +70,13 @@ impl Reveal {
         let sidecars = self.sidecars().await?;
         tokio::time::sleep_until(at).await;
         // The envelope first: it is due before the columns are, and is far smaller.
+        let envelope = SeenEnvelope::now(self.envelope.clone());
         let topic = self.topic(GossipKind::ExecutionPayload);
         if let Err(error) = self.network.publish(topic, self.envelope.to_ssz()).await {
             tracing::warn!(slot = self.slot.0, %error, "payload envelope not published");
         }
         self.publish_columns(&sidecars).await;
-        self.import(sidecars).await
+        self.import(sidecars, envelope).await
     }
 
     fn topic(&self, kind: GossipKind) -> GossipTopic {
@@ -132,20 +133,24 @@ impl Reveal {
 
     /// Gives the chain task the columns this node keeps, and then the payload, which waits
     /// for them like anyone's.
-    async fn import(&self, sidecars: Vec<DataColumnSidecar>) -> Result<(), String> {
+    async fn import(
+        &self,
+        sidecars: Vec<DataColumnSidecar>,
+        envelope: SeenEnvelope,
+    ) -> Result<(), String> {
         for sidecar in sidecars {
             let index = sidecar.index;
             if !self.chain.custody().contains(&index) {
                 continue;
             }
-            if let Err(reason) = self.chain.submit(Gossip::Column(sidecar, None)).await
+            if let Err(reason) = self.chain.submit(Gossip::Column(sidecar)).await
                 && reason != SEEN
             {
                 tracing::warn!(slot = self.slot.0, index, %reason, "own data column refused");
             }
         }
         self.chain
-            .import_envelope(self.envelope.clone())
+            .import_envelope(envelope)
             .await
             .map_err(|reason| format!("own payload rejected: {reason}"))?;
         let payload = &self.envelope.message.payload;

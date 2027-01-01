@@ -156,8 +156,11 @@ fn replay(case: &Path) -> Result<(), String> {
             let timely = store.slot_of(&envelope.message.beacon_block_root)
                 == Some(store.current_slot())
                 && into_slot(elapsed_ms) < config.slot_duration_ms * PAYLOAD_DUE_BPS / 10_000;
-            let outcome =
-                store.on_execution_payload_envelope(&config, &bls, &ValidEngine, &envelope, timely);
+            let outcome = store
+                .verify_execution_payload_envelope(&config, &bls, envelope)
+                .and_then(|envelope| {
+                    store.on_execution_payload_envelope(&ValidEngine, &envelope, timely)
+                });
             expect(step, "envelope", outcome)
         } else if let Some(name) = file("payload_attestation_message") {
             let message: PayloadAttestationMessage = required(case, name);

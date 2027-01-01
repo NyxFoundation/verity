@@ -86,7 +86,7 @@ pub use anchor::{Anchor, fetch_anchor};
 pub use chain::{ChainHandle, ChainView};
 pub use config::NetworkSpec;
 
-use chain::{BlocksQuery, Clock, ColumnsQuery, DATA_UNAVAILABLE, Gossip};
+use chain::{BlocksQuery, Clock, ColumnsQuery, Gossip, SeenEnvelope};
 use discovery::Discovery;
 use duties::Duties;
 use engine::EngineClient;
@@ -156,11 +156,9 @@ const REDIAL_AFTER: Duration = Duration::from_secs(60);
 /// task then has no room for is dropped at its own queue.
 const EVENT_BUFFER: usize = chain::QUEUE + MAX_PUBLISH_MESSAGES;
 
-/// How long a payload from gossip waits for its block, and for its columns before the peer
-/// that forwarded it is asked for them: they are published alongside it.
-const PAYLOAD_GRACE: Duration = Duration::from_millis(500);
-/// How often a payload that waits is looked at.
-const PAYLOAD_POLL: Duration = Duration::from_millis(20);
+/// How long a payload's columns have to come by gossip before the peer that forwarded it is
+/// asked for them: they are published alongside it.
+const COLUMN_GRACE: Duration = Duration::from_millis(500);
 
 /// How many slots from a change of fork digest a peer may still be on, or already be on, the
 /// digest of the other side: clocks differ, and a `Status` takes its time.
@@ -1035,7 +1033,8 @@ impl Conversation {
     async fn on_gossip(self, topic: GossipTopic, source: PeerId, id: MessageId, payload: Vec<u8>) {
         let kind = topic.kind;
         let received = Instant::now();
-        let result = self.judge(topic, source, &payload).await;
+        let received_ms = Clock::now_ms();
+        let result = self.judge(topic, source, &payload, received_ms).await;
         if let Err(reason) = result {
             tracing::debug!(?kind, %reason, %source, "gossip not passed on");
         }
@@ -1065,11 +1064,13 @@ impl Conversation {
     }
 
     /// Whether a gossip message may be passed on: the verdict of the handler it is for.
+    /// `received_ms` is when it came, in Unix milliseconds.
     async fn judge(
         &self,
         topic: GossipTopic,
         source: PeerId,
         payload: &[u8],
+        received_ms: u64,
     ) -> Result<(), Invalid> {
         let kind = topic.kind;
         let on_its_topic = |slot: Slot| {
@@ -1095,7 +1096,11 @@ impl Conversation {
                     self.decode(kind, source, payload)?;
                 BeaconCounters::bump(&self.counters.gossip_envelopes);
                 on_its_topic(Slot(envelope.message.payload.slot_number))?;
-                self.on_gossip_envelope(source, envelope).await
+                let seen = SeenEnvelope {
+                    envelope,
+                    seen_ms: received_ms,
+                };
+                self.on_gossip_envelope(source, seen).await
             }
             GossipKind::PayloadAttestationMessage => {
                 let message = self.decode(kind, source, payload)?;
@@ -1153,10 +1158,8 @@ impl Conversation {
             }
             GossipKind::DataColumnSidecar(subnet) => {
                 let sidecar = self.decode(kind, source, payload)?;
-                let result = self
-                    .chain
-                    .gossip(Gossip::Column(sidecar, Some(subnet)))
-                    .await;
+                let judged = self.chain.gossip_column(source, sidecar, subnet);
+                let result = in_window(judged, das::UNKNOWN_BLOCK).await;
                 if result.is_ok() {
                     BeaconCounters::bump(&self.counters.gossip_columns);
                 }
@@ -1228,41 +1231,18 @@ impl Conversation {
         range::fetch_payload(&self.handle, &self.chain, peer, &self.fork_digests, root).await
     }
 
-    /// A gossip payload envelope. One that arrives ahead of its block, or of its block's
-    /// data columns, is kept by the chain task and applied when they are here; columns
-    /// that gossip does not bring are asked of the peer that forwarded the envelope. It is
-    /// offered once more after that, as the chain task may have kept another in its place.
-    /// One that is lost is fetched by root ([`Self::recover_payload`]).
-    async fn on_gossip_envelope(
-        &self,
-        source: PeerId,
-        envelope: verity_types::beacon::SignedExecutionPayloadEnvelope,
-    ) -> Result<(), Invalid> {
-        let block_root = envelope.message.beacon_block_root;
-        let mut result = self.chain.offer_envelope(envelope.clone()).await;
-        // The verdict waits with it: what gossipsub is told to ignore it cannot pass on later.
-        let early =
-            matches!(result, Err(reason) if reason == UNKNOWN_BLOCK || reason == DATA_UNAVAILABLE);
-        if early && self.applied(&envelope).await {
-            result = Ok(());
-        } else if early {
-            let offered = envelope.clone();
-            let imported = range::import_with_columns(
-                &self.handle,
-                &self.chain,
-                source,
-                &self.fork_digests,
-                envelope,
-            )
-            .await;
-            result = match imported {
-                // Seen: one for this block was verified, which need not be this one.
-                Err(reason) if reason == SEEN && self.applied(&offered).await => Ok(()),
-                other => other,
-            };
-        }
-        match result {
-            Ok(()) => {}
+    /// A gossip payload envelope. The chain task's answer is the verdict: at once when the
+    /// block is here, or when it comes, as long as a verdict is worth something. The
+    /// envelope is imported once its columns are here, and those that gossip does not bring
+    /// are asked for. One that is lost is fetched by root ([`Self::recover_payload`]).
+    async fn on_gossip_envelope(&self, source: PeerId, seen: SeenEnvelope) -> Result<(), Invalid> {
+        let block_root = seen.envelope.message.beacon_block_root;
+        let judged = self.chain.gossip_envelope(source, seen);
+        let verdict = in_window(judged, UNKNOWN_BLOCK).await;
+        match verdict {
+            Ok(()) => {
+                tokio::spawn(self.clone().recover_columns(source, block_root));
+            }
             Err(reason) if reason == SEEN => {}
             Err(reason) => {
                 BeaconCounters::bump(&self.counters.gossip_rejected);
@@ -1270,31 +1250,18 @@ impl Conversation {
                     block_root = %hex::encode(block_root),
                     %reason,
                     %source,
-                    "gossip payload envelope not imported"
+                    "gossip payload envelope not passed on"
                 );
             }
         }
-        result
+        verdict
     }
 
-    /// Whether the chain task applies this payload, which it keeps, within
-    /// [`PAYLOAD_GRACE`]. Another one for the same block does not count.
-    async fn applied(
-        &self,
-        envelope: &verity_types::beacon::SignedExecutionPayloadEnvelope,
-    ) -> bool {
-        let root = envelope.message.beacon_block_root;
-        let applied = async {
-            loop {
-                let query = BlocksQuery::Roots(vec![root]);
-                let held = self.chain.envelopes(query).await.unwrap_or_default();
-                if held.iter().any(|held| **held == *envelope) {
-                    return;
-                }
-                tokio::time::sleep(PAYLOAD_POLL).await;
-            }
-        };
-        tokio::time::timeout(PAYLOAD_GRACE, applied).await.is_ok()
+    /// Asks the peer that forwarded a payload for the columns gossip has not brought by then.
+    /// The last one brings the payload in.
+    async fn recover_columns(self, source: PeerId, root: Bytes32) {
+        tokio::time::sleep(COLUMN_GRACE).await;
+        range::fetch_columns(&self.handle, &self.chain, source, &self.fork_digests, root).await;
     }
 
     /// Opens the handshake with a peer this node dialed.
@@ -1420,6 +1387,17 @@ impl Conversation {
             }
         }
     }
+}
+
+/// The verdict on a message that may be ahead of its block: `unknown_block` once no verdict
+/// is worth anything any longer. The chain task keeps the message beyond that, for itself.
+async fn in_window(
+    judged: impl Future<Output = Result<(), Invalid>>,
+    unknown_block: Invalid,
+) -> Result<(), Invalid> {
+    tokio::time::timeout(VERDICT_WINDOW, judged)
+        .await
+        .unwrap_or(Err(unknown_block))
 }
 
 #[cfg(test)]

@@ -322,10 +322,13 @@ it), with the time in milliseconds:
 On a machine that has AVX2 and no more, 6 signatures take about 100 ms and 96 about 600.
 With the tiers a signature more costs about 1 ms: 1,024 of them took 1.0 s and 4,096 4.2 s.
 
-- **An environment variable wins over the file.** With `RUSTC_WRAPPER` set to something else,
-  `sccache` for one, the tiers are slow again. `beacon_prover_tiers.rs` in `verity-crypto`
-  fails then.
-- **`cargo install --git` does not read the file** and needs the variable set to the script.
+- **A build can go without it unnoticed**: when the environment names another wrapper, and when
+  cargo runs outside of the repository (`--manifest-path`, `cargo install --git`), since it
+  looks for the file from the working directory upward. So three things ask
+  `xmss::set_up` or the binary itself: a test in `verity-crypto`, the image's build, and a node
+  with XMSS keys, which warns at startup.
+- **The prover is set up as the duties start.** The first proof or check of a process took 1.4
+  to 3.3 s longer for it, which a proposal right after a restart could meet.
 - The wrapper is a copy, from the revision of `lean-vm`. It knows leanVM's layout of crates,
   so look at it again when that revision moves; the same test notices.
 
