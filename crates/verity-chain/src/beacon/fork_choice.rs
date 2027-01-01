@@ -344,8 +344,8 @@ impl Store {
         }
     }
 
-    /// Whether the block's envelope was verified here before `PAYLOAD_DUE_BPS` of its slot:
-    /// what a PTC member reports as `payload_present`.
+    /// Whether the block's envelope was verified here and was seen before `PAYLOAD_DUE_BPS`
+    /// of its slot: what a PTC member reports as `payload_present`.
     #[must_use]
     pub fn is_payload_timely(&self, root: &Bytes32) -> bool {
         matches!(

@@ -87,10 +87,11 @@ impl Scripted {
             Command::Block(block, gossiped, reply) => {
                 let _ = reply.send(self.on_block(*block, gossiped));
             }
-            Command::Envelope(envelope, _, reply) => {
+            Command::Envelope(seen, _, reply) => {
+                let envelope = seen.envelope;
                 let result = self.on_envelope(&envelope);
                 if result == Err(UNKNOWN_BLOCK) || result == Err(DATA_UNAVAILABLE) {
-                    self.keep_pending(*envelope);
+                    self.keep_pending(envelope);
                 }
                 let _ = reply.send(result);
             }

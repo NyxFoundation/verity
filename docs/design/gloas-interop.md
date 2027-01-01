@@ -289,6 +289,10 @@ the gossip it validated, and finds its peers by discovery.*
       whose proofs do not match its own blobs is found by every other node as well, and
       the payload is then left out as if it had never been revealed.
     - **PTC**: `blob_data_available` is that same rule for the slot's block.
+      `payload_present` is about the envelope alone: whether it was *seen* before
+      `PAYLOAD_DUE_BPS`. An envelope carries the time it arrived through every wait
+      (`chain::SeenEnvelope`), so one seen at 4 s whose last column comes at 7 s is voted
+      present. One fetched by root counts from when the answer came.
     - **The exception, stated**: a payload fetched *by range* is imported with whatever
       columns the serving peer had. The chain it is fetched from has already built on that
       payload, and one peer need not keep this node's columns; choosing sync peers by the
