@@ -28,12 +28,22 @@ pub struct ChainConfig {
     pub core_size: u64,
     /// `ORBIT_SIZE` (Izar, EIP-8558).
     pub orbit_size: u64,
+    /// `CORE_SIZE_MAX`: the largest core of a sweep. Read only when
+    /// `core_size_cycle_epochs` is above one.
+    pub core_size_max: u64,
+    /// `CORE_SIZE_CYCLE_EPOCHS`: the size levels of a sweep of the core, which the Orbit
+    /// measurements commit on top of `v1.7.5` adds (`3da78e0f`). One is the
+    /// specification's core of a fixed size, entered through churn.
+    pub core_size_cycle_epochs: u64,
+    /// `CORE_SIZE_HOLD_EPOCHS`: the epochs a sweep keeps one core.
+    pub core_size_hold_epochs: u64,
     /// `CORE_ENTRY_CHURN_LIMIT_QUOTIENT` (Izar, EIP-8558).
     pub core_entry_churn_limit_quotient: u64,
     /// `ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR` (Izar, EIP-8558).
     pub activation_churn_limit_quotient_izar: u64,
     /// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` (Izar, EIP-8558). A preset, and here
-    /// because the measurements networks run another value than the specification's.
+    /// because a sweep of the core needs a larger one than the specification's: the
+    /// measurements commit sets 1,600.
     pub max_attestation_signatures_per_block: u64,
     /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` (EIP-8560): from it on an Izar block carries
     /// no attester slashing.
@@ -66,6 +76,11 @@ pub struct ChainConfig {
     pub max_blobs_per_block_electra: u64,
 }
 
+/// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` in the Orbit measurements commit (`3da78e0f`,
+/// `presets/mainnet/izar.yaml`): two slots of the sweep's largest attesting set, 640
+/// attesters a slot, and a quarter of a slot more. `v1.7.5` under it has 576.
+pub const SWEEP_MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 1600;
+
 impl Default for ChainConfig {
     fn default() -> Self {
         Self {
@@ -78,6 +93,9 @@ impl Default for ChainConfig {
             izar_fork_epoch: u64::MAX,
             core_size: 5120,
             orbit_size: 1024,
+            core_size_max: 5120,
+            core_size_cycle_epochs: 1,
+            core_size_hold_epochs: 2,
             core_entry_churn_limit_quotient: 32_768,
             activation_churn_limit_quotient_izar: 2048,
             max_attestation_signatures_per_block: 576,
@@ -100,6 +118,43 @@ impl Default for ChainConfig {
 }
 
 impl ChainConfig {
+    /// `compute_core_size`: the size of the core of `epoch`. Fixed unless the network
+    /// sweeps it, and then `core_size` at the first level of a cycle, `core_size_max` at
+    /// the last, in equal steps of whole attesters a slot between them.
+    ///
+    /// [`Self::core_sweep_is_valid`] is what the specification asserts here; a network
+    /// configuration that fails it is refused when it is read.
+    #[must_use]
+    pub const fn core_size_at(&self, epoch: Epoch) -> u64 {
+        if self.core_size_cycle_epochs <= 1 || !self.core_sweep_is_valid() {
+            return self.core_size;
+        }
+        let slots = super::helpers::SLOTS_PER_EPOCH;
+        let phase = (epoch / self.core_size_hold_epochs) % self.core_size_cycle_epochs;
+        let span_per_slot = (self.core_size_max - self.core_size) / slots;
+        let extra_per_slot = span_per_slot * phase / (self.core_size_cycle_epochs - 1);
+        self.core_size + extra_per_slot * slots
+    }
+
+    /// What `compute_core_size` asserts of a sweep: at least one epoch a level, a peak no
+    /// smaller than the base, and both whole multiples of `SLOTS_PER_EPOCH`.
+    #[must_use]
+    pub const fn core_sweep_is_valid(&self) -> bool {
+        let slots = super::helpers::SLOTS_PER_EPOCH;
+        self.core_size_cycle_epochs >= 1
+            && self.core_size_hold_epochs >= 1
+            && (self.core_size_cycle_epochs == 1
+                || (self.core_size <= self.core_size_max
+                    && self.core_size.is_multiple_of(slots)
+                    && self.core_size_max.is_multiple_of(slots)))
+    }
+
+    /// Whether the core is swept rather than entered through churn.
+    #[must_use]
+    pub const fn sweeps_core(&self) -> bool {
+        self.core_size_cycle_epochs > 1
+    }
+
     /// `get_blob_parameters(epoch).max_blobs_per_block`.
     #[must_use]
     pub fn max_blobs_per_block(&self, epoch: Epoch) -> u64 {
@@ -110,5 +165,76 @@ impl ChainConfig {
             .map_or(self.max_blobs_per_block_electra, |entry| {
                 entry.max_blobs_per_block
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Orbit measurements configuration (`configs/mainnet.yaml` at `3da78e0f`).
+    fn sweep() -> ChainConfig {
+        ChainConfig {
+            core_size: 4096,
+            core_size_max: 19_456,
+            core_size_cycle_epochs: 16,
+            core_size_hold_epochs: 2,
+            ..ChainConfig::default()
+        }
+    }
+
+    #[test]
+    fn should_keep_one_core_size_without_a_sweep() {
+        let config = ChainConfig::default();
+        assert!(!config.sweeps_core());
+        for epoch in [0, 1, 31, 32, 1_000_000] {
+            assert_eq!(config.core_size_at(epoch), config.core_size);
+        }
+    }
+
+    /// What the commit states: 160 to 640 attesters a slot in steps of 32 with the
+    /// 1,024-seat orbit, two epochs a level, and epoch 32 restarts the cycle.
+    #[test]
+    fn should_sweep_the_core_from_the_base_to_the_peak_and_restart() {
+        let config = sweep();
+        assert!(config.sweeps_core() && config.core_sweep_is_valid());
+        for level in 0..16 {
+            let size = 4096 + 1024 * level;
+            assert_eq!(config.core_size_at(2 * level), size);
+            assert_eq!(config.core_size_at(2 * level + 1), size);
+            assert_eq!((size + config.orbit_size) / 32, 160 + 32 * level);
+        }
+        assert_eq!(config.core_size_at(12), 10_240);
+        assert_eq!(config.core_size_at(30), 19_456);
+        assert_eq!(config.core_size_at(31), 19_456);
+        assert_eq!(config.core_size_at(32), 4096);
+        assert_eq!(config.core_size_at(64 + 7), 4096 + 3 * 1024);
+    }
+
+    #[test]
+    fn should_refuse_a_sweep_the_specification_asserts_against() {
+        let peak_below_base = ChainConfig {
+            core_size_max: 2048,
+            ..sweep()
+        };
+        let ragged = ChainConfig {
+            core_size: 4097,
+            ..sweep()
+        };
+        let no_hold = ChainConfig {
+            core_size_hold_epochs: 0,
+            ..sweep()
+        };
+        assert!(!peak_below_base.core_sweep_is_valid());
+        assert!(!ragged.core_sweep_is_valid());
+        assert!(!no_hold.core_sweep_is_valid());
+        // A fixed core is not held to the sweep's rules.
+        assert!(
+            ChainConfig {
+                core_size: 4097,
+                ..ChainConfig::default()
+            }
+            .core_sweep_is_valid()
+        );
     }
 }

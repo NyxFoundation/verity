@@ -110,9 +110,11 @@ fn container<T: SszDecode + SszEncode + HashTreeRoot>(name: &str) {
             .and_then(|valid| valid.as_bool())
             == Some(false)
         {
-            return match T::from_ssz_bytes(&bytes) {
-                Ok(_) => Err("decoded a value the specification refuses".to_string()),
-                Err(_) => Ok(()),
+            let widened = WIDENED_LIMITS.contains(&(name, beacon_spec::name(case).as_str()));
+            return match (T::from_ssz_bytes(&bytes), widened) {
+                (Ok(_), false) => Err("decoded a value the specification refuses".to_string()),
+                (Err(_), true) => Err("refused a value the wider limit holds".to_string()),
+                _ => Ok(()),
             };
         }
         let value = T::from_ssz_bytes(&bytes).map_err(|error| format!("{error:?}"))?;
@@ -128,6 +130,17 @@ fn container<T: SszDecode + SszEncode + HashTreeRoot>(name: &str) {
         }
     });
 }
+
+/// The `ssz_limit` cases of `v1.7.5` that decode here: lists one past
+/// `ATTESTING_SET_LIMIT`, 2**14 in that release and 2**15 in the Orbit measurements
+/// commit on top of it (`3da78e0f`), which `verity_types::beacon::preset` follows. No
+/// release has vectors at that commit. A case is named here by handler and case, and
+/// fails when it starts to be refused as well.
+const WIDENED_LIMITS: &[(&str, &str)] = &[
+    ("AttestingSet", "core_over_limit"),
+    ("AttestingSet", "orbit_over_limit"),
+    ("AttestingSetIndices", "over_limit"),
+];
 
 /// One test per container, named after it; `NAMED` is the list of them.
 macro_rules! containers {

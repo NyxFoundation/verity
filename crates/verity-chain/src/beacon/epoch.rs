@@ -896,6 +896,21 @@ fn core_rank(state: &BeaconState, seed: &Bytes32, index: u64) -> (u64, u64, u64)
     )
 }
 
+/// `compute_ranked_core`: the highest-ranked candidates that are not exiting, as many as
+/// the core of `epoch` has seats, with no entry budget. What a sweep of the core selects
+/// at the first epoch of a size level.
+fn compute_ranked_core(config: &ChainConfig, state: &BeaconState, epoch: u64) -> Vec<u64> {
+    let seed = helpers::seed(state, epoch, helpers::DOMAIN_ORBIT);
+    let mut ranked: Vec<u64> = helpers::attesting_candidates(state, epoch)
+        .into_iter()
+        .filter(|index| state.validators[at(*index)].exit_epoch == FAR_FUTURE_EPOCH)
+        .collect();
+    ranked.sort_unstable_by_key(|index| core_rank(state, &seed, *index));
+    ranked.truncate(at(config.core_size_at(epoch)));
+    ranked.sort_unstable();
+    ranked
+}
+
 /// `compute_core_indices_and_update_churn`: updates `state.core_entry_balance` and
 /// returns the core of `epoch`, sorted by validator index.
 ///
@@ -989,7 +1004,20 @@ pub fn process_attesting_set_update(
     state: &mut BeaconState,
 ) -> Result<(), Invalid> {
     let epoch = helpers::current_epoch(state) + helpers::MIN_SEED_LOOKAHEAD + 1;
-    let core = compute_core_indices_and_update_churn(config, state, epoch)?;
+    let core = if !config.sweeps_core() {
+        compute_core_indices_and_update_churn(config, state, epoch)?
+    } else if epoch.is_multiple_of(config.core_size_hold_epochs) {
+        // A sweep of the core: the first epoch of a size level ranks a new core, with no
+        // churn budget, and the level's other epochs copy its membership.
+        compute_ranked_core(config, state, epoch)
+    } else {
+        helpers::attesting_set(state, epoch - 1)
+            .ok_or(Invalid("the state holds no attesting set of the epoch"))?
+            .core
+            .iter()
+            .map(|index| index.0)
+            .collect()
+    };
     let mut in_core = vec![false; state.validators.len()];
     for index in &core {
         in_core[at(*index)] = true;
@@ -1046,6 +1074,18 @@ mod tests {
         state
     }
 
+    /// Three size levels of two epochs each: 32, 64 and 96 seats.
+    fn sweep() -> ChainConfig {
+        ChainConfig {
+            core_size: 32,
+            core_size_max: 96,
+            core_size_cycle_epochs: 3,
+            core_size_hold_epochs: 2,
+            orbit_size: 16,
+            ..ChainConfig::default()
+        }
+    }
+
     fn set_of(state: &BeaconState, epoch: u64) -> AttestingSet {
         helpers::attesting_set(state, epoch)
             .expect("the set of the epoch")
@@ -1056,9 +1096,59 @@ mod tests {
         indices.iter().map(|index| index.0).collect()
     }
 
-    /// The core is entered through the churn budget, and kept sorted by validator index.
+    /// The Orbit measurements commit (`3da78e0f`): the first epoch of a size level takes
+    /// the best-ranked candidates with no entry budget, and the level's other epochs
+    /// keep that membership.
     #[test]
-    fn should_enter_the_core_through_churn() {
+    fn should_rank_a_core_of_the_level_s_size_and_hold_it_for_the_level() {
+        let config = sweep();
+        let mut state = izar_state(200);
+        // An exiting validator is no candidate for a ranked core.
+        state
+            .validators
+            .edit(|validators| validators[7].exit_epoch = 1_000);
+
+        // In epoch 0 the set of epoch 2 is fixed: the second level, 64 seats.
+        process_attesting_set_update(&config, &mut state).expect("an update");
+        let second = set_of(&state, 2);
+        let core = indices(&second.core);
+        assert_eq!(core.len(), 64);
+        assert!(core.is_sorted() && !core.contains(&7));
+        assert_eq!(state.core_entry_balance, Some(0));
+        // The orbit is drawn from everyone else, the exiting validator included.
+        assert_eq!(second.orbit.len(), 16);
+        assert_eq!(second.orbit_candidate_count, 200 - 64);
+        assert!(second.orbit.iter().all(|index| !core.contains(&index.0)));
+        // What it took is the 64 best of the ranking.
+        let seed = helpers::seed(&state, 2, helpers::DOMAIN_ORBIT);
+        let mut ranked: Vec<u64> = (0..200).filter(|index| *index != 7).collect();
+        ranked.sort_unstable_by_key(|index| core_rank(&state, &seed, *index));
+        ranked.truncate(64);
+        ranked.sort_unstable();
+        assert_eq!(core, ranked);
+
+        // In epoch 1 the set of epoch 3 copies that core, and draws an orbit of its own.
+        state.slot = helpers::start_slot(1);
+        process_attesting_set_update(&config, &mut state).expect("an update");
+        let held = set_of(&state, 3);
+        assert_eq!(held.core, second.core);
+        assert_eq!(held.orbit_candidate_count, 200 - 64);
+
+        // In epoch 2 the set of epoch 4 is the third level's: 96 seats, ranked anew.
+        state.slot = helpers::start_slot(2);
+        process_attesting_set_update(&config, &mut state).expect("an update");
+        assert_eq!(set_of(&state, 4).core.len(), 96);
+
+        // And the cycle restarts: the set of epoch 6 has the first level's 32.
+        state.slot = helpers::start_slot(4);
+        process_attesting_set_update(&config, &mut state).expect("an update");
+        assert_eq!(set_of(&state, 6).core.len(), 32);
+    }
+
+    /// Without a sweep the core is the specification's: entered through the churn
+    /// budget, which the update keeps in the state.
+    #[test]
+    fn should_enter_the_core_through_churn_when_it_is_not_swept() {
         let config = ChainConfig {
             core_size: 32,
             orbit_size: 16,

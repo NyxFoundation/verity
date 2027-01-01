@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use serde::Deserialize;
-use verity_chain::beacon::ChainConfig;
+use verity_chain::beacon::{ChainConfig, SWEEP_MAX_ATTESTATION_SIGNATURES_PER_BLOCK};
 use verity_types::beacon::preset::{ATTESTING_SET_LIMIT, SLOTS_PER_EPOCH};
 use verity_types::beacon::{BlobParameters, Epoch, ForkDigest, Version, compute_fork_digest};
 use verity_types::{Bytes32, Slot};
@@ -223,6 +223,16 @@ impl NetworkSpec {
             ("CORE_SIZE", &raw.core_size, &mut chain.core_size),
             ("ORBIT_SIZE", &raw.orbit_size, &mut chain.orbit_size),
             (
+                "CORE_SIZE_CYCLE_EPOCHS",
+                &raw.core_size_cycle_epochs,
+                &mut chain.core_size_cycle_epochs,
+            ),
+            (
+                "CORE_SIZE_HOLD_EPOCHS",
+                &raw.core_size_hold_epochs,
+                &mut chain.core_size_hold_epochs,
+            ),
+            (
                 "CORE_ENTRY_CHURN_LIMIT_QUOTIENT",
                 &raw.core_entry_churn_limit_quotient,
                 &mut chain.core_entry_churn_limit_quotient,
@@ -242,25 +252,40 @@ impl NetworkSpec {
                 *field = value.uint(key)?;
             }
         }
+        // A fixed core has no peak of its own.
+        chain.core_size_max = match &raw.core_size_max {
+            Some(value) => value.uint("CORE_SIZE_MAX")?,
+            None => chain.core_size,
+        };
         // Both are divisors in the transition.
         if chain.core_entry_churn_limit_quotient == 0
             || chain.activation_churn_limit_quotient_izar == 0
         {
             return Err(malformed("a churn limit quotient is zero"));
         }
-        // What the containers were compiled to hold.
-        if chain.core_size > ATTESTING_SET_LIMIT as u64
+        // What `compute_core_size` asserts, and what the containers were compiled to hold.
+        if !chain.core_sweep_is_valid() {
+            return Err(malformed(
+                "CORE_SIZE, CORE_SIZE_MAX, CORE_SIZE_CYCLE_EPOCHS and CORE_SIZE_HOLD_EPOCHS \
+                 describe no sweep of the core",
+            ));
+        }
+        if chain.core_size.max(chain.core_size_max) > ATTESTING_SET_LIMIT as u64
             || chain.orbit_size > ATTESTING_SET_LIMIT as u64
         {
             return Err(malformed(
                 "the attesting set is larger than ATTESTING_SET_LIMIT",
             ));
         }
-        // A preset, which a network's configuration carries only when it departs from it.
-        if let Some(value) = &raw.max_attestation_signatures_per_block {
-            chain.max_attestation_signatures_per_block =
-                value.uint("MAX_ATTESTATION_SIGNATURES_PER_BLOCK")?;
-        }
+        // A preset, which a network's configuration does not carry. The Orbit
+        // measurements commit changes it together with the sweep it adds, so a network
+        // that sweeps its core is taken to run that commit's value.
+        chain.max_attestation_signatures_per_block = match &raw.max_attestation_signatures_per_block
+        {
+            Some(value) => value.uint("MAX_ATTESTATION_SIGNATURES_PER_BLOCK")?,
+            None if chain.sweeps_core() => SWEEP_MAX_ATTESTATION_SIGNATURES_PER_BLOCK,
+            None => chain.max_attestation_signatures_per_block,
+        };
 
         Ok(Self {
             gloas_fork_version: raw.gloas_fork_version.version("GLOAS_FORK_VERSION")?,
@@ -462,6 +487,12 @@ struct RawConfig {
     core_size: Option<Scalar>,
     #[serde(rename = "ORBIT_SIZE")]
     orbit_size: Option<Scalar>,
+    #[serde(rename = "CORE_SIZE_MAX")]
+    core_size_max: Option<Scalar>,
+    #[serde(rename = "CORE_SIZE_CYCLE_EPOCHS")]
+    core_size_cycle_epochs: Option<Scalar>,
+    #[serde(rename = "CORE_SIZE_HOLD_EPOCHS")]
+    core_size_hold_epochs: Option<Scalar>,
     #[serde(rename = "CORE_ENTRY_CHURN_LIMIT_QUOTIENT")]
     core_entry_churn_limit_quotient: Option<Scalar>,
     #[serde(rename = "ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR")]
@@ -645,25 +676,64 @@ BLOB_SCHEDULE:
         assert_eq!(spec.chain.genesis_fork_version, [0x10, 0x00, 0x00, 0x38]);
     }
 
-    #[test]
-    fn should_read_the_izar_keys_and_keep_the_rest_at_the_specification_s() {
-        let text = format!(
-            "{DEVNET}IZAR_FORK_VERSION: 0xa0000038\nCORE_SIZE: 7168\n\
-             ATTESTER_SLASHINGS_DISABLED_EPOCH: 0\nMAX_ATTESTATION_SIGNATURES_PER_BLOCK: 700\n"
-        );
-        let chain = NetworkSpec::parse(&text).expect("a devnet config").chain;
-        assert_eq!(chain.core_size, 7168);
-        assert_eq!(chain.attester_slashings_disabled_epoch, 0);
-        assert_eq!(chain.max_attestation_signatures_per_block, 700);
-        assert_eq!(chain.core_entry_churn_limit_quotient, 32_768);
-        assert_eq!(chain.activation_churn_limit_quotient_izar, 2048);
+    /// The Izar keys of the Orbit measurements network (`ethpandaops/ethereum-devnets`,
+    /// `network-configs/devnet-2/metadata/config.yaml`).
+    const SWEEP: &str = "IZAR_FORK_VERSION: 0xa0335060
+IZAR_FORK_EPOCH: 0
+ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR: 2048
+CORE_SIZE: 4096
+CORE_SIZE_MAX: 19456
+CORE_SIZE_CYCLE_EPOCHS: 16
+CORE_SIZE_HOLD_EPOCHS: 2
+ORBIT_SIZE: 1024
+CORE_ENTRY_CHURN_LIMIT_QUOTIENT: 32768
+ATTESTER_SLASHINGS_DISABLED_EPOCH: 0
+";
 
-        let chain = NetworkSpec::parse(DEVNET).expect("a devnet config").chain;
+    #[test]
+    fn should_read_a_sweep_of_the_core_and_take_its_signature_limit() {
+        let spec = NetworkSpec::parse(&format!("{DEVNET}{SWEEP}")).expect("a devnet config");
+        let chain = &spec.chain;
+        assert!(chain.sweeps_core());
+        assert_eq!(chain.core_size_at(0), 4096);
+        assert_eq!(chain.core_size_at(30), 19_456);
+        assert_eq!(chain.core_size_at(32), 4096);
+        assert_eq!(chain.attester_slashings_disabled_epoch, 0);
+        assert_eq!(chain.max_attestation_signatures_per_block, 1600);
+
+        // The key, where a configuration does carry it, is what counts.
+        let text = format!("{DEVNET}{SWEEP}MAX_ATTESTATION_SIGNATURES_PER_BLOCK: 700\n");
+        let spec = NetworkSpec::parse(&text).expect("a devnet config");
+        assert_eq!(spec.chain.max_attestation_signatures_per_block, 700);
+    }
+
+    #[test]
+    fn should_keep_a_fixed_core_when_the_file_names_no_sweep() {
+        let text = format!("{DEVNET}IZAR_FORK_VERSION: 0xa0000038\nCORE_SIZE: 7168\n");
+        let chain = NetworkSpec::parse(&text).expect("a devnet config").chain;
+        assert!(!chain.sweeps_core());
+        assert_eq!(chain.core_size_at(12), 7168);
+        assert_eq!(chain.core_size_max, 7168);
         assert_eq!(chain.max_attestation_signatures_per_block, 576);
         assert_eq!(chain.attester_slashings_disabled_epoch, 501_248);
+        assert_eq!(chain.core_entry_churn_limit_quotient, 32_768);
+    }
 
-        let text = format!("{DEVNET}CORE_ENTRY_CHURN_LIMIT_QUOTIENT: 0\n");
-        assert!(NetworkSpec::parse(&text).is_err());
+    #[test]
+    fn should_refuse_a_sweep_the_specification_asserts_against() {
+        for (from, to) in [
+            ("CORE_SIZE_MAX: 19456", "CORE_SIZE_MAX: 2048"),
+            ("CORE_SIZE: 4096", "CORE_SIZE: 4100"),
+            ("CORE_SIZE_HOLD_EPOCHS: 2", "CORE_SIZE_HOLD_EPOCHS: 0"),
+            ("CORE_SIZE_MAX: 19456", "CORE_SIZE_MAX: 65536"),
+            (
+                "CORE_ENTRY_CHURN_LIMIT_QUOTIENT: 32768",
+                "CORE_ENTRY_CHURN_LIMIT_QUOTIENT: 0",
+            ),
+        ] {
+            let text = format!("{DEVNET}{}", SWEEP.replace(from, to));
+            assert!(NetworkSpec::parse(&text).is_err(), "{to}");
+        }
     }
 
     #[test]

@@ -86,8 +86,11 @@ pub const MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: usize = 1024;
 pub const PTC_SIZE_IZAR: usize = 64;
 /// `ATTESTING_SET_EPOCHS`.
 pub const ATTESTING_SET_EPOCHS: usize = 3;
-/// `ATTESTING_SET_LIMIT`.
-pub const ATTESTING_SET_LIMIT: usize = 1 << 14;
+/// `ATTESTING_SET_LIMIT`: 2**14 at `v1.7.5`, and 2**15 in the Orbit measurements commit
+/// on top of it (`3da78e0f`), whose largest core does not fit the smaller one. It bounds a
+/// progressive list, so it is what the decoder accepts and no part of a root: the larger
+/// value reads every state the smaller one does.
+pub const ATTESTING_SET_LIMIT: usize = 1 << 15;
 /// `MAX_ATTESTATIONS_IZAR`.
 pub const MAX_ATTESTATIONS_IZAR: usize = 16;
 /// `MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD` (EIP-8394).

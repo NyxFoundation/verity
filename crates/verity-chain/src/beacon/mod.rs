@@ -82,7 +82,7 @@ use verity_types::beacon::{
     XmssSignature,
 };
 
-pub use config::ChainConfig;
+pub use config::{ChainConfig, SWEEP_MAX_ATTESTATION_SIGNATURES_PER_BLOCK};
 pub use fork_choice::{
     ExecutionEngine, ExecutionHead, Head, NoEngine, PayloadStatus, PayloadVerdict, Store,
 };

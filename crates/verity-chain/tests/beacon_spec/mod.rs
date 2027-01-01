@@ -204,6 +204,9 @@ pub fn config(case: &Path) -> ChainConfig {
         ("IZAR_FORK_EPOCH", &mut config.izar_fork_epoch),
         ("CORE_SIZE", &mut config.core_size),
         ("ORBIT_SIZE", &mut config.orbit_size),
+        ("CORE_SIZE_MAX", &mut config.core_size_max),
+        ("CORE_SIZE_CYCLE_EPOCHS", &mut config.core_size_cycle_epochs),
+        ("CORE_SIZE_HOLD_EPOCHS", &mut config.core_size_hold_epochs),
         (
             "CORE_ENTRY_CHURN_LIMIT_QUOTIENT",
             &mut config.core_entry_churn_limit_quotient,
