@@ -1,0 +1,11 @@
+# leanVM's prover holds its code once per CPU tier and runs the fastest one the machine
+# has, but a tier is only faster when it was compiled with its instructions, and this
+# wrapper does that. Without it a proof takes some 25 times as long, and a proposal is
+# late (docs/design/xmss.md, decision 9).
+[build]
+rustc-wrapper = "scripts/tier-rustc"
+
+# For the tiers' build scripts, which watch the variable: what was compiled before the
+# wrapper was set is compiled again.
+[env]
+RUSTC_WRAPPER = { value = "scripts/tier-rustc", relative = true }

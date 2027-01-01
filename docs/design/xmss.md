@@ -1,6 +1,6 @@
 ---
 title: leanXMSS on the beacon chain
-last_updated: 2027-01-01
+last_updated: 2027-01-02
 tags:
   - xmss
   - waggle
@@ -296,6 +296,34 @@ request and one of at most 1,024 entries until then.
 **`XMSS_SIGNATURE_SIZE` is 2,264 here and 2,404 in the EIP's text.** The signature in a
 header is the one every other container of this fork carries in this repository (leanVM
 0.24), and it is the one Silver's headers carry: they verify.
+
+### 9. The prover is built for every CPU it may run on
+
+leanVM holds its prover once per CPU tier (AVX2, AVX-512, GFNI and what goes with them) and
+runs the fastest one the machine has. Each is ordinary portable code until the compiler is
+told otherwise, for those crates alone: that is `scripts/tier-rustc`, leanVM's own compiler
+wrapper, which `.cargo/config.toml` names. The binary still runs on any x86-64 machine.
+
+Until 2027-01-02 this repository built without it. leanVM said so on stderr at the first proof
+and went on, some 25 times slower. Measured on one machine (Ryzen 9 8945HS, others working on
+it), with the time in milliseconds:
+
+| One proof of | Without the tiers | With |
+| ------------ | ----------------- | ---- |
+| 6 signatures | 1,000 | 42 |
+| 96 signatures (16 attestations of 6 votes) | 4,900 | 133 |
+| one received proof, merged | 3,100 | 143 |
+| eight received proofs, merged | 22,800 | 1,290 |
+
+On a machine that has AVX2 and no more, 6 signatures take about 100 ms and 96 about 600.
+With the tiers a signature more costs about 1 ms: 1,024 of them took 1.0 s and 4,096 4.2 s.
+
+- **An environment variable wins over the file.** With `RUSTC_WRAPPER` set to something else,
+  `sccache` for one, the tiers are slow again. `beacon_prover_tiers.rs` in `verity-crypto`
+  fails then.
+- **`cargo install --git` does not read the file** and needs the variable set to the script.
+- The wrapper is a copy, from the revision of `lean-vm`. It knows leanVM's layout of crates,
+  so look at it again when that revision moves; the same test notices.
 
 ## Verifying it
 
