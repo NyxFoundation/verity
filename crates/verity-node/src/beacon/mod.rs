@@ -60,7 +60,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use libssz::{SszDecode, SszEncode};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
-use verity_chain::beacon::fork_choice::{PARENT_PAYLOAD_UNVERIFIED, UNKNOWN_PARENT};
+use verity_chain::beacon::fork_choice::{
+    PARENT_PAYLOAD_UNVERIFIED, PAYLOAD_ATTESTATION_DUE_BPS, UNKNOWN_PARENT,
+};
 use verity_chain::beacon::gossip::SEEN;
 use verity_chain::beacon::{Invalid, Store, das};
 use verity_crypto::kzg::Kzg;
@@ -514,6 +516,7 @@ impl BeaconNode {
         let task = PeerTask {
             handle: handle.clone(),
             events,
+            clock: Arc::new(Clock::new(anchor.genesis_time, config.spec.clone())),
             fork_digest,
             fork_digests: config.spec.fork_digests(anchor.genesis_validators_root),
             chain: chain.clone(),
@@ -635,6 +638,7 @@ impl BeaconNode {
 struct PeerTask {
     handle: BeaconHandle,
     events: BeaconEvents,
+    clock: Arc<Clock>,
     fork_digest: ForkDigest,
     fork_digests: ForkDigests,
     chain: ChainHandle,
@@ -767,6 +771,7 @@ impl PeerTask {
     fn conversation(&self) -> Conversation {
         Conversation {
             handle: self.handle.clone(),
+            clock: Arc::clone(&self.clock),
             fork_digest: self.fork_digest,
             fork_digests: self.fork_digests.clone(),
             chain: self.chain.clone(),
@@ -821,8 +826,10 @@ impl PeerTask {
 }
 
 /// One peer's handshake and what follows it. Owns nothing but handles.
+#[derive(Clone)]
 struct Conversation {
     handle: BeaconHandle,
+    clock: Arc<Clock>,
     /// The digest of the fork the node is on: its topics, and its `Status`.
     fork_digest: ForkDigest,
     /// Every digest of the network: what a response chunk is typed by.
@@ -1043,23 +1050,37 @@ impl Conversation {
     }
 
     /// A gossip block: imported, or — when it does not link to what the store holds — the
-    /// cue to fetch the gap from the peer that forwarded it and then try once more. The
-    /// peer forwards a block before it can serve it by range, so the gap ends one slot
-    /// short of the block itself.
+    /// cue to fetch the gap from the peer that forwarded it and then try once more. When the
+    /// gap is the payload the block builds on, that alone is fetched. The peer forwards a
+    /// block before it can serve it by range, so the gap ends one slot short of the block
+    /// itself.
     async fn on_gossip_block(
         &self,
         source: PeerId,
         block: SignedBeaconBlock,
     ) -> Result<(), Invalid> {
         let slot = block.message.slot;
+        let mut late = false;
         let unlinked =
             |reason: Invalid| reason == UNKNOWN_PARENT || reason == PARENT_PAYLOAD_UNVERIFIED;
-        let mut result = self.chain.offer_block(block.clone()).await.map(|_| ());
+        let parent = block.message.parent_root;
+        let mut result = self.chain.offer_block(block.clone()).await;
+        if result == Err(PARENT_PAYLOAD_UNVERIFIED) && self.fetch_payload(source, parent).await {
+            result = self.chain.offer_block(block.clone()).await;
+        }
         if matches!(result, Err(reason) if unlinked(reason)) {
             tracing::debug!(slot = slot.0, %source, "gossip block does not link; syncing");
             self.sync(source, Slot(slot.0.saturating_sub(1))).await;
-            result = self.chain.import_block(block).await.and(Err(LATE));
+            result = self.chain.import_block(block).await;
+            late = result.is_ok();
         }
+        if let Ok(root) = result {
+            tokio::spawn(self.clone().recover_payload(source, slot, root));
+        }
+        let result = match result {
+            Ok(_) if late => Err(LATE),
+            other => other.map(|_| ()),
+        };
         match result {
             // Still unlinked: a sync that was already running owns the gap and will reach
             // this slot by range.
@@ -1075,10 +1096,26 @@ impl Conversation {
         result
     }
 
+    /// Asks the peer that forwarded the block of `slot` for its payload, when gossip has not
+    /// brought it by the time the payload-timeliness committee votes: the next block may
+    /// build on it, and one of this node's own should.
+    async fn recover_payload(self, source: PeerId, slot: Slot, root: Bytes32) {
+        tokio::time::sleep(self.clock.until(slot, PAYLOAD_ATTESTATION_DUE_BPS)).await;
+        let held = self.chain.envelopes(BlocksQuery::Roots(vec![root])).await;
+        if held.is_ok_and(|held| held.is_empty()) {
+            tracing::info!(slot = slot.0, %source, "no payload by gossip; asking the peer for it");
+            self.fetch_payload(source, root).await;
+        }
+    }
+
+    async fn fetch_payload(&self, peer: PeerId, root: Bytes32) -> bool {
+        range::fetch_payload(&self.handle, &self.chain, peer, &self.fork_digests, root).await
+    }
+
     /// A gossip payload envelope. One that arrives ahead of its block, or of its block's
     /// data columns, is kept by the chain task and applied when they are here; columns
     /// that gossip does not bring are asked of the peer that forwarded the envelope. One
-    /// that is lost is fetched by range when the next block turns out to build on it.
+    /// that is lost is fetched by root ([`Self::recover_payload`]).
     async fn on_gossip_envelope(
         &self,
         source: PeerId,
@@ -1088,26 +1125,15 @@ impl Conversation {
         let mut result = self.chain.offer_envelope(envelope.clone()).await;
         if result == Err(DATA_UNAVAILABLE) {
             tokio::time::sleep(COLUMN_GRACE).await;
-            let missing = self
-                .chain
-                .missing_columns(block_root)
-                .await
-                .unwrap_or_default();
-            if !missing.is_empty() {
-                let asked = missing.len();
-                let kept = range::fetch_columns(
-                    &self.handle,
-                    &self.chain,
-                    source,
-                    &self.fork_digests,
-                    block_root,
-                    missing,
-                )
-                .await;
-                tracing::debug!(block_root = %hex::encode(block_root), asked, kept, %source, "columns fetched by root");
-            }
-            // Applied already if the last column brought it in.
-            result = match self.chain.import_envelope(envelope).await {
+            let imported = range::import_with_columns(
+                &self.handle,
+                &self.chain,
+                source,
+                &self.fork_digests,
+                envelope,
+            )
+            .await;
+            result = match imported {
                 Err(reason) if reason == SEEN => Ok(()),
                 other => other,
             };
@@ -1252,3 +1278,6 @@ impl Conversation {
         }
     }
 }
+
+#[cfg(test)]
+mod peer_tests;

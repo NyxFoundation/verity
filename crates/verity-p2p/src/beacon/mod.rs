@@ -41,9 +41,9 @@
 //!
 //! Peer discovery lives beside this wire, not in it (the caller dials what it finds).
 //! Peer scoring is absent, and so is any limit on how often a peer may ask: both are
-//! named so their absence is a decision rather than an oversight. The by-root protocols
-//! for blocks and payload envelopes are answered and never asked — a node that misses a
-//! block re-syncs by range.
+//! named so their absence is a decision rather than an oversight. The by-root protocol
+//! for blocks is answered and never asked — a node that misses a block re-syncs by range.
+//! One that misses a payload asks for it by root.
 //!
 //! # Source
 //!
