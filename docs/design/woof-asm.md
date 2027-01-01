@@ -1,6 +1,6 @@
 ---
 title: WOOF assembly integration
-last_updated: 2026-12-31
+last_updated: 2027-01-01
 tags:
   - woof
   - assembly

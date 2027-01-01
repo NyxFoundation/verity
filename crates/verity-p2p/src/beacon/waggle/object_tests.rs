@@ -116,7 +116,14 @@ async fn should_keep_reading_the_stream_when_unknown_fields_have_non_len_wire_ty
         .unwrap();
     let (events, mut receiver) = mpsc::channel(4);
     let peer = PeerId::random();
-    read_pieces(&wire[..], peer, GossipKind::AggregateAndProof, events).await;
+    read_pieces(
+        &wire[..],
+        peer,
+        GossipKind::AggregateAndProof,
+        events,
+        QUIET,
+    )
+    .await;
     for _ in 0..2 {
         let event = receiver.recv().await.unwrap();
         let BeaconEvent::Waggle {

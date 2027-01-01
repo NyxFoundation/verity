@@ -14,7 +14,6 @@
 
 use std::io;
 
-use async_trait::async_trait;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::request_response;
 use libssz::SszEncode;
@@ -68,7 +67,6 @@ const fn max_chunks(protocol: Protocol) -> u64 {
 #[derive(Debug, Clone, Default)]
 pub struct Codec;
 
-#[async_trait]
 impl request_response::Codec for Codec {
     type Protocol = Protocol;
     type Request = Request;
