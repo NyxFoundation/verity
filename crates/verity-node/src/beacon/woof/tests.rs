@@ -98,6 +98,7 @@ fn should_serve_a_requested_chunk_once_and_with_the_header_to_a_peer_that_lacks_
     let mut tracker = Tracker::default();
     tracker.broadcast(&signed);
     let asker = peer();
+    tracker.subscription(asker, true);
     let ask = |request| Some(ProofChunkMetadata { have: 0, request });
     let now = Instant::now();
     let (out, _) = tracker.on_message(asker, &id, ask(1 << 5), None, None, now);
@@ -116,6 +117,8 @@ fn should_fetch_an_announced_aggregate_one_request_a_peer_at_a_time_until_whole(
     let (signed, id, header, chunks) = aggregate(200_000);
     let mut tracker = Tracker::default();
     let (first, second) = (peer(), peer());
+    tracker.subscription(first, true);
+    tracker.subscription(second, true);
     let now = Instant::now();
     assert!(tracker.track(&id, id.slot));
     let announce = Some(ProofChunkMetadata {
@@ -156,6 +159,49 @@ fn should_fetch_an_announced_aggregate_one_request_a_peer_at_a_time_until_whole(
     assert_eq!(complete, Some(signed));
     // Whole: nothing more is asked.
     assert!(tracker.tick(now, id.slot).is_empty());
+}
+
+/// A peer that is not subscribed can still send, on the stream the node subscribed
+/// with, but there is no stream to answer it on.
+#[test]
+fn should_ask_the_subscribed_peer_at_once_when_another_that_is_not_has_the_chunk_too() {
+    let (_, id, header, chunks) = aggregate(6400);
+    let mut tracker = Tracker::default();
+    let (subscribed, silent) = (peer(), peer());
+    tracker.subscription(subscribed, true);
+    let now = Instant::now();
+    assert!(tracker.track(&id, id.slot));
+    let holds = |have| Some(ProofChunkMetadata { have, request: 0 });
+    let first = Some(chunks[0].clone());
+    let (out, _) = tracker.on_message(silent, &id, holds(0b11), first, Some(header), now);
+    assert!(out.is_empty(), "nobody can be asked yet");
+    let (out, _) = tracker.on_message(subscribed, &id, holds(0b11), None, None, now);
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        (out[0].0, decode(&out[0].1).0.request),
+        (subscribed, 0b10),
+        "the one that can answer, without waiting for the other"
+    );
+}
+
+/// Nothing counts as sent to a peer before it is subscribed.
+#[test]
+fn should_serve_a_peer_in_full_once_it_subscribes() {
+    let (signed, id, _, _) = aggregate(6400);
+    let mut tracker = Tracker::default();
+    tracker.broadcast(&signed);
+    let (asker, now) = (peer(), Instant::now());
+    let ask = Some(ProofChunkMetadata {
+        have: 0,
+        request: 1 << 5,
+    });
+    let (out, _) = tracker.on_message(asker, &id, ask, None, None, now);
+    assert!(out.is_empty(), "there is no stream to send on");
+    tracker.subscription(asker, true);
+    assert_eq!(tracker.tick(now, id.slot).len(), 1, "told what is held");
+    let (out, _) = tracker.on_message(asker, &id, ask, None, None, now);
+    let piece = decode(&out[0].1).1.unwrap();
+    assert_eq!((piece.chunk.index, piece.signed_header.len()), (5, 1));
 }
 
 #[test]

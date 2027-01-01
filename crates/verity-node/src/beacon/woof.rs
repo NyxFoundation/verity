@@ -211,7 +211,8 @@ impl Tracker {
     /// One message of `peer` about a tracked aggregate: its metadata, its chunk, and
     /// `header` when the message brought one the node did not hold and it was found
     /// valid. Returns what is sent in answer — the chunks it asked for, and requests for
-    /// what its `have` newly offers — and the aggregate if this chunk completed it.
+    /// what its `have` newly offers — and the aggregate if this chunk completed it. A peer
+    /// that is not subscribed is sent nothing: there is no stream to send it on.
     fn on_message(
         &mut self,
         peer: PeerId,
@@ -252,18 +253,19 @@ impl Tracker {
                 }
             }
         }
+        let subscribed = self.peers.contains(&peer);
         if let Some(metadata) = metadata {
             let view = aggregate.peers.entry(peer).or_default();
             view.has |= metadata.have;
             // A peer that holds a chunk verified it against the header.
             view.header |= metadata.have != 0;
             for index in 0..TOTAL_PROOF_CHUNKS {
-                if metadata.request & (1 << index) != 0 {
+                if subscribed && metadata.request & (1 << index) != 0 {
                     out.extend(aggregate.piece(id, peer, index));
                 }
             }
         }
-        Self::request(id, aggregate, now, &mut out);
+        Self::request(id, aggregate, &self.peers, now, &mut out);
         (out, complete)
     }
 
@@ -271,7 +273,16 @@ impl Tracker {
     /// from each (`MAX_REQUESTS_PER_PEER`), none from two peers at once, and first the
     /// chunk the fewest peers announced. A request not answered in [`REQUEST_TIMEOUT`]
     /// is forgotten, which lets the chunk be requested again.
-    fn request(id: &AggregateId, aggregate: &mut Aggregate, now: Instant, out: &mut Vec<Outgoing>) {
+    ///
+    /// Only the `subscribed` are asked. Another peer never sees the request, and for as long
+    /// as the request lasts nobody else would be asked for that chunk.
+    fn request(
+        id: &AggregateId,
+        aggregate: &mut Aggregate,
+        subscribed: &[PeerId],
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) {
         if aggregate.closed {
             return;
         }
@@ -300,7 +311,9 @@ impl Tracker {
             let rarest = (0..TOTAL_PROOF_CHUNKS)
                 .filter(|index| wanted & (1 << index) != 0)
                 .min_by_key(|index| holders[*index]);
-            if let Some(index) = rarest {
+            if let Some(index) = rarest
+                && subscribed.contains(peer)
+            {
                 in_flight |= 1 << index;
                 view.asked = u8::try_from(index).ok().map(|index| (index, now));
                 view.told = Some(have);
@@ -335,7 +348,7 @@ impl Tracker {
                     out.push((peer, message(id, have, 0, None)));
                 }
             }
-            Self::request(id, aggregate, now, &mut out);
+            Self::request(id, aggregate, &self.peers, now, &mut out);
         }
         out
     }

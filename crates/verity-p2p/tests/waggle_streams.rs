@@ -15,11 +15,13 @@ use libp2p::{Multiaddr, PeerId, Stream, StreamProtocol, SwarmBuilder};
 use libp2p_stream::{Control, IncomingStreams};
 use tokio::time::{sleep, timeout};
 use verity_p2p::beacon::{
-    BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, GossipKind, GossipTopic, ObjectPieces,
+    BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, GossipKind, GossipTopic, MetaData,
+    ObjectPieces,
 };
 use verity_p2p::{PublishError, identity};
 
 const FORK_DIGEST: [u8; 4] = [0x25, 0x4f, 0xa0, 0xbf];
+const NEXT_DIGEST: [u8; 4] = [0x21, 0x40, 0x59, 0xa8];
 const WAGGLE: StreamProtocol = StreamProtocol::new("/waggle/1.0");
 const MESHSUB: StreamProtocol = StreamProtocol::new("/meshsub/1.1.0");
 const KIND: GossipKind = GossipKind::AggregateAndProof;
@@ -29,8 +31,8 @@ const TCP: &str = "/ip4/127.0.0.1/tcp/0";
 const QUIC: &str = "/ip4/127.0.0.1/udp/0/quic-v1";
 
 /// `TopicSubscription { topicID = 1 }`, framed: every length here is below 128.
-fn subscription() -> Vec<u8> {
-    let topic = GossipTopic::new(KIND, FORK_DIGEST).to_string();
+fn subscription(digest: [u8; 4]) -> Vec<u8> {
+    let topic = GossipTopic::new(KIND, digest).to_string();
     let len = u8::try_from(topic.len()).expect("a short topic");
     [&[len + 2, 0x0a, len], topic.as_bytes()].concat()
 }
@@ -143,11 +145,15 @@ impl Peer {
 
     /// The stream the node opened to subscribe here.
     async fn accept(&mut self) -> Stream {
+        self.accept_on(FORK_DIGEST).await
+    }
+
+    async fn accept_on(&mut self, digest: [u8; 4]) -> Stream {
         let (_, mut stream) = timeout(STAGE_TIMEOUT, self.incoming.next())
             .await
             .expect("the node opened no stream")
             .expect("the swarm runs");
-        exactly(&mut stream, &subscription()).await;
+        exactly(&mut stream, &subscription(digest)).await;
         stream
     }
 
@@ -173,13 +179,17 @@ impl Peer {
 
     /// Subscribes at the node.
     async fn subscribe(&mut self) -> Stream {
+        self.subscribe_to(FORK_DIGEST).await
+    }
+
+    async fn subscribe_to(&mut self, digest: [u8; 4]) -> Stream {
         let mut stream = self
             .control
             .open_stream(self.node, WAGGLE)
             .await
             .expect("a stream");
         stream
-            .write_all(&subscription())
+            .write_all(&subscription(digest))
             .await
             .expect("a subscription");
         stream.flush().await.expect("a flush");
@@ -258,6 +268,76 @@ async fn follow_a_reset_and_a_new_subscription(listen: &str) {
     sleep(Duration::from_millis(200)).await;
     node.waggle(KIND, peer.id, about(3)).await.expect("queued");
     exactly(&mut to_node, &object(3)).await;
+}
+
+/// The node moves to another fork digest, and the peer does not. The stream it subscribed
+/// with names the topic the node left: what belongs to the new one may not go on it. Nor is
+/// it the node's to close, and the devnet's other client would only open it again for the
+/// old topic.
+async fn leave_the_old_topics_stream_alone_after_a_move(listen: &str) {
+    let (node, mut events, address) = node(listen).await;
+    let mut peer = Peer::dial(node.local_peer_id(), address).await;
+    let _from_node = peer.accept().await;
+    let mut old = peer.subscribe().await;
+    assert!(subscribed(&mut events).await);
+
+    // What was sent before the move still arrives.
+    node.waggle(KIND, peer.id, about(1)).await.expect("queued");
+    let moved = node.rejoin(NEXT_DIGEST, Vec::new(), vec![KIND], MetaData::default());
+    moved.await.expect("a move");
+    assert!(!subscribed(&mut events).await);
+    exactly(&mut old, &object(1)).await;
+    node.waggle(KIND, peer.id, about(2)).await.expect("queued");
+    let mut byte = [0];
+    let read = timeout(Duration::from_secs(1), old.read(&mut byte)).await;
+    assert!(read.is_err(), "the node wrote on, or closed: {read:?}");
+
+    // The peer moves as well.
+    let mut from_node = peer.accept_on(NEXT_DIGEST).await;
+    let mut new = peer.subscribe_to(NEXT_DIGEST).await;
+    assert!(subscribed(&mut events).await);
+    node.waggle(KIND, peer.id, about(3)).await.expect("queued");
+    exactly(&mut new, &object(3)).await;
+    from_node.write_all(&object(4)).await.expect("a message");
+    from_node.flush().await.expect("a flush");
+    assert_eq!(heard(&mut events).await, about(4));
+
+    // Its leaving the old stream does not take the new subscription with it.
+    drop(old);
+    sleep(Duration::from_millis(200)).await;
+    node.waggle(KIND, peer.id, about(5)).await.expect("queued");
+    exactly(&mut new, &object(5)).await;
+}
+
+/// The node moves while it reads the subscription: the topic it names is one it left.
+#[tokio::test]
+async fn should_not_take_a_subscription_to_the_old_topic_that_arrives_across_the_move() {
+    let (node, mut events, address) = node(TCP).await;
+    let mut peer = Peer::dial(node.local_peer_id(), address).await;
+    let _from_node = peer.accept().await;
+    let stream = peer.control.open_stream(peer.node, WAGGLE).await;
+    let mut stream = stream.expect("a stream");
+    let frame = subscription(FORK_DIGEST);
+    stream.write_all(&frame[..1]).await.expect("half of it");
+    stream.flush().await.expect("a flush");
+    sleep(Duration::from_millis(200)).await;
+    let moved = node.rejoin(NEXT_DIGEST, Vec::new(), vec![KIND], MetaData::default());
+    moved.await.expect("a move");
+    sleep(Duration::from_millis(200)).await;
+    stream.write_all(&frame[1..]).await.expect("the rest");
+    stream.flush().await.expect("a flush");
+    let taken = timeout(Duration::from_secs(1), subscribed(&mut events)).await;
+    assert!(taken.is_err(), "subscribed to a topic the node left");
+}
+
+#[tokio::test]
+async fn should_leave_the_old_topics_stream_alone_after_a_move_over_tcp() {
+    leave_the_old_topics_stream_alone_after_a_move(TCP).await;
+}
+
+#[tokio::test]
+async fn should_leave_the_old_topics_stream_alone_after_a_move_over_quic() {
+    leave_the_old_topics_stream_alone_after_a_move(QUIC).await;
 }
 
 /// Publishes until the queue to the only peer has no room.
