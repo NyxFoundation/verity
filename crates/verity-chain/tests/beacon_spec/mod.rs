@@ -204,6 +204,18 @@ pub fn config(case: &Path) -> ChainConfig {
         ("IZAR_FORK_EPOCH", &mut config.izar_fork_epoch),
         ("CORE_SIZE", &mut config.core_size),
         ("ORBIT_SIZE", &mut config.orbit_size),
+        (
+            "CORE_ENTRY_CHURN_LIMIT_QUOTIENT",
+            &mut config.core_entry_churn_limit_quotient,
+        ),
+        (
+            "ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR",
+            &mut config.activation_churn_limit_quotient_izar,
+        ),
+        (
+            "ATTESTER_SLASHINGS_DISABLED_EPOCH",
+            &mut config.attester_slashings_disabled_epoch,
+        ),
         ("SLOT_DURATION_MS", &mut config.slot_duration_ms),
         ("SHARD_COMMITTEE_PERIOD", &mut config.shard_committee_period),
         (

@@ -20,7 +20,7 @@
 //!
 //! # Izar
 //!
-//! Izar (`specs/izar/` at tag `v1.7.3`, `docs/design/izar.md`) is switched the same way, on
+//! Izar (`specs/izar/` at tag `v1.7.5`, `docs/design/izar.md`) is switched the same way, on
 //! `BeaconState::is_izar`: leanXMSS signatures asked of [`Bls::xmss_verify`], a RANDAO
 //! reveal that is a VRF proof, an attesting set per epoch in place of every active
 //! validator, no sync committee, and no voluntary exit in a block (a validator leaves by a

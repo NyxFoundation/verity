@@ -490,6 +490,7 @@ const KNOWN_DIFFERENCES: &[(&str, &[&str])] = &[
         &[
             "gossip_beacon_block__valid_at_blob_parameters_limit",
             "gossip_beacon_block__valid_attestation_signatures",
+            "gossip_beacon_block__valid_attester_slashing_before_activation_epoch",
             "gossip_beacon_block__valid_attester_slashing_signatures",
             "gossip_beacon_block__valid_max_attestations",
             "gossip_beacon_block__valid_max_attester_slashings",
@@ -519,6 +520,31 @@ const KNOWN_DIFFERENCES: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// The cases of "the case sets the finalized checkpoint by fiat" that no longer do in the
+/// Izar vectors: from `v1.7.5` the tests finalize the chain with blocks (consensus-specs
+/// #6099), which Verity's store follows. The Gloas and Heze vectors are `v1.7.0`'s and
+/// still differ.
+const FINALIZED_BY_BLOCKS_IN_IZAR: &[&str] = &[
+    "gossip_beacon_attestation__ignore_finalized_not_ancestor",
+    "gossip_execution_payload_bid__ignore_builder_bid_limit_reached",
+    "gossip_execution_payload_bid__ignore_equal_value",
+    "gossip_execution_payload_bid__ignore_not_highest_value",
+    "gossip_execution_payload_bid__valid",
+    "gossip_execution_payload_bid__valid_at_payload_attestation_due",
+    "gossip_execution_payload_bid__valid_gas_limit_after_empty_parent",
+    "gossip_execution_payload_bid__valid_gas_limit_decrease_exceeding_limit",
+    "gossip_execution_payload_bid__valid_gas_limit_decrease_within_limit",
+    "gossip_execution_payload_bid__valid_gas_limit_increase_exceeding_limit",
+    "gossip_execution_payload_bid__valid_gas_limit_increase_within_limit",
+    "gossip_execution_payload_bid__valid_gas_limit_parent_under_step",
+    "gossip_execution_payload_bid__valid_gas_limit_target_equals_parent",
+    "gossip_execution_payload_bid__valid_higher_value",
+    "gossip_execution_payload_bid__valid_max_blobs",
+    "gossip_execution_payload_bid__valid_parent_exit_unknown_pubkey",
+    "gossip_execution_payload_bid__valid_parent_exit_wrong_source_address",
+    "gossip_execution_payload_bid__valid_zero_value_first_bid",
+];
+
 /// Replays one topic's cases. Those in [`KNOWN_DIFFERENCES`] must still differ, and no
 /// other may: a difference that closes has to leave the list, and a new one has to be
 /// explained there.
@@ -539,6 +565,7 @@ fn topic(handler: &str) {
         // A case one fork's vectors do not hold cannot differ there: Heze has no
         // deposits in a block, and so no case about them.
         .filter(|case| held.iter().any(|path| beacon_spec::name(path) == **case))
+        .filter(|case| !(beacon_spec::is_izar() && FINALIZED_BY_BLOCKS_IN_IZAR.contains(case)))
         .collect();
     let unexpected: Vec<String> = failed
         .iter()

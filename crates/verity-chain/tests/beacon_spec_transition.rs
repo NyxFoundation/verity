@@ -54,9 +54,11 @@ fn operation<T: SszDecode>(
 
 /// The operations Izar removes from a block: the sync aggregate (EIP-8390), voluntary
 /// exits, and with BLS the credential changes and the payload attestations
-/// (EIP-8530). Its vectors have none of them.
+/// (EIP-8530). A deposit through the legacy contract is refunded (EIP-8394). Its
+/// vectors have none of them.
 const REMOVED_IN_IZAR: &[&str] = &[
     "bls_to_execution_change",
+    "deposit_request",
     "payload_attestation",
     "sync_aggregate",
     "voluntary_exit",
@@ -149,6 +151,16 @@ fn should_match_the_spec_when_a_bls_to_execution_change_is_processed() {
 
 #[test]
 fn should_match_the_spec_when_a_builder_deposit_request_is_processed() {
+    // [Modified in Izar:EIP8394] The request of the new contract, under the old name.
+    if beacon_spec::is_izar() {
+        return operation(
+            "builder_deposit_request",
+            "builder_deposit_request",
+            |case, state, request| {
+                block::process_xmss_builder_deposit_request(&config(case), state, request)
+            },
+        );
+    }
     operation(
         "builder_deposit_request",
         "builder_deposit_request",
@@ -178,6 +190,10 @@ fn should_match_the_spec_when_a_consolidation_request_is_processed() {
 
 #[test]
 fn should_match_the_spec_when_a_deposit_request_is_processed() {
+    // [Modified in Izar:EIP8394] A legacy deposit is refunded, not processed.
+    if beacon_spec::is_izar() {
+        return;
+    }
     operation("deposit_request", "deposit_request", |_, state, request| {
         block::process_deposit_request(state, request);
         Ok(())
@@ -391,7 +407,7 @@ fn epoch_steps() -> impl Iterator<Item = &'static (&'static str, EpochStep)> {
             "eth1_data_reset" => !(heze || izar),
             "attesting_set_update" => izar,
             // The Izar vectors hold none for this step.
-            "pending_consolidations" => !izar,
+            "pending_deposits_churn" => !izar,
             _ => true,
         })
 }

@@ -28,14 +28,16 @@ use verity_types::beacon::{
     ExecutionRequests, Fork, ForkData, HistoricalSummary, IndexedAttestation,
     IndexedPayloadAttestation, Izar, KzgProofs, Limited, PayloadAttestation,
     PayloadAttestationData, PayloadAttestationMessage, PayloadAttestations, PendingConsolidation,
-    PendingDeposit, PendingPartialWithdrawal, ProposerPreferences, ProposerSlashing,
-    ProposerSlashings, SignedAggregateAndProof, SignedBeaconBlock, SignedBeaconBlockHeader,
-    SignedBlsToExecutionChange, SignedContributionAndProof, SignedExecutionPayloadBid,
-    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedVoluntaryExit,
-    SingleAttestation, SyncAggregate, SyncAggregatorSelectionData, SyncCommittee,
-    SyncCommitteeContribution, SyncCommitteeMessage, Transactions, Validator,
-    ValidatorPqRegistration, ValidatorPqRegistrationRequest, ValidatorPqRegistrationRequests,
-    VoluntaryExit, VoluntaryExits, Withdrawal, WithdrawalRequest, WithdrawalRequests, Withdrawals,
+    PendingDeposit, PendingPartialWithdrawal, PendingValidatorDeposit, ProposerPreferences,
+    ProposerSlashing, ProposerSlashings, SignedAggregateAndProof, SignedBeaconBlock,
+    SignedBeaconBlockHeader, SignedBlsToExecutionChange, SignedContributionAndProof,
+    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+    SignedVoluntaryExit, SingleAttestation, SyncAggregate, SyncAggregatorSelectionData,
+    SyncCommittee, SyncCommitteeContribution, SyncCommitteeMessage, Transactions, Validator,
+    ValidatorDepositRequest, ValidatorDepositRequests, ValidatorPqRegistration,
+    ValidatorPqRegistrationRequest, ValidatorPqRegistrationRequests, VoluntaryExit, VoluntaryExits,
+    Withdrawal, WithdrawalRequest, WithdrawalRequests, Withdrawals, XmssBuilderDepositRequest,
+    XmssBuilderDepositRequests,
 };
 
 /// Containers the vectors hold and `verity_types::beacon` does not, each for a reason:
@@ -182,11 +184,14 @@ const BEFORE_IZAR: &[&str] = &[
     "VoluntaryExits",
 ];
 /// The containers whose Izar form is a Rust type of its own (`izar:` below): a fixed-size
-/// shape Izar changes, or a list it bounds differently.
+/// shape Izar changes, a list it bounds differently, or — the builder's deposit — a name
+/// it gives to another container (EIP-8394). `PendingDeposit` it removes.
 const RESHAPED_IN_IZAR: &[&str] = &[
     "Attestations",
-    "AttesterSlashings",
     "Builder",
+    "BuilderDepositRequest",
+    "BuilderDepositRequests",
+    "PendingDeposit",
     "ProposerSlashing",
     "ProposerSlashings",
     "Validator",
@@ -194,7 +199,13 @@ const RESHAPED_IN_IZAR: &[&str] = &[
 
 containers! {
     should_match_the_spec_for_izar_attestations: Limited<libssz_types::ProgressiveList<Attestation>, 16> = "izar:Attestations",
-    should_match_the_spec_for_izar_attester_slashings: Limited<libssz_types::ProgressiveList<AttesterSlashing>, 64> = "izar:AttesterSlashings",
+    should_match_the_spec_for_izar_builder_deposit_request: XmssBuilderDepositRequest = "izar:BuilderDepositRequest",
+    should_match_the_spec_for_izar_builder_deposit_requests: XmssBuilderDepositRequests = "izar:BuilderDepositRequests",
+    should_match_the_spec_for_legacy_builder_deposit_request: BuilderDepositRequest = "izar:LegacyBuilderDepositRequest",
+    should_match_the_spec_for_legacy_builder_deposit_requests: BuilderDepositRequests = "izar:LegacyBuilderDepositRequests",
+    should_match_the_spec_for_pending_validator_deposit: PendingValidatorDeposit = "izar:PendingValidatorDeposit",
+    should_match_the_spec_for_validator_deposit_request: ValidatorDepositRequest = "izar:ValidatorDepositRequest",
+    should_match_the_spec_for_validator_deposit_requests: ValidatorDepositRequests = "izar:ValidatorDepositRequests",
     should_match_the_spec_for_izar_builder: Izar<Builder> = "izar:Builder",
     should_match_the_spec_for_izar_proposer_slashing: Izar<ProposerSlashing> = "izar:ProposerSlashing",
     should_match_the_spec_for_izar_proposer_slashings: Limited<libssz_types::ProgressiveList<Izar<ProposerSlashing>>, 16> = "izar:ProposerSlashings",
