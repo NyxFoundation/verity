@@ -190,8 +190,8 @@ Of the 13 payloads whose successor was looked at, the next proposer built on 10.
 other three blocks stayed canonical with their payload voted absent by the other nodes'
 PTC members: two were the first proposals seconds after the node started, one was the
 first slot of an epoch. Verity
-reveals the envelope within 50 ms of publishing the block; whether the others discard an
-envelope that arrives before they have imported its block was not established. It is the
+reveals the envelope within 50 ms of publishing the block; a Lighthouse node
+that gets it before it has imported the block does not pass it on (12 of 12, 2027-01-01, #126). It is the
 Gloas proposer's behaviour and not something Heze changes, and it is the first thing to
 look at in a longer run.
 
