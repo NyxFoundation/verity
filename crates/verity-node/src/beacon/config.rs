@@ -381,6 +381,19 @@ impl ForkDigests {
             .map_or([0; 4], |(_, digest)| *digest)
     }
 
+    /// The digests in force at some slot of `from..=to`, oldest first.
+    #[must_use]
+    pub fn between(&self, from: Slot, to: Slot) -> Vec<ForkDigest> {
+        let (from, to) = (epoch_of(from), epoch_of(to));
+        let until = self.0.iter().skip(1).map(|(start, _)| *start);
+        self.0
+            .iter()
+            .zip(until.chain([Epoch::MAX]))
+            .filter(|((start, _), until)| *start <= to && *until > from)
+            .map(|((_, digest), _)| *digest)
+            .collect()
+    }
+
     /// Whether `digest` is one of this network's.
     #[must_use]
     pub fn knows(&self, digest: ForkDigest) -> bool {
@@ -541,6 +554,18 @@ BLOB_SCHEDULE:
             spec.fork_digests([7; 32]),
             ForkDigests::of([(0, spec.fork_digest([7; 32], 0))])
         );
+    }
+
+    #[test]
+    fn should_name_the_digests_in_force_between_two_slots() {
+        let (a, b, c) = ([1; 4], [2; 4], [3; 4]);
+        let digests = ForkDigests::of([(0, a), (4, b), (9, c)]);
+        let between = |from, to| digests.between(Slot(from), Slot(to));
+        assert_eq!(between(0, 127), [a]);
+        assert_eq!(between(126, 128), [a, b]);
+        assert_eq!(between(128, 130), [b]);
+        assert_eq!(between(100, 9 * 32), [a, b, c]);
+        assert_eq!(between(9 * 32, u64::MAX), [c]);
     }
 
     #[test]

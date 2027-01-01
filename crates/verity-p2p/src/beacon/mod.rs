@@ -41,9 +41,9 @@
 //!
 //! Peer discovery lives beside this wire, not in it (the caller dials what it finds).
 //! Peer scoring is absent, and so is any limit on how often a peer may ask: both are
-//! named so their absence is a decision rather than an oversight. The by-root protocols
-//! for blocks and payload envelopes are answered and never asked — a node that misses a
-//! block re-syncs by range.
+//! named so their absence is a decision rather than an oversight. The by-root protocol
+//! for blocks is answered and never asked — a node that misses a block re-syncs by range.
+//! One that misses a payload asks for it by root.
 //!
 //! # Source
 //!
@@ -91,14 +91,11 @@ pub struct BeaconConfig {
     pub keypair: Keypair,
     /// Addresses to listen on, e.g. `/ip4/0.0.0.0/tcp/9000` and `/ip4/0.0.0.0/udp/9001/quic-v1`.
     pub listen: Vec<Multiaddr>,
-    /// The digest of the fork the node is on: the topic segment, and the context of every
-    /// block chunk it expects.
-    pub fork_digest: ForkDigest,
     /// Peers to dial at startup.
     pub peers: Vec<Multiaddr>,
-    /// The gossip channels to join: [`GossipKind::ALL`], and whichever subnets the node
-    /// serves.
-    pub topics: Vec<GossipKind>,
+    /// The gossip topics to join: [`GossipKind::ALL`], and whichever subnets the node
+    /// serves. They may be of more than one fork digest.
+    pub topics: Vec<GossipTopic>,
     /// What the node answers a `MetaData` request with.
     pub metadata: MetaData,
     /// Capacity of the command channel into the network task.
@@ -108,15 +105,17 @@ pub struct BeaconConfig {
 }
 
 impl BeaconConfig {
-    /// A configuration with the tunables at their defaults.
+    /// A configuration on the global topics of `fork_digest`, with the tunables at their
+    /// defaults.
     #[must_use]
     pub fn new(keypair: Keypair, listen: Vec<Multiaddr>, fork_digest: ForkDigest) -> Self {
         Self {
             keypair,
             listen,
-            fork_digest,
             peers: Vec::new(),
-            topics: GossipKind::ALL.to_vec(),
+            topics: GossipKind::ALL
+                .map(|kind| GossipTopic::new(kind, fork_digest))
+                .to_vec(),
             metadata: MetaData::default(),
             command_buffer: 64,
             event_buffer: 512,

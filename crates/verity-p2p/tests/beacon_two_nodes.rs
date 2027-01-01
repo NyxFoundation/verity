@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio::time::{sleep, timeout};
 use verity_p2p::beacon::{
     BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, BlocksByRangeRequest, Chunk,
-    GOODBYE_CLIENT_SHUTDOWN, GossipKind, MetaData, Request, Response, Status,
+    GOODBYE_CLIENT_SHUTDOWN, GossipKind, GossipTopic, MetaData, Request, Response, Status,
 };
 use verity_p2p::{Direction, Multiaddr, PeerId, PublishError, identity};
 use verity_types::Slot;
@@ -32,11 +32,13 @@ async fn node(listen: &str) -> (BeaconHandle, BeaconEvents, Multiaddr) {
         vec![listen.parse().expect("multiaddr")],
         FORK_DIGEST,
     );
-    config.topics.extend((0..64).map(GossipKind::Attestation));
-    config.topics.extend((0..4).map(GossipKind::SyncCommittee));
-    config
-        .topics
-        .extend((0..128).map(GossipKind::DataColumnSidecar));
+    config.topics.extend(
+        (0..64)
+            .map(GossipKind::Attestation)
+            .chain((0..4).map(GossipKind::SyncCommittee))
+            .chain((0..128).map(GossipKind::DataColumnSidecar))
+            .map(|kind| GossipTopic::new(kind, FORK_DIGEST)),
+    );
     let (handle, mut events, _task) = verity_p2p::beacon::spawn(config).await.expect("a node");
     let address = wait_for(&mut events, |event| match event {
         BeaconEvent::NewListenAddr(address) => Some(address),
@@ -105,7 +107,7 @@ async fn relay_gossip_on_the_verdict(listen: &str) {
         );
     }
 
-    let column = GossipKind::DataColumnSidecar(127);
+    let column = GossipTopic::new(GossipKind::DataColumnSidecar(127), FORK_DIGEST);
     // Bob forwards to his mesh alone, so both have to be in it before anything is sent.
     timeout(STAGE_TIMEOUT, async {
         while bob.counters().mesh_peers() < 2 {
@@ -138,7 +140,7 @@ async fn relay_gossip_on_the_verdict(listen: &str) {
             .expect("a report");
     }
     let BeaconEvent::Gossip {
-        kind,
+        topic,
         source,
         payload,
         ..
@@ -146,7 +148,7 @@ async fn relay_gossip_on_the_verdict(listen: &str) {
     else {
         unreachable!("only gossip is selected");
     };
-    assert_eq!((kind, source), (column, bob.local_peer_id()));
+    assert_eq!((topic, source), (column, bob.local_peer_id()));
     assert_eq!(payload, vec![2; 2048]);
 }
 

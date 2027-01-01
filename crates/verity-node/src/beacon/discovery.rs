@@ -22,12 +22,13 @@ use verity_types::beacon::ForkDigest;
 /// The running discovery service.
 pub struct Discovery {
     discv5: Discv5,
-    fork_digest: ForkDigest,
+    /// Signs the record when the fork or the subnets in it change.
+    key: CombinedKey,
 }
 
 impl Discovery {
     /// Binds UDP `port` on every interface, serves `record`, and seeds the table with
-    /// `bootnodes`.
+    /// `bootnodes`. Both keys are the record's: discv5 keeps the first to itself.
     ///
     /// # Errors
     ///
@@ -37,7 +38,7 @@ impl Discovery {
         key: CombinedKey,
         port: u16,
         bootnodes: &[String],
-        fork_digest: ForkDigest,
+        update_key: CombinedKey,
     ) -> Result<Self, String> {
         let listen = ListenConfig::Ipv4 {
             ip: Ipv4Addr::UNSPECIFIED,
@@ -58,8 +59,22 @@ impl Discovery {
             .map_err(|error| format!("cannot start discovery on UDP port {port}: {error}"))?;
         Ok(Self {
             discv5,
-            fork_digest,
+            key: update_key,
         })
+    }
+
+    /// Moves the record to the fork and subnets of `fields`.
+    ///
+    /// # Errors
+    ///
+    /// A rendered reason when the record cannot be signed again; it is then unchanged.
+    pub fn rejoin(
+        &mut self,
+        fields: &super::enr::RecordFields,
+        spec: &super::NetworkSpec,
+    ) -> Result<(), String> {
+        let record = self.discv5.external_enr();
+        super::enr::refresh(&mut record.write(), &self.key, fields, spec)
     }
 
     /// This node's record as it stands: discovery updates the address in it from what
@@ -69,43 +84,38 @@ impl Discovery {
         self.discv5.local_enr().to_base64()
     }
 
-    /// The peers known now that are worth dialing.
+    /// The peers known now that are worth dialing: on one of `fork_digests`, with an
+    /// address.
     #[must_use]
-    pub fn known(&self) -> Vec<(PeerId, Multiaddr)> {
+    pub fn known(&self, fork_digests: &[ForkDigest]) -> Vec<(PeerId, Multiaddr)> {
         self.discv5
             .table_entries_enr()
             .iter()
-            .filter_map(|record| dialable(record, self.fork_digest))
+            .filter_map(|record| dialable(record, fork_digests))
             .collect()
     }
 
-    /// One walk toward a random identifier, which is how the table grows. Resolves to the
-    /// peers it found that are worth dialing.
-    pub fn walk(&self) -> impl Future<Output = Vec<(PeerId, Multiaddr)>> + Send + 'static {
+    /// One walk toward a random identifier, which is how the table grows: what it finds
+    /// is then among [`Self::known`].
+    pub fn walk(&self) -> impl Future<Output = ()> + Send + 'static {
         let query = self.discv5.find_node(NodeId::random());
-        let fork_digest = self.fork_digest;
         async move {
-            query
-                .await
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|record| dialable(record, fork_digest))
-                .collect()
+            let _ = query.await;
         }
     }
 }
 
-/// The libp2p identity and address of a record on `fork_digest`; `None` for a record on
-/// another fork, without `eth2`, without an IPv4 address and a port, or with a key that
+/// The libp2p identity and address of a record on one of `fork_digests`; `None` for a
+/// record on another fork, without `eth2`, without an IPv4 address and a port, or with a key that
 /// is not secp256k1.
 ///
 /// The address is the QUIC one when the record has a `quic` port, and the TCP one
 /// otherwise. Lodestar refuses `/yamux/1.0.0` on a TCP connection it did not dial and
 /// closes it; over QUIC, which needs no multiplexer, it stays.
-fn dialable(record: &discv5::Enr, fork_digest: ForkDigest) -> Option<(PeerId, Multiaddr)> {
+fn dialable(record: &discv5::Enr, fork_digests: &[ForkDigest]) -> Option<(PeerId, Multiaddr)> {
     // `ENRForkID`: the digest, then the next fork's version and epoch.
     let eth2 = record.get_decodable::<[u8; 16]>("eth2")?.ok()?;
-    if eth2[..4] != fork_digest {
+    if fork_digests.iter().all(|digest| eth2[..4] != *digest) {
         return None;
     }
     let ip = record.ip4()?;
@@ -157,8 +167,8 @@ mod tests {
             fork_digest: DIGEST,
             next_fork_digest: [0; 4],
             custody_group_count: 8,
-            all_subnets: true,
-            izar: false,
+            attnets: [0xff; 8],
+            syncnets: Some(0x0f),
         }
     }
 
@@ -168,7 +178,7 @@ mod tests {
         let address = Some(Ipv4Addr::new(10, 0, 0, 7));
         let (record, _) = local_record(&keypair, &fields(address, 9000), &spec()).expect("record");
 
-        let (peer, dial) = dialable(&record, DIGEST).expect("dialable");
+        let (peer, dial) = dialable(&record, &[[0, 0, 0, 1], DIGEST]).expect("dialable");
         assert_eq!(peer, keypair.public().to_peer_id());
         assert_eq!(
             dial.to_string(),
@@ -186,17 +196,17 @@ mod tests {
             .add_value("eth2", &eth2)
             .build(&enr::CombinedKey::generate_secp256k1())
             .expect("a record");
-        let (peer, dial) = dialable(&tcp_only, DIGEST).expect("dialable");
+        let (peer, dial) = dialable(&tcp_only, &[DIGEST]).expect("dialable");
         assert_eq!(
             dial.to_string(),
             format!("/ip4/10.0.0.7/tcp/9000/p2p/{peer}")
         );
 
         // Another fork, or nowhere to dial: not a peer.
-        assert!(dialable(&record, [0, 0, 0, 1]).is_none());
+        assert!(dialable(&record, &[[0, 0, 0, 1]]).is_none());
         let (unaddressed, _) =
             local_record(&keypair, &fields(None, 9000), &spec()).expect("record");
-        assert!(dialable(&unaddressed, DIGEST).is_none());
+        assert!(dialable(&unaddressed, &[DIGEST]).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -212,7 +222,8 @@ mod tests {
             let keypair = Keypair::generate_secp256k1();
             let (record, key) =
                 local_record(&keypair, &fields(loopback, port), &spec()).expect("record");
-            let discovery = Discovery::start(record, key, port, bootnodes, DIGEST)
+            let update_key = crate::beacon::enr::record_key(&keypair).expect("a key");
+            let discovery = Discovery::start(record, key, port, bootnodes, update_key)
                 .await
                 .expect("discovery starts");
             (keypair.public().to_peer_id(), discovery)
@@ -223,8 +234,8 @@ mod tests {
 
         // The bootnode is in the table from the start; a walk reaches it and changes
         // nothing about that.
-        let _ = joiner.walk().await;
-        let known = joiner.known();
+        joiner.walk().await;
+        let known = joiner.known(&[DIGEST]);
         assert!(
             known.iter().any(|(peer, _)| *peer == boot_peer),
             "{known:?}"

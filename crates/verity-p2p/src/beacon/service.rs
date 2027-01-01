@@ -31,12 +31,11 @@ use libp2p::request_response::{self, OutboundRequestId};
 use libp2p::swarm::SwarmEvent;
 use libp2p::{Multiaddr, PeerId, Swarm, SwarmBuilder, identify, noise, tcp, yamux};
 use tokio::sync::{mpsc, oneshot};
-use verity_types::beacon::ForkDigest;
 
 use super::BeaconConfig;
 use super::behaviour::{Behaviour, BehaviourEvent};
 use super::messages::{MetaData, Protocol, Request, Response, Status};
-use super::topic::{GossipKind, GossipTopic};
+use super::topic::GossipTopic;
 use crate::config::MAX_PAYLOAD_SIZE;
 use crate::error::{BuildError, CommandError, PublishError, RequestError};
 use crate::reqresp::messages::{ErrorCode, MALFORMED_REQUEST};
@@ -115,12 +114,12 @@ pub enum BeaconEvent {
         /// Where the answer goes.
         channel: StatusChannel,
     },
-    /// A gossip message on a subscribed topic of this fork: uncompressed SSZ, undecoded
+    /// A gossip message on a subscribed topic: uncompressed SSZ, undecoded
     /// and unvalidated. It is forwarded to no one until [`BeaconHandle::report`] is called
     /// with `id` and `source`.
     Gossip {
-        /// The channel it arrived on.
-        kind: GossipKind,
+        /// The topic it arrived on.
+        topic: GossipTopic,
         /// The peer that forwarded it.
         source: PeerId,
         /// The message ID, which the verdict is reported under.
@@ -150,12 +149,16 @@ enum Command {
         accept: bool,
     },
     Publish {
-        kind: GossipKind,
+        topic: GossipTopic,
         payload: Vec<u8>,
         reply: oneshot::Sender<Result<(), PublishError>>,
     },
     Disconnect {
         peer: PeerId,
+    },
+    Rejoin {
+        topics: Vec<GossipTopic>,
+        metadata: MetaData,
     },
 }
 
@@ -231,13 +234,13 @@ impl BeaconHandle {
         self.send(Command::Report { id, source, accept }).await
     }
 
-    /// Publishes uncompressed SSZ bytes this node originated on a gossip channel of its
-    /// fork. A subnet the node has not joined is reached through the peers that have.
-    pub async fn publish(&self, kind: GossipKind, payload: Vec<u8>) -> Result<(), PublishError> {
+    /// Publishes uncompressed SSZ bytes this node originated on `topic`. A topic the node
+    /// has not joined is reached through the peers that have.
+    pub async fn publish(&self, topic: GossipTopic, payload: Vec<u8>) -> Result<(), PublishError> {
         let (reply, response) = oneshot::channel();
         self.commands
             .send(Command::Publish {
-                kind,
+                topic,
                 payload,
                 reply,
             })
@@ -249,6 +252,16 @@ impl BeaconHandle {
     /// Closes every connection to `peer`.
     pub async fn disconnect(&self, peer: PeerId) -> Result<(), CommandError> {
         self.send(Command::Disconnect { peer }).await
+    }
+
+    /// Puts the node on `topics` and no others, and answers `MetaData` requests with
+    /// `metadata` from now on. A topic it is on already keeps its mesh.
+    pub async fn rejoin(
+        &self,
+        topics: Vec<GossipTopic>,
+        metadata: MetaData,
+    ) -> Result<(), CommandError> {
+        self.send(Command::Rejoin { topics, metadata }).await
     }
 
     async fn send(&self, command: Command) -> Result<(), CommandError> {
@@ -280,8 +293,7 @@ pub async fn spawn(
             .listen_on(address.clone())
             .map_err(|e| BuildError::Listen(format!("{address}: {e}")))?;
     }
-    for kind in config.topics.iter().copied() {
-        let topic = GossipTopic::new(kind, config.fork_digest);
+    for topic in &config.topics {
         swarm
             .behaviour_mut()
             .gossipsub
@@ -305,7 +317,7 @@ pub async fn spawn(
         events: event_tx,
         control_events: control_tx,
         pending: HashMap::new(),
-        fork_digest: config.fork_digest,
+        topics: config.topics,
         metadata: config.metadata,
         counters: Arc::clone(&counters),
         ready: Some(ready_tx),
@@ -367,7 +379,8 @@ struct Service {
     control_events: mpsc::UnboundedSender<BeaconEvent>,
     pending:
         HashMap<(Protocol, OutboundRequestId), oneshot::Sender<Result<Response, RequestError>>>,
-    fork_digest: ForkDigest,
+    /// The topics joined.
+    topics: Vec<GossipTopic>,
     metadata: MetaData,
     counters: Arc<NetworkCounters>,
     ready: Option<oneshot::Sender<Result<(), String>>>,
@@ -448,23 +461,37 @@ impl Service {
             Command::Respond { channel, response } => self.respond(channel, response),
             Command::Report { id, source, accept } => self.report(&id, &source, accept),
             Command::Publish {
-                kind,
+                topic,
                 payload,
                 reply,
             } => {
-                let _ = reply.send(self.publish(kind, &payload));
+                let _ = reply.send(self.publish(topic, &payload));
             }
             Command::Disconnect { peer } => {
                 let _ = self.swarm.disconnect_peer_id(peer);
             }
+            Command::Rejoin { topics, metadata } => self.rejoin(topics, metadata),
         }
     }
 
-    fn publish(&mut self, kind: GossipKind, payload: &[u8]) -> Result<(), PublishError> {
+    fn rejoin(&mut self, topics: Vec<GossipTopic>, metadata: MetaData) {
+        let gossipsub = &mut self.swarm.behaviour_mut().gossipsub;
+        for topic in topics.iter().filter(|topic| !self.topics.contains(topic)) {
+            // Refused only by the topic filter, which allows every topic of this network
+            // (`gossip::limits`).
+            let _ = gossipsub.subscribe(&IdentTopic::new(topic.to_string()));
+        }
+        for topic in self.topics.iter().filter(|topic| !topics.contains(topic)) {
+            gossipsub.unsubscribe(&IdentTopic::new(topic.to_string()));
+        }
+        self.topics = topics;
+        self.metadata = metadata;
+    }
+
+    fn publish(&mut self, topic: GossipTopic, payload: &[u8]) -> Result<(), PublishError> {
         if payload.len() > MAX_PAYLOAD_SIZE {
             return Err(PublishError::PayloadTooLarge);
         }
-        let topic = GossipTopic::new(kind, self.fork_digest);
         self.swarm
             .behaviour_mut()
             .gossipsub
@@ -628,9 +655,8 @@ impl Service {
         id: &MessageId,
         message: &gossipsub::Message,
     ) -> bool {
-        let topic = GossipTopic::parse(message.topic.as_str())
-            .filter(|topic| topic.fork_digest == self.fork_digest);
-        let Some(topic) = topic else {
+        // Gossipsub hands out only what came on a topic the node is on.
+        let Some(topic) = GossipTopic::parse(message.topic.as_str()) else {
             self.counters.gossip_invalid.fetch_add(1, Ordering::Relaxed);
             return false;
         };
@@ -639,7 +665,7 @@ impl Service {
             return false;
         };
         let event = BeaconEvent::Gossip {
-            kind: topic.kind,
+            topic,
             source,
             id: id.clone(),
             payload,

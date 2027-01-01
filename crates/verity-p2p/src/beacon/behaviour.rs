@@ -37,7 +37,7 @@ pub struct Behaviour {
     pub blocks_by_root: request_response::Behaviour<Codec>,
     /// Payload envelopes by slot range. Requested and served.
     pub envelopes_by_range: request_response::Behaviour<Codec>,
-    /// Payload envelopes by block root. Served; likewise never asked by this node.
+    /// Payload envelopes by block root. Requested and served.
     pub envelopes_by_root: request_response::Behaviour<Codec>,
     /// Data-column sidecars by slot range. Requested and served.
     pub columns_by_range: request_response::Behaviour<Codec>,

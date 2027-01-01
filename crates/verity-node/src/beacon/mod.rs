@@ -49,6 +49,7 @@ pub mod engine;
 pub mod enr;
 pub mod range;
 pub mod signer;
+pub mod wire;
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -57,22 +58,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ::enr::EnrKey as _;
 use libssz::{SszDecode, SszEncode};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
-use verity_chain::beacon::fork_choice::{PARENT_PAYLOAD_UNVERIFIED, UNKNOWN_PARENT};
+use verity_chain::beacon::fork_choice::{
+    PARENT_PAYLOAD_UNVERIFIED, PAYLOAD_ATTESTATION_DUE_BPS, UNKNOWN_PARENT,
+};
 use verity_chain::beacon::gossip::SEEN;
 use verity_chain::beacon::{Invalid, Store, das};
 use verity_crypto::kzg::Kzg;
 use verity_db::{BeaconRepository, ColumnFamily, RocksBackend};
 use verity_p2p::beacon::{
     BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, Chunk, GOODBYE_CLIENT_SHUTDOWN,
-    GOODBYE_IRRELEVANT_NETWORK, GossipKind, MAX_REQUEST_BLOCKS, MessageId, MetaData, Request,
+    GOODBYE_IRRELEVANT_NETWORK, GossipKind, GossipTopic, MAX_REQUEST_BLOCKS, MessageId, Request,
     Response, Status, StatusChannel, VERDICT_WINDOW,
 };
 use verity_p2p::gossip::limits::MAX_PUBLISH_MESSAGES;
 use verity_p2p::multiaddr::Protocol;
 use verity_p2p::{Multiaddr, PeerId, identity::Keypair};
+use verity_types::beacon::preset::SLOTS_PER_EPOCH;
 use verity_types::beacon::{ExecutionAddress, ForkDigest, SignedBeaconBlock};
 use verity_types::{Bytes32, Slot};
 
@@ -85,6 +90,7 @@ use discovery::Discovery;
 use duties::Duties;
 use engine::EngineClient;
 use signer::Signer;
+use wire::{Joined, Wire};
 
 use crate::error::{ConfigError, NodeError};
 use crate::sync::checkpoint::CheckpointError;
@@ -92,7 +98,7 @@ use config::{ForkDigests, epoch_of};
 
 /// How often every connected peer is pinged.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
-/// The sequence number of this node's `MetaData`, which never changes while it runs. A
+/// The sequence number of this node's `MetaData` at the start. A
 /// `Ping` carries it: Prysm refuses one that names a number below the `MetaData` it holds.
 const METADATA_SEQ: u64 = 1;
 
@@ -152,8 +158,16 @@ const EVENT_BUFFER: usize = chain::QUEUE + MAX_PUBLISH_MESSAGES;
 /// forwarded it is asked for them: they are published alongside it.
 const COLUMN_GRACE: Duration = Duration::from_millis(500);
 
+/// How many slots from a change of fork digest a peer may still be on, or already be on, the
+/// digest of the other side: clocks differ, and a `Status` takes its time.
+const DIGEST_LEEWAY: u64 = 2;
+
 /// A gossip message that is not the SSZ its topic promises.
 const UNDECODABLE: Invalid = Invalid("not the SSZ its topic promises");
+/// A block or a payload on the topic of another digest than its slot's. A peer that decodes
+/// by the topic's fork finds it invalid, so it is not passed on; nor is it taken, because the
+/// copy on its own topic would then be a duplicate and not be passed on either.
+const OTHER_TOPIC: Invalid = Invalid("on the topic of another fork digest than its slot's");
 /// A gossip block imported only after a range sync fetched what it builds on: valid, and
 /// too old by then to be worth passing on.
 const LATE: Invalid = Invalid("imported after a sync, too late to pass on");
@@ -342,10 +356,6 @@ impl BeaconNode {
             });
         let current_slot = config.spec.slot_at(anchor.genesis_time, now_ms);
         let current_epoch = epoch_of(current_slot);
-        // Computed once. A fork — Heze, or a blob-parameter-only one — changes the digest
-        // at its epoch. The chain is followed across it, but the topics are not moved: a
-        // node still running then must be restarted to be heard, which is stated rather
-        // than handled.
         let fork_digest = config
             .spec
             .fork_digest(anchor.genesis_validators_root, current_epoch);
@@ -398,27 +408,38 @@ impl BeaconNode {
                 NodeError::Config(ConfigError::UnsupportedSetting { setting, reason })
             }
         };
-        // [Modified in Izar:EIP8390:EIP8530:EIP8558] One attestation subnet, no aggregate
-        // and no sync committee, on the wire as in the state.
-        let izar = config.spec.is_izar(current_epoch);
-        let fields = enr::RecordFields {
-            address: config.enr_address,
-            tcp_port: config.tcp_port,
-            udp_port: config.discovery_port.unwrap_or(config.tcp_port),
-            quic_port: config.quic_port,
-            epoch: current_epoch,
-            fork_digest,
-            next_fork_digest: config
-                .spec
-                .next_fork_digest(anchor.genesis_validators_root, current_epoch),
+        let node_id = ::enr::NodeId::from(
+            enr::record_key(&config.keypair)
+                .map_err(unsupported("ENR"))?
+                .public(),
+        );
+        let custody = das::custody_columns(&node_id.raw(), custody_group_count);
+        tracing::info!(custody_group_count, columns = ?custody, "data column custody");
+        let wire = Wire {
+            spec: config.spec.clone(),
+            genesis_validators_root: anchor.genesis_validators_root,
+            custody: custody.clone(),
             custody_group_count,
-            all_subnets: true,
-            izar,
         };
+        let joined = wire.at(current_epoch, METADATA_SEQ);
+        let fields = wire.record_fields(
+            &joined,
+            current_epoch,
+            enr::RecordFields {
+                address: config.enr_address,
+                tcp_port: config.tcp_port,
+                udp_port: config.discovery_port.unwrap_or(config.tcp_port),
+                quic_port: config.quic_port,
+                epoch: current_epoch,
+                fork_digest,
+                next_fork_digest: [0; 4],
+                custody_group_count,
+                attnets: [0; 8],
+                syncnets: None,
+            },
+        );
         let (record, record_key) = enr::local_record(&config.keypair, &fields, &config.spec)
             .map_err(unsupported("ENR"))?;
-        let custody = das::custody_columns(&record.node_id().raw(), custody_group_count);
-        tracing::info!(custody_group_count, columns = ?custody, "data column custody");
 
         let listen = vec![
             Multiaddr::from(Ipv4Addr::UNSPECIFIED).with(Protocol::Tcp(config.tcp_port)),
@@ -426,49 +447,12 @@ impl BeaconNode {
                 .with(Protocol::Udp(config.quic_port))
                 .with(Protocol::QuicV1),
         ];
+        let update_key = enr::record_key(&config.keypair).map_err(unsupported("ENR"))?;
         let mut network = BeaconConfig::new(config.keypair, listen, fork_digest);
         network.peers = config.peers;
         network.event_buffer = EVENT_BUFFER;
-        // Every attestation and sync-committee subnet — what an aggregator needs to hear,
-        // and at devnet scale no burden — and the subnets of the columns kept.
-        let (attestation_subnets, sync_subnets) = if izar {
-            (1, 0)
-        } else {
-            (
-                verity_p2p::beacon::topic::ATTESTATION_SUBNET_COUNT,
-                verity_p2p::beacon::topic::SYNC_COMMITTEE_SUBNET_COUNT,
-            )
-        };
-        if izar {
-            network.topics.retain(|kind| {
-                !matches!(
-                    kind,
-                    GossipKind::AggregateAndProof | GossipKind::SyncContribution
-                )
-            });
-        }
-        network
-            .topics
-            .extend((0..attestation_subnets).map(GossipKind::Attestation));
-        network
-            .topics
-            .extend((0..sync_subnets).map(GossipKind::SyncCommittee));
-        network.topics.extend(
-            custody
-                .iter()
-                .map(|column| GossipKind::DataColumnSidecar(*column as u8)),
-        );
-        network.metadata = MetaData {
-            seq_number: METADATA_SEQ,
-            custody_group_count,
-            ..MetaData::default()
-        };
-        for subnet in 0..usize::from(attestation_subnets) {
-            let _ = network.metadata.attnets.set(subnet, true);
-        }
-        for subnet in 0..usize::from(sync_subnets) {
-            let _ = network.metadata.syncnets.set(subnet, true);
-        }
+        network.topics = joined.topics.clone();
+        network.metadata = joined.metadata.clone();
         let (handle, events, network_task) = verity_p2p::beacon::spawn(network)
             .await
             .map_err(NodeError::Network)?;
@@ -481,7 +465,7 @@ impl BeaconNode {
                     record_key,
                     port,
                     &config.bootnodes,
-                    fork_digest,
+                    update_key,
                 )
                 .await
                 .map_err(unsupported("discovery"))?,
@@ -514,8 +498,12 @@ impl BeaconNode {
         let task = PeerTask {
             handle: handle.clone(),
             events,
-            fork_digest,
             fork_digests: config.spec.fork_digests(anchor.genesis_validators_root),
+            clock: Arc::new(Clock::new(anchor.genesis_time, config.spec.clone())),
+            checked: current_slot,
+            wire,
+            record: fields,
+            joined,
             chain: chain.clone(),
             counters: Arc::clone(&counters),
             connected: HashSet::new(),
@@ -532,6 +520,7 @@ impl BeaconNode {
                     clock: Clock::new(anchor.genesis_time, config.spec.clone()),
                     chain: chain.clone(),
                     network: handle.clone(),
+                    fork_digests: config.spec.fork_digests(anchor.genesis_validators_root),
                     engine,
                     signer,
                     fee_recipient: validator.fee_recipient,
@@ -579,7 +568,7 @@ impl BeaconNode {
         self.chain.watch()
     }
 
-    /// The fork digest the node is on.
+    /// The fork digest the node started on.
     #[must_use]
     pub const fn fork_digest(&self) -> ForkDigest {
         self.fork_digest
@@ -635,8 +624,16 @@ impl BeaconNode {
 struct PeerTask {
     handle: BeaconHandle,
     events: BeaconEvents,
-    fork_digest: ForkDigest,
     fork_digests: ForkDigests,
+    clock: Arc<Clock>,
+    /// The last slot the fork and the channels were checked against.
+    checked: Slot,
+    /// What decides the fork and the channels the node is on at an epoch.
+    wire: Wire,
+    /// The record's fields as they were last made.
+    record: enr::RecordFields,
+    /// The fork and the channels the node is on now.
+    joined: Joined,
     chain: ChainHandle,
     counters: Arc<BeaconCounters>,
     connected: HashSet<PeerId>,
@@ -668,6 +665,9 @@ impl PeerTask {
                 },
                 _ = ping.tick() => self.ping_all(),
                 _ = discover.tick() => self.discover(),
+                () = tokio::time::sleep(self.clock.until(Slot(self.checked.0 + 1), 0)) => {
+                    self.rejoin().await;
+                }
             }
         }
         self.say_goodbye().await;
@@ -723,12 +723,12 @@ impl PeerTask {
                 tokio::spawn(self.conversation().serve(peer, request, channel));
             }
             BeaconEvent::Gossip {
-                kind,
+                topic,
                 source,
                 id,
                 payload,
             } => {
-                tokio::spawn(self.conversation().on_gossip(kind, source, id, payload));
+                tokio::spawn(self.conversation().on_gossip(topic, source, id, payload));
             }
         }
     }
@@ -746,7 +746,13 @@ impl PeerTask {
         self.dialed
             .retain(|_, dialed| now.duration_since(*dialed) < REDIAL_AFTER);
         let local = self.handle.local_peer_id();
-        for (peer, address) in discovery.known() {
+        // A record keeps the former digest until its owner signs another and it gets around.
+        let stale = wire::STAY_AFTER * SLOTS_PER_EPOCH as u64;
+        let digests = self.fork_digests.between(
+            Slot(self.checked.0.saturating_sub(stale)),
+            Slot(self.checked.0 + DIGEST_LEEWAY),
+        );
+        for (peer, address) in discovery.known(&digests) {
             if peer == local || self.connected.contains(&peer) || self.dialed.contains_key(&peer) {
                 continue;
             }
@@ -764,10 +770,50 @@ impl PeerTask {
         tokio::spawn(discovery.walk());
     }
 
+    /// Moves the node to the fork and the channels of the epoch the clock is in, when they
+    /// are not the ones it is on: the topics, and with the digest `MetaData` and the record.
+    async fn rejoin(&mut self) {
+        self.checked = self.clock.position().0;
+        let epoch = epoch_of(self.checked);
+        let seq_number = self.joined.metadata.seq_number;
+        let mut next = self.wire.at(epoch, seq_number);
+        if next == self.joined {
+            return;
+        }
+        // The number says that what a peer was told of this node has changed.
+        if next.metadata != self.joined.metadata {
+            next.metadata.seq_number += 1;
+        }
+        if self
+            .handle
+            .rejoin(next.topics.clone(), next.metadata.clone())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if next.fork_digest != self.joined.fork_digest {
+            self.record = self.wire.record_fields(&next, epoch, self.record);
+            if let Some(discovery) = &mut self.discovery
+                && let Err(reason) = discovery.rejoin(&self.record, &self.wire.spec)
+            {
+                tracing::warn!(%reason, "the record was not moved to the fork");
+            }
+        }
+        tracing::info!(
+            epoch,
+            fork_digest = %hex::encode(next.fork_digest),
+            was = %hex::encode(self.joined.fork_digest),
+            topics = next.topics.len(),
+            "rejoined the network"
+        );
+        self.joined = next;
+    }
+
     fn conversation(&self) -> Conversation {
         Conversation {
             handle: self.handle.clone(),
-            fork_digest: self.fork_digest,
+            clock: Arc::clone(&self.clock),
             fork_digests: self.fork_digests.clone(),
             chain: self.chain.clone(),
             counters: Arc::clone(&self.counters),
@@ -790,11 +836,12 @@ impl PeerTask {
             envelopes_served = load(&self.counters.envelopes_served),
             "network"
         );
+        let seq_number = self.joined.metadata.seq_number;
         for peer in self.connected.iter().copied() {
             let handle = self.handle.clone();
             let counters = Arc::clone(&self.counters);
             tokio::spawn(async move {
-                match handle.request(peer, Request::Ping(METADATA_SEQ)).await {
+                match handle.request(peer, Request::Ping(seq_number)).await {
                     Ok(Response::Pong(seq_number)) => {
                         BeaconCounters::bump(&counters.pings_answered_by_peers);
                         tracing::debug!(%peer, seq_number, "pong");
@@ -821,11 +868,11 @@ impl PeerTask {
 }
 
 /// One peer's handshake and what follows it. Owns nothing but handles.
+#[derive(Clone)]
 struct Conversation {
     handle: BeaconHandle,
-    /// The digest of the fork the node is on: its topics, and its `Status`.
-    fork_digest: ForkDigest,
-    /// Every digest of the network: what a response chunk is typed by.
+    clock: Arc<Clock>,
+    /// Every digest of the network: what `Status` names, and a response chunk is typed by.
     fork_digests: ForkDigests,
     chain: ChainHandle,
     counters: Arc<BeaconCounters>,
@@ -834,9 +881,22 @@ struct Conversation {
 
 impl Conversation {
     /// What this node tells a peer about itself: the head and finalized checkpoint the
-    /// chain task holds, and the first slot it serves.
+    /// chain task holds, and the first slot it serves. The digest is the one the clock says
+    /// is in force.
     fn status(&self) -> Status {
-        self.chain.view().status(self.fork_digest)
+        let now = self.clock.position().0;
+        self.chain.view().status(self.fork_digests.at(now))
+    }
+
+    /// Whether a peer on `fork_digest` is on this network's fork, [`DIGEST_LEEWAY`] allowed.
+    fn is_relevant(&self, fork_digest: ForkDigest) -> bool {
+        let now = self.clock.position().0.0;
+        self.fork_digests
+            .between(
+                Slot(now.saturating_sub(DIGEST_LEEWAY)),
+                Slot(now + DIGEST_LEEWAY),
+            )
+            .contains(&fork_digest)
     }
 
     /// Answers a peer's request for blocks, payload envelopes or data-column sidecars
@@ -932,9 +992,10 @@ impl Conversation {
 
     /// One gossip message: decoded, put to the chain task, and — on its verdict — passed
     /// on to this node's peers or dropped here.
-    async fn on_gossip(self, kind: GossipKind, source: PeerId, id: MessageId, payload: Vec<u8>) {
+    async fn on_gossip(self, topic: GossipTopic, source: PeerId, id: MessageId, payload: Vec<u8>) {
+        let kind = topic.kind;
         let received = Instant::now();
-        let result = self.judge(kind, source, &payload).await;
+        let result = self.judge(topic, source, &payload).await;
         if let Err(reason) = result {
             tracing::debug!(?kind, %reason, %source, "gossip not passed on");
         }
@@ -964,7 +1025,18 @@ impl Conversation {
     }
 
     /// Whether a gossip message may be passed on: the verdict of the handler it is for.
-    async fn judge(&self, kind: GossipKind, source: PeerId, payload: &[u8]) -> Result<(), Invalid> {
+    async fn judge(
+        &self,
+        topic: GossipTopic,
+        source: PeerId,
+        payload: &[u8],
+    ) -> Result<(), Invalid> {
+        let kind = topic.kind;
+        let on_its_topic = |slot: Slot| {
+            (self.fork_digests.at(slot) == topic.fork_digest)
+                .then_some(())
+                .ok_or(OTHER_TOPIC)
+        };
         let vote = |result: Result<(), Invalid>| {
             if result.is_ok() {
                 BeaconCounters::bump(&self.counters.gossip_votes);
@@ -973,13 +1045,16 @@ impl Conversation {
         };
         match kind {
             GossipKind::BeaconBlock => {
-                let block = self.decode(kind, source, payload)?;
+                let block: SignedBeaconBlock = self.decode(kind, source, payload)?;
                 BeaconCounters::bump(&self.counters.gossip_blocks);
+                on_its_topic(block.message.slot)?;
                 self.on_gossip_block(source, block).await
             }
             GossipKind::ExecutionPayload => {
-                let envelope = self.decode(kind, source, payload)?;
+                let envelope: verity_types::beacon::SignedExecutionPayloadEnvelope =
+                    self.decode(kind, source, payload)?;
                 BeaconCounters::bump(&self.counters.gossip_envelopes);
+                on_its_topic(Slot(envelope.message.payload.slot_number))?;
                 self.on_gossip_envelope(source, envelope).await
             }
             GossipKind::PayloadAttestationMessage => {
@@ -1043,23 +1118,39 @@ impl Conversation {
     }
 
     /// A gossip block: imported, or — when it does not link to what the store holds — the
-    /// cue to fetch the gap from the peer that forwarded it and then try once more. The
-    /// peer forwards a block before it can serve it by range, so the gap ends one slot
-    /// short of the block itself.
+    /// cue to fetch the gap from the peer that forwarded it and then try once more. When the
+    /// gap is the payload the block builds on, that alone is fetched. The peer forwards a
+    /// block before it can serve it by range, so the gap ends one slot short of the block
+    /// itself.
     async fn on_gossip_block(
         &self,
         source: PeerId,
         block: SignedBeaconBlock,
     ) -> Result<(), Invalid> {
         let slot = block.message.slot;
+        let mut late = false;
         let unlinked =
             |reason: Invalid| reason == UNKNOWN_PARENT || reason == PARENT_PAYLOAD_UNVERIFIED;
-        let mut result = self.chain.offer_block(block.clone()).await.map(|_| ());
+        let parent = block.message.parent_root;
+        let mut result = self.chain.offer_block(block.clone()).await;
+        if result == Err(PARENT_PAYLOAD_UNVERIFIED) && self.fetch_payload(source, parent).await {
+            result = self.chain.offer_block(block.clone()).await;
+        }
         if matches!(result, Err(reason) if unlinked(reason)) {
             tracing::debug!(slot = slot.0, %source, "gossip block does not link; syncing");
             self.sync(source, Slot(slot.0.saturating_sub(1))).await;
-            result = self.chain.import_block(block).await.and(Err(LATE));
+            let imported =
+                range::import_block(&self.handle, &self.chain, source, &self.fork_digests, block);
+            result = imported.await;
+            late = result.is_ok();
         }
+        if let Ok(root) = result {
+            tokio::spawn(self.clone().recover_payload(source, slot, root));
+        }
+        let result = match result {
+            Ok(_) if late => Err(LATE),
+            other => other.map(|_| ()),
+        };
         match result {
             // Still unlinked: a sync that was already running owns the gap and will reach
             // this slot by range.
@@ -1075,10 +1166,26 @@ impl Conversation {
         result
     }
 
+    /// Asks the peer that forwarded the block of `slot` for its payload, when gossip has not
+    /// brought it by the time the payload-timeliness committee votes: the next block may
+    /// build on it, and one of this node's own should.
+    async fn recover_payload(self, source: PeerId, slot: Slot, root: Bytes32) {
+        tokio::time::sleep(self.clock.until(slot, PAYLOAD_ATTESTATION_DUE_BPS)).await;
+        let held = self.chain.envelopes(BlocksQuery::Roots(vec![root])).await;
+        if held.is_ok_and(|held| held.is_empty()) {
+            tracing::info!(slot = slot.0, %source, "no payload by gossip; asking the peer for it");
+            self.fetch_payload(source, root).await;
+        }
+    }
+
+    async fn fetch_payload(&self, peer: PeerId, root: Bytes32) -> bool {
+        range::fetch_payload(&self.handle, &self.chain, peer, &self.fork_digests, root).await
+    }
+
     /// A gossip payload envelope. One that arrives ahead of its block, or of its block's
     /// data columns, is kept by the chain task and applied when they are here; columns
     /// that gossip does not bring are asked of the peer that forwarded the envelope. One
-    /// that is lost is fetched by range when the next block turns out to build on it.
+    /// that is lost is fetched by root ([`Self::recover_payload`]).
     async fn on_gossip_envelope(
         &self,
         source: PeerId,
@@ -1088,26 +1195,15 @@ impl Conversation {
         let mut result = self.chain.offer_envelope(envelope.clone()).await;
         if result == Err(DATA_UNAVAILABLE) {
             tokio::time::sleep(COLUMN_GRACE).await;
-            let missing = self
-                .chain
-                .missing_columns(block_root)
-                .await
-                .unwrap_or_default();
-            if !missing.is_empty() {
-                let asked = missing.len();
-                let kept = range::fetch_columns(
-                    &self.handle,
-                    &self.chain,
-                    source,
-                    &self.fork_digests,
-                    block_root,
-                    missing,
-                )
-                .await;
-                tracing::debug!(block_root = %hex::encode(block_root), asked, kept, %source, "columns fetched by root");
-            }
-            // Applied already if the last column brought it in.
-            result = match self.chain.import_envelope(envelope).await {
+            let imported = range::import_with_columns(
+                &self.handle,
+                &self.chain,
+                source,
+                &self.fork_digests,
+                envelope,
+            )
+            .await;
+            result = match imported {
                 Err(reason) if reason == SEEN => Ok(()),
                 other => other,
             };
@@ -1133,7 +1229,7 @@ impl Conversation {
         let ours = self.status();
         match self.handle.request(peer, Request::Status(ours)).await {
             Ok(Response::Status(theirs)) => {
-                if theirs.fork_digest == self.fork_digest {
+                if self.is_relevant(theirs.fork_digest) {
                     BeaconCounters::bump(&self.counters.statuses_sent);
                 }
                 self.after_status(peer, theirs).await;
@@ -1144,12 +1240,12 @@ impl Conversation {
 
     /// What follows once the peer's status is known, whoever asked first.
     async fn after_status(self, peer: PeerId, theirs: Status) {
-        if theirs.fork_digest != self.fork_digest {
+        if !self.is_relevant(theirs.fork_digest) {
             BeaconCounters::bump(&self.counters.irrelevant_peers);
             tracing::warn!(
                 %peer,
                 theirs = %hex::encode(theirs.fork_digest),
-                ours = %hex::encode(self.fork_digest),
+                ours = %hex::encode(self.status().fork_digest),
                 "peer is on another fork; saying goodbye"
             );
             let _ = self
@@ -1252,3 +1348,6 @@ impl Conversation {
         }
     }
 }
+
+#[cfg(test)]
+mod digest_change_tests;
