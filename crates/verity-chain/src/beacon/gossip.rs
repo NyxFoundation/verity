@@ -29,10 +29,11 @@
 //!
 //! Blocks and PTC messages are validated by the fork-choice handlers themselves — a block
 //! is relayed once its whole transition held — and only their first-seen rules live here
-//! ([`Seen::first_block`], [`Seen::first_ptc_vote`]). A payload envelope is validated by
-//! its handler too, after the rules that handler does not hold
-//! ([`on_execution_payload_envelope`]): how much the payload carries, and that the block
-//! hash it names is its own.
+//! ([`Seen::first_block`], [`Seen::first_ptc_vote`]). A payload envelope is held to its
+//! block by the store, after the rules the store does not know
+//! ([`verify_execution_payload_envelope`]): how much the payload carries, and that the block
+//! hash it names is its own. It is relayed then; its import waits for its data and the
+//! engine.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -49,7 +50,7 @@ use verity_types::{Bytes32, Slot};
 
 use super::block::{attesting_indices, process_attester_slashing, process_proposer_slashing};
 use super::block_hash::execution_block_hash;
-use super::fork_choice::{ExecutionEngine, UNKNOWN_BLOCK};
+use super::fork_choice::{UNKNOWN_BLOCK, VerifiedEnvelope};
 use super::helpers::{self, Committees, MIN_SEED_LOOKAHEAD, SLOTS_PER_EPOCH, at};
 use super::validator::{
     AttesterDuty, Pool, SYNC_COMMITTEE_SUBNET_COUNT, SYNC_SUBCOMMITTEE_SIZE, Signing,
@@ -634,12 +635,9 @@ pub fn on_contribution_and_proof(
     Ok(())
 }
 
-/// `validate_execution_payload_envelope_gossip`, with `on_execution_payload_envelope` for
-/// the payload. The handler holds the envelope to its block and its bid, and asks the
-/// engine; what is checked here first is what it does not: that this is the first valid
-/// envelope heard for the block from its builder, that the payload carries no more than
-/// it may, and that the block hash it names is the hash of the header it describes. None
-/// of it needs the engine, so a node without one still refuses such a payload.
+/// `validate_execution_payload_envelope_gossip`: the first valid envelope heard for its
+/// block from its builder, by [`verify_execution_payload_envelope`]. The specification asks
+/// nothing of the payload's data columns here, nor of the engine.
 ///
 /// # Errors
 ///
@@ -648,22 +646,42 @@ pub fn on_contribution_and_proof(
 pub fn on_execution_payload_envelope(
     config: &ChainConfig,
     bls: &impl Bls,
-    engine: &impl ExecutionEngine,
-    store: &mut Store,
+    store: &Store,
     seen: &mut Seen,
-    signed: &SignedExecutionPayloadEnvelope,
-    timely: bool,
-) -> Result<(), Invalid> {
+    signed: SignedExecutionPayloadEnvelope,
+) -> Result<VerifiedEnvelope, Invalid> {
     let envelope = &signed.message;
-    let payload = &envelope.payload;
     let key = (
-        Slot(payload.slot_number),
+        Slot(envelope.payload.slot_number),
         envelope.beacon_block_root,
         envelope.builder_index,
     );
     if seen.envelopes.contains(&key) {
         return Err(SEEN);
     }
+    let verified = verify_execution_payload_envelope(config, bls, store, signed)?;
+    seen.envelopes.insert(key);
+    Ok(verified)
+}
+
+/// What an envelope must satisfy, wherever it is from, before its data and the engine are
+/// asked about. The store holds it to its block and its bid; what is checked here first is
+/// what it does not: that the payload carries no more than it may, and that the block hash
+/// it names is the hash of the header it describes. None of it needs the engine, so a node
+/// without one still refuses such a payload.
+///
+/// # Errors
+///
+/// [`UNKNOWN_BLOCK`] when the envelope's block is not held, or the [`Invalid`] naming the
+/// check that failed.
+pub fn verify_execution_payload_envelope(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    store: &Store,
+    signed: SignedExecutionPayloadEnvelope,
+) -> Result<VerifiedEnvelope, Invalid> {
+    let envelope = &signed.message;
+    let payload = &envelope.payload;
     let max_gas_limit = store
         .max_payload_gas_limit(&envelope.beacon_block_root)
         .ok_or(UNKNOWN_BLOCK)?;
@@ -687,9 +705,7 @@ pub fn on_execution_payload_envelope(
             ),
         "the payload's block hash is not the hash of its header"
     );
-    store.on_execution_payload_envelope(config, bls, engine, signed, timely)?;
-    seen.envelopes.insert(key);
-    Ok(())
+    store.verify_execution_payload_envelope(config, bls, signed)
 }
 
 /// `validate_proposer_preferences_gossip`. The preferences are remembered: a bid for that

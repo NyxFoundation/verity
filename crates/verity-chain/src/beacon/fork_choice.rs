@@ -208,6 +208,25 @@ pub struct ExecutionHead {
     pub finalized: Bytes32,
 }
 
+/// An envelope that [`Store::verify_execution_payload_envelope`] held to its block: the one
+/// kind that may be admitted, and that is worth keeping for its data.
+#[derive(Debug, Clone)]
+pub struct VerifiedEnvelope(SignedExecutionPayloadEnvelope);
+
+impl VerifiedEnvelope {
+    /// The root of the block whose payload this is.
+    #[must_use]
+    pub const fn block_root(&self) -> Bytes32 {
+        self.0.message.beacon_block_root
+    }
+
+    /// The envelope as it was signed.
+    #[must_use]
+    pub fn into_signed(self) -> SignedExecutionPayloadEnvelope {
+        self.0
+    }
+}
+
 /// `Store`.
 #[derive(Debug)]
 pub struct Store {
@@ -1070,21 +1089,45 @@ impl Store {
         Ok(attesters)
     }
 
-    /// `on_execution_payload_envelope`, with data availability the caller's to have
-    /// established first (`super::das`; see
-    /// [`verify_execution_payload_envelope`]). `timely` says the envelope arrived before
-    /// `PAYLOAD_DUE_BPS` of its block's slot.
+    /// The first half of `on_execution_payload_envelope`: holds the envelope to its block
+    /// and its bid, signature included. It asks neither for the payload's data nor the
+    /// engine, so gossip can pass the envelope on before either is known.
     ///
     /// # Errors
     ///
-    /// [`Invalid`] when the envelope's block is unknown, the envelope is not the payload
-    /// that block committed to, or the engine found the payload invalid.
-    pub fn on_execution_payload_envelope(
-        &mut self,
+    /// [`UNKNOWN_BLOCK`], or the [`Invalid`] naming why this is not the payload the block
+    /// committed to.
+    pub fn verify_execution_payload_envelope(
+        &self,
         config: &ChainConfig,
         bls: &impl Bls,
+        signed_envelope: SignedExecutionPayloadEnvelope,
+    ) -> Result<VerifiedEnvelope, Invalid> {
+        let entry = self
+            .blocks
+            .get(&signed_envelope.message.beacon_block_root)
+            .ok_or(UNKNOWN_BLOCK)?;
+        // The anchor's payload is trusted with the checkpoint: its block's state has
+        // moved past the block, and no envelope can be held to it.
+        if !matches!(entry.payload, Payload::Trusted) {
+            verify_execution_payload_envelope(config, bls, &entry.state, &signed_envelope)?;
+        }
+        Ok(VerifiedEnvelope(signed_envelope))
+    }
+
+    /// The second half of `on_execution_payload_envelope`: puts the payload to the engine
+    /// and admits it. Its data is the caller's to have found available first
+    /// (`super::das`). `timely` says the envelope was seen before `PAYLOAD_DUE_BPS` of its
+    /// block's slot.
+    ///
+    /// # Errors
+    ///
+    /// [`UNKNOWN_BLOCK`] when the block was dropped since the envelope was verified, or
+    /// [`PAYLOAD_INVALID`].
+    pub fn on_execution_payload_envelope(
+        &mut self,
         engine: &impl ExecutionEngine,
-        signed_envelope: &SignedExecutionPayloadEnvelope,
+        VerifiedEnvelope(signed_envelope): &VerifiedEnvelope,
         timely: bool,
     ) -> Result<(), Invalid> {
         let envelope = &signed_envelope.message;
@@ -1092,13 +1135,7 @@ impl Store {
             .blocks
             .get_mut(&envelope.beacon_block_root)
             .ok_or(UNKNOWN_BLOCK)?;
-        // The anchor's payload is trusted with the checkpoint: its block's state has
-        // moved past the block, and no envelope can be held to it.
-        if matches!(entry.payload, Payload::Trusted) {
-            return Ok(());
-        }
-        verify_execution_payload_envelope(config, bls, &entry.state, signed_envelope)?;
-        // A second copy is held to the block like the first, and changes nothing.
+        // A second copy changes nothing, and neither does one for the anchor.
         if entry.payload_verified() {
             return Ok(());
         }

@@ -84,6 +84,7 @@ use verity_types::beacon::{
 pub use config::ChainConfig;
 pub use fork_choice::{
     ExecutionEngine, ExecutionHead, Head, NoEngine, PayloadStatus, PayloadVerdict, Store,
+    VerifiedEnvelope,
 };
 
 /// Why a block, an envelope, or a message is invalid: the specification assertion that
