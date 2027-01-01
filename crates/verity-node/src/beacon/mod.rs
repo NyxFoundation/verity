@@ -1372,4 +1372,4 @@ impl Conversation {
 }
 
 #[cfg(test)]
-mod digest_change_tests;
+mod peer_tests;
