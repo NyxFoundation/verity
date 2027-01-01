@@ -422,8 +422,8 @@ the gossip it validated, and finds its peers by discovery.*
       attestation of a late proposer is not held up.
     - **What the wait costs a large payload** (2027-01-02, this branch on a Gloas devnet of the
       `orb-devnet-1` images: Verity, one Lighthouse node, a second one behind it, each sending
-      50 Mbit/s at 40 ms, 6 to 12 blobs in most blocks, blocks out at 1.0 to 1.6 s). When the
-      payload was there, in seconds into the slot, where 6 is the end:
+      50 Mbit/s at 40 ms, 6 to 12 blobs in most slots, blocks of 1 to 4 KB out at 1.0 to 1.6 s).
+      When the payload was there, in seconds into the slot, where 6 is the end:
 
       | Payload | At the two Lighthouse nodes | At a Verity node behind either | PTC "present" |
       |---|---|---|---|
