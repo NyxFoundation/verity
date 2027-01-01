@@ -1,8 +1,8 @@
-//! A chain for tests that judges only what a block builds on: no signature, no state, no
-//! engine. It answers the commands that following a chain takes and leaves the others
+//! A chain for tests that judges only what a block builds on, and of a payload only whether
+//! its column is here and its signature is [`envelope`]'s: no state, no engine. It answers the commands that following a chain takes and leaves the others
 //! unanswered, which their callers read as a chain task that stopped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use libssz_types::{ProgressiveList, SszBitvector, SszList};
 use tokio::sync::{mpsc, watch};
@@ -24,11 +24,16 @@ pub enum Taken {
     Payload(Bytes32),
 }
 
+/// The one column this chain keeps of a block with blobs.
+pub const COLUMN: u64 = 0;
+
 struct Scripted {
     blocks: HashMap<Bytes32, SignedBeaconBlock>,
     envelopes: HashMap<Bytes32, SignedExecutionPayloadEnvelope>,
-    /// Envelopes that overtook their block, kept as the chain task keeps them.
-    pending: HashMap<Bytes32, SignedExecutionPayloadEnvelope>,
+    /// The blocks with blobs whose one custody column is here.
+    columns: HashSet<Bytes32>,
+    /// Envelopes ahead of their block or its column, kept as the chain task keeps them.
+    pending: VecDeque<SignedExecutionPayloadEnvelope>,
     view: watch::Sender<ChainView>,
     taken: mpsc::UnboundedSender<Taken>,
 }
@@ -54,7 +59,8 @@ pub fn spawn(anchor: SignedBeaconBlock) -> (ChainHandle, mpsc::UnboundedReceiver
     let mut chain = Scripted {
         blocks: HashMap::from([(root, anchor)]),
         envelopes: HashMap::from([(root, envelope(root, hash))]),
-        pending: HashMap::new(),
+        columns: HashSet::new(),
+        pending: VecDeque::new(),
         view,
         taken,
     };
@@ -66,7 +72,7 @@ pub fn spawn(anchor: SignedBeaconBlock) -> (ChainHandle, mpsc::UnboundedReceiver
     let handle = ChainHandle {
         commands,
         view: view_rx,
-        custody: Arc::from(Vec::new()),
+        custody: Arc::from(vec![COLUMN]),
     };
     (handle, taken_rx)
 }
@@ -82,14 +88,35 @@ impl Scripted {
                 let _ = reply.send(self.on_block(*block, gossiped));
             }
             Command::Envelope(envelope, _, reply) => {
-                let _ = reply.send(self.on_envelope(*envelope));
+                let result = self.on_envelope(&envelope);
+                if result == Err(UNKNOWN_BLOCK) || result == Err(DATA_UNAVAILABLE) {
+                    self.keep_pending(*envelope);
+                }
+                let _ = reply.send(result);
             }
             Command::Envelopes(BlocksQuery::Roots(roots), reply) => {
                 let held = roots.iter().filter_map(|root| self.envelopes.get(root));
                 let _ = reply.send(Ok(held.cloned().map(Arc::new).collect()));
             }
+            Command::MissingColumns(root, reply) => {
+                let missing = self.lacks_column(&root).then_some(COLUMN);
+                let _ = reply.send(Ok(missing.into_iter().collect()));
+            }
+            Command::Gossip(message, reply) => {
+                if let Gossip::Column(sidecar, _) = *message {
+                    self.columns.insert(sidecar.beacon_block_root);
+                    self.apply_pending(&sidecar.beacon_block_root);
+                    let _ = reply.send(Ok(()));
+                }
+            }
             _ => {}
         }
+    }
+
+    fn lacks_column(&self, root: &Bytes32) -> bool {
+        let held = self.blocks.get(root);
+        held.is_some_and(|block| !bid(block).blob_kzg_commitments.is_empty())
+            && !self.columns.contains(root)
     }
 
     fn on_block(&mut self, block: SignedBeaconBlock, gossiped: bool) -> Result<Bytes32, Invalid> {
@@ -116,26 +143,59 @@ impl Scripted {
             }
         });
         let _ = self.taken.send(Taken::Block(root));
-        if let Some(envelope) = self.pending.remove(&root) {
-            self.on_envelope(envelope)?;
-        }
+        self.apply_pending(&root);
         Ok(root)
     }
 
-    fn on_envelope(&mut self, envelope: SignedExecutionPayloadEnvelope) -> Result<(), Invalid> {
+    fn on_envelope(&mut self, envelope: &SignedExecutionPayloadEnvelope) -> Result<(), Invalid> {
         let root = envelope.message.beacon_block_root;
+        if self.lacks_column(&root) {
+            return Err(DATA_UNAVAILABLE);
+        }
         if self.envelopes.contains_key(&root) {
             return Err(SEEN);
         }
         if !self.blocks.contains_key(&root) {
-            self.pending.insert(root, envelope);
             return Err(UNKNOWN_BLOCK);
         }
-        self.envelopes.insert(root, envelope);
+        if envelope.signature != SIGNATURE {
+            return Err(Invalid("the envelope's signature is invalid"));
+        }
+        self.envelopes.insert(root, envelope.clone());
         let _ = self.taken.send(Taken::Payload(root));
         Ok(())
     }
+
+    fn keep_pending(&mut self, envelope: SignedExecutionPayloadEnvelope) {
+        let root = envelope.message.beacon_block_root;
+        let kept = |kept: &SignedExecutionPayloadEnvelope| kept.message.beacon_block_root == root;
+        if self.pending.iter().any(kept) {
+            return;
+        }
+        if self.pending.len() == PENDING_ENVELOPES {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(envelope);
+    }
+
+    fn apply_pending(&mut self, root: &Bytes32) {
+        let waits = |kept: &SignedExecutionPayloadEnvelope| kept.message.beacon_block_root == *root;
+        let Some(envelope) = self
+            .pending
+            .iter()
+            .position(waits)
+            .and_then(|position| self.pending.remove(position))
+        else {
+            return;
+        };
+        if self.on_envelope(&envelope) == Err(DATA_UNAVAILABLE) {
+            self.pending.push_back(envelope);
+        }
+    }
 }
+
+/// The signature this chain takes for a payload's.
+const SIGNATURE: BlsSignature = [0; 96];
 
 fn requests() -> ExecutionRequests {
     ExecutionRequests {
@@ -234,6 +294,6 @@ pub fn envelope(root: Bytes32, hash: u8) -> SignedExecutionPayloadEnvelope {
             beacon_block_root: root,
             parent_beacon_block_root: [0; 32],
         },
-        signature: [0; 96],
+        signature: SIGNATURE,
     }
 }
