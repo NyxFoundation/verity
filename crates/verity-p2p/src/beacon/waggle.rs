@@ -320,16 +320,21 @@ async fn subscribe(
     mut control: Control,
     peer: PeerId,
     kind: GossipKind,
-    subscription: Vec<u8>,
+    subscription: impl Fn() -> io::Result<Vec<u8>>,
     events: mpsc::Sender<BeaconEvent>,
 ) {
     let mut wait = Duration::ZERO;
     loop {
         let started = Instant::now();
-        if let Ok(mut stream) = control.open_stream(peer, PROTOCOL).await
-            && write_frame(&mut stream, &subscription).await.is_ok()
-        {
-            read_pieces(stream, peer, kind, events.clone(), QUIET).await;
+        match subscription() {
+            Ok(subscription) => {
+                if let Ok(mut stream) = control.open_stream(peer, PROTOCOL).await
+                    && write_frame(&mut stream, &subscription).await.is_ok()
+                {
+                    read_pieces(stream, peer, kind, events.clone(), QUIET).await;
+                }
+            }
+            Err(error) => tracing::warn!(%peer, %error, "failed to encode waggle subscription"),
         }
         wait = next_wait(wait, started.elapsed());
         // Spread, so that peers dropped together do not come back together.
@@ -428,16 +433,11 @@ impl Waggle {
     /// [`Waggle::disconnected`]. What was subscribed there before is replaced.
     pub(super) fn open(&mut self, peer: PeerId) {
         self.close(&peer);
-        let tasks = self.kinds.iter().filter_map(|kind| {
-            let subscription = match encode_subscription(&self.topic(*kind)) {
-                Ok(subscription) => subscription,
-                Err(error) => {
-                    tracing::warn!(%peer, %error, "failed to encode waggle subscription");
-                    return None;
-                }
-            };
+        let tasks = self.kinds.iter().map(|kind| {
+            let topic = self.topic(*kind);
+            let subscription = move || encode_subscription(&topic);
             let (control, events) = (self.control.clone(), self.events.clone());
-            Some(tokio::spawn(subscribe(control, peer, *kind, subscription, events)).abort_handle())
+            tokio::spawn(subscribe(control, peer, *kind, subscription, events)).abort_handle()
         });
         let tasks = tasks.collect();
         self.opened.insert(peer, tasks);
@@ -629,6 +629,27 @@ mod tests {
             (5 * 2 * slot + QUIET).as_secs()
         );
         assert_eq!(std::iter::from_fn(|| heard.try_recv().ok()).count(), 5);
+    }
+
+    /// Encoding fails for want of memory at most, which passes like the other reasons a
+    /// subscription is not made.
+    #[tokio::test(start_paused = true)]
+    async fn should_try_again_when_a_subscription_cannot_be_encoded() {
+        let control = libp2p_stream::Behaviour::new().new_control();
+        let (events, _events) = mpsc::channel(1);
+        let tries = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let count = Arc::clone(&tries);
+        let encode = move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(io::Error::other("no memory"))
+        };
+        let kind = GossipKind::AggregateAndProof;
+        let subscribing = subscribe(control, PeerId::random(), kind, encode, events);
+        let ended = tokio::time::timeout(Duration::from_secs(10), subscribing).await;
+        assert!(ended.is_err(), "gave up");
+        // After 0.5, 1, 2 and 4 seconds at the soonest, and twice that at the latest.
+        let tries = tries.load(std::sync::atomic::Ordering::Relaxed);
+        assert!((3..=5).contains(&tries), "tried {tries} times in 10 s");
     }
 
     #[tokio::test]
