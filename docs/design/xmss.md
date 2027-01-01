@@ -138,6 +138,10 @@ A proof takes at most sixteen children; more are merged in groups first
 (`verity_crypto::xmss::merge`). Measured in a release build: two proofs of three
 signatures each 1.0 s together, merging them with one more signature 0.6 s.
 
+An attestation that sets no participation flag the chain lacks is left out, in every fork
+(since 2027-01-02). Before, each block proved the votes of the last sixteen slots again,
+though blocks before it had them.
+
 The votes win a tie because a child proof is dear. With two Verity validators of 32 keys
 each beside three Silver nodes (2026-12-22), preferring the aggregate on a tie merged six
 to eight proofs into a block and took 1.8 to 15.9 s: the blocks left 2.9 to 4.1 s late
@@ -560,9 +564,7 @@ Known to differ, and left:
 - **`AGGREGATE_DUE_BPS_PQ`, `AGGREGATION_CUTOFF_BPS`, `AGGREGATOR_DELAY_BPS`** are the
   specification's values in the code, not read from `config.yaml` — as every other
   deadline is.
-- **A proposer proves again what earlier blocks included**, and one bad vote costs the
-  block all its attestations. Both are valid blocks; neither is how a large committee
-  could be served.
+- **One bad vote costs the block all its attestations.** It is a valid block.
 
 ### The devnet as planned, and the Heze under it
 

@@ -1287,8 +1287,8 @@ pub struct BlockInputs {
 /// own transition produces. The proposer signs the result.
 ///
 /// Votes are taken only if the block still transitions with them: each candidate
-/// attestation is tried against the state first, and should the filled block fail for any
-/// other reason, the block is built again with no votes at all — a bare block is a valid
+/// attestation is tried against the state first, which also tells whether the chain has
+/// its votes already, and should the filled block fail for any other reason, the block is built again with no votes at all — a bare block is a valid
 /// proposal, a missed slot is not one.
 ///
 /// # Errors
@@ -1355,7 +1355,9 @@ pub fn produce_block(
         .cloned()
         .collect();
     let mut committees = Vec::with_capacity(2);
-    let mut try_attestation = |attestation: &Attestation| {
+    // One that adds nothing to what the chain has is left out: it earns nothing, and from
+    // PQ on its signatures would be proved again.
+    let mut adds_votes = |attestation: &Attestation| {
         process_attestation(
             config,
             bls,
@@ -1363,8 +1365,7 @@ pub fn produce_block(
             attestation,
             parent_slot,
             &mut committees,
-        )
-        .is_ok()
+        ) == Ok(true)
     };
     // [Modified in PQ:EIP8530] The attestations carry no signature: the block proves
     // its voters' signatures together — `stark_merge_proofs` over the network aggregates
@@ -1375,7 +1376,7 @@ pub fn produce_block(
         let (attestations, parts): (Vec<Attestation>, Vec<_>) = pool
             .on_chain_parts()
             .into_iter()
-            .filter(|(attestation, _)| try_attestation(attestation))
+            .filter(|(attestation, _)| adds_votes(attestation))
             .take(MAX_ATTESTATIONS_PQ)
             .unzip();
         let epochs = [
@@ -1419,7 +1420,7 @@ pub fn produce_block(
         let attestations = pool
             .on_chain_aggregates(bls)
             .into_iter()
-            .filter(|attestation| try_attestation(attestation))
+            .filter(|attestation| adds_votes(attestation))
             .take(MAX_ATTESTATIONS_ELECTRA)
             .collect();
         (attestations, None)
@@ -1506,8 +1507,9 @@ pub fn envelope(
 
 #[cfg(test)]
 mod tests {
-    use verity_types::beacon::PayloadAttestationMessage;
+    use verity_types::beacon::{PayloadAttestationMessage, SignedBeaconBlock};
 
+    use super::super::fork_choice::tests::state;
     use super::*;
 
     /// Signatures are opaque here: aggregation is concatenation-free bookkeeping, so the
@@ -1689,6 +1691,80 @@ mod tests {
                 Proved::Signed(vec![XmssSignature::default()]),
             ]
         );
+    }
+
+    /// A block of this node's at `slot` on the head, filled from `pool`.
+    fn produced(store: &Store, pool: &Pool, slot: u64) -> BeaconBlock {
+        let config = ChainConfig::default();
+        let context = proposal_context(&config, &CountingBls, store, Slot(slot), |_| true)
+            .expect("it can be prepared")
+            .expect("the slot is ours");
+        let message = ExecutionPayloadBid {
+            parent_block_hash: context.execution.head,
+            parent_block_root: context.parent_root,
+            block_hash: [slot as u8; 32],
+            prev_randao: context.prev_randao,
+            fee_recipient: [0; 20],
+            gas_limit: context.parent_gas_limit,
+            builder_index: BUILDER_INDEX_SELF_BUILD,
+            slot: context.slot,
+            value: 0,
+            execution_payment: 0,
+            blob_kzg_commitments: Default::default(),
+            execution_requests_root: [0; 32],
+        };
+        let inputs = BlockInputs {
+            randao_reveal: [0; 96],
+            vrf_reveal: None,
+            graffiti: [0; 32],
+            bid: SignedExecutionPayloadBid {
+                message,
+                signature: G2_POINT_AT_INFINITY,
+                xmss_signature: None,
+            },
+        };
+        produce_block(&config, &CountingBls, store, pool, &context, inputs).expect("a block")
+    }
+
+    #[test]
+    fn should_carry_only_votes_the_chain_does_not_have_yet() {
+        let mut store = Store::new(state(64));
+        let anchor = store.finalized().root;
+        let vote_of = |slot: u64, root: Bytes32, positions: &[usize]| {
+            let mut vote = vote(slot, 0, 2, positions);
+            vote.data.beacon_block_root = root;
+            vote.data.target.root = anchor;
+            vote
+        };
+        let voters = |block: &BeaconBlock| -> Vec<(u64, Vec<usize>)> {
+            let attestations = block.body.attestations.iter();
+            attestations
+                .map(|attestation| (attestation.data.slot.0, set_bits(attestation)))
+                .collect()
+        };
+        let mut pool = Pool::default();
+        pool.insert_attestation(&CountingBls, vote_of(2, anchor, &[0, 1]));
+        pool.insert_attestation(&CountingBls, vote_of(3, anchor, &[0]));
+
+        store.on_tick(Slot(5));
+        let first = produced(&store, &pool, 5);
+        assert_eq!(voters(&first), [(3, vec![0]), (2, vec![0, 1])]);
+        let signed = SignedBeaconBlock {
+            message: first,
+            signature: [0; 96],
+            xmss_signature: None,
+        };
+        let parent = store
+            .on_block(&ChainConfig::default(), &CountingBls, &signed, 0)
+            .expect("the store takes it");
+
+        // The pool still holds them all. The chain lacks one voter of slot 3, heard since,
+        // and the votes for the block itself.
+        pool.insert_attestation(&CountingBls, vote_of(3, anchor, &[1]));
+        pool.insert_attestation(&CountingBls, vote_of(5, parent, &[0, 1]));
+        store.on_tick(Slot(6));
+        let second = produced(&store, &pool, 6);
+        assert_eq!(voters(&second), [(5, vec![0, 1]), (3, vec![0, 1])]);
     }
 
     #[test]
