@@ -1158,10 +1158,8 @@ impl Conversation {
             }
             GossipKind::DataColumnSidecar(subnet) => {
                 let sidecar = self.decode(kind, source, payload)?;
-                let result = self
-                    .chain
-                    .gossip(Gossip::Column(sidecar, Some(subnet)))
-                    .await;
+                let judged = self.chain.gossip_column(source, sidecar, subnet);
+                let result = in_window(judged, das::UNKNOWN_BLOCK).await;
                 if result.is_ok() {
                     BeaconCounters::bump(&self.counters.gossip_columns);
                 }
@@ -1240,9 +1238,7 @@ impl Conversation {
     async fn on_gossip_envelope(&self, source: PeerId, seen: SeenEnvelope) -> Result<(), Invalid> {
         let block_root = seen.envelope.message.beacon_block_root;
         let judged = self.chain.gossip_envelope(source, seen);
-        let verdict = tokio::time::timeout(VERDICT_WINDOW, judged)
-            .await
-            .unwrap_or(Err(UNKNOWN_BLOCK));
+        let verdict = in_window(judged, UNKNOWN_BLOCK).await;
         match verdict {
             Ok(()) => {
                 tokio::spawn(self.clone().recover_columns(source, block_root));
@@ -1391,6 +1387,17 @@ impl Conversation {
             }
         }
     }
+}
+
+/// The verdict on a message that may be ahead of its block: `unknown_block` once no verdict
+/// is worth anything any longer. The chain task keeps the message beyond that, for itself.
+async fn in_window(
+    judged: impl Future<Output = Result<(), Invalid>>,
+    unknown_block: Invalid,
+) -> Result<(), Invalid> {
+    tokio::time::timeout(VERDICT_WINDOW, judged)
+        .await
+        .unwrap_or(Err(unknown_block))
 }
 
 #[cfg(test)]

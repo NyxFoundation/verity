@@ -200,7 +200,7 @@ pub async fn sync(
             report.blocks += 1;
             for sidecar in sidecars.remove(&root).unwrap_or_default() {
                 let index = sidecar.index;
-                match chain.submit(Gossip::Column(sidecar, None)).await {
+                match chain.submit(Gossip::Column(sidecar)).await {
                     Ok(()) => report.columns += 1,
                     Err(reason) if reason == SEEN => {}
                     Err(reason) => {
@@ -302,7 +302,7 @@ pub async fn fetch_columns(
     let request = Request::ColumnsByRoot(vec![identifier].try_into().unwrap_or_default());
     let mut kept = 0;
     for sidecar in columns(handle, peer, fork_digests, request).await {
-        if chain.submit(Gossip::Column(sidecar, None)).await.is_ok() {
+        if chain.submit(Gossip::Column(sidecar)).await.is_ok() {
             kept += 1;
         }
     }

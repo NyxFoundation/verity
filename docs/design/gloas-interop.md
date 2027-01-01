@@ -293,6 +293,32 @@ the gossip it validated, and finds its peers by discovery.*
       second after it was passed on the columns still missing are asked of the peer that
       forwarded it (`data_column_sidecars_by_root`). A range sync asks the peer for the node's columns
       over each batch that has a block with blobs (`data_column_sidecars_by_range`).
+    - **Ahead of its block** a column is kept until the block comes, and then judged and
+      passed on (`chain/columns.rs`): gossipsub does not bring it again. The specification
+      says a node SHOULD queue at least one per peer and subnet, and one is what is kept,
+      the newest: some 44 KB at 21 blobs. In all it is 8 MiB a peer and 32 MiB, by the rule
+      for envelopes (decision 9). Kept is only what a block could make valid: on its own
+      subnet, for this slot or the last, with no more cells than a block may have blobs and
+      a proof for each. One whose block comes after `VERDICT_WINDOW` is kept for this node
+      alone: gossipsub has let go of it, and takes no second copy to send. So the
+      specification's MUST that a queued one is sent on holds within that window. Its MUST
+      that whoever sent an invalid one is downscored does not: nothing here scores peers
+      (decision 16).
+    - **Before and after** (2027-01-02, #132 to #134). A relay that knows one node alone,
+      and a follower behind it, once for the former build and once for this one, side by
+      side. Most blocks had 6 to 15 blobs. Beside Lighthouse on Gloas (`orb-devnet-1` images), and
+      beside Silver on `pq-devnet-5`, as the two share no fork:
+
+      | | Before | After |
+      |---|---|---|
+      | Payload through the relay, Lighthouse sending 50 Mbit/s, median and most | 340, 1049 ms | 60, 603 ms |
+      | The same at 5 Mbit/s: payloads the follower heard at all | 6 of 33 | 33 of 33 |
+      | PTC votes for a payload seen in time whose last column came after 6 s | 0 of 16 present | 15 of 15 |
+      | Columns that reached a relay behind Silver ahead of their block | 111 of 216, dropped | 112 of 216, kept |
+      | The same slots: all eight columns heard behind the relay | 10 of 27 | 27 of 27 |
+      | The same slots: requests for columns by root, of the relay | 17 | 0 |
+
+      Resident memory was the same within its noise, 0.4 to 1.2 GB.
     - **Out**: both column protocols are served from what is held. A proposer that
       self-builds extends the engine's blobs into cells (`compute_cells`; the proofs come
       from `engine_getPayloadV6`'s bundle), publishes all 128 sidecars and keeps its own.

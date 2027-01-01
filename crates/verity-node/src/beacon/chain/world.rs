@@ -233,7 +233,7 @@ impl World {
     /// Hands in the sidecar of the column `index`, as one fetched by root.
     pub fn give_column(&mut self, index: u64) {
         let sidecar = self.sidecars[index as usize].clone();
-        let gossip = Box::new(Gossip::Column(sidecar, None));
+        let gossip = Box::new(Gossip::Column(sidecar));
         let verdict = self.ask(|reply| Command::Gossip(gossip, reply));
         assert_eq!(verdict, Ok(()));
     }
