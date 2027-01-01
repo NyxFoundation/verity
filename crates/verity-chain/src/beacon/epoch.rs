@@ -6,7 +6,7 @@
 use libssz_types::{ProgressiveList, SszBitvector, SszList, SszVector};
 use verity_types::beacon::{
     AttestingSet, BeaconState, BlsPubkey, BuilderPendingPayment, Checkpoint, HistoricalSummary,
-    PendingDeposit, SyncCommittee, Validator, VrfRoot, xmss,
+    PendingDeposit, PendingValidatorDeposit, SyncCommittee, Validator, xmss,
 };
 use verity_types::{Bytes32, Slot, ValidatorIndex, ZERO_HASH};
 
@@ -481,104 +481,19 @@ pub(crate) fn is_valid_deposit_signature(
     bls.verify(pubkey, &signing_root, signature)
 }
 
-/// `compute_deposit_pubkey` (`[New in Izar:EIP8530]`): the key a deposit naming `pubkey`
-/// with `withdrawal_credentials` is for, in the 48-byte form an Izar value holds one in.
-/// A legacy deposit's key is bound to its credentials.
-#[must_use]
-pub fn compute_deposit_pubkey(pubkey: &BlsPubkey, withdrawal_credentials: &Bytes32) -> BlsPubkey {
-    if !xmss::is_legacy_pubkey(pubkey) {
-        return *pubkey;
-    }
-    let digest = helpers::keccak256(&[
-        pubkey,
-        withdrawal_credentials,
-        &[helpers::LEGACY_DEPOSIT_PUBKEY_DOMAIN],
-    ]);
-    let mut key = [0u8; 40];
-    key[..32].copy_from_slice(&digest);
-    xmss::deposit_pubkey(&key)
-}
-
-/// `compute_deposit_vrf_root` (`[New in Izar:EIP8530]`).
-fn compute_deposit_vrf_root(deposit: &PendingDeposit) -> VrfRoot {
-    let mut root = [0u8; 40];
-    if xmss::is_legacy_pubkey(&deposit.pubkey) {
-        // `compute_legacy_vrf_root`.
-        let digest = helpers::keccak256(&[&deposit.pubkey, &[helpers::LEGACY_VRF_ROOT_DOMAIN]]);
-        root[..32].copy_from_slice(&digest);
-    } else {
-        root.copy_from_slice(&deposit.signature[..40]);
-    }
-    root
-}
-
-/// The key the registry holds the validator of `deposit` under.
-fn registry_pubkey(state: &BeaconState, deposit: &PendingDeposit) -> BlsPubkey {
-    if state.is_izar() {
-        compute_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials)
-    } else {
-        deposit.pubkey
-    }
-}
-
-/// `apply_pending_deposit`.
+/// `apply_pending_deposit`, before Izar.
 fn apply_pending_deposit(
     config: &ChainConfig,
     bls: &impl Bls,
     state: &mut BeaconState,
     deposit: &PendingDeposit,
 ) -> Result<(), Invalid> {
-    let pubkey = registry_pubkey(state, deposit);
-    if let Some(index) = helpers::validator_index(state, &pubkey) {
+    if let Some(index) = helpers::validator_index(state, &deposit.pubkey) {
         return helpers::increase_balance(state, index, deposit.amount);
     }
     // [New in Heze:EIP8365] No new validator with BLS withdrawal credentials: the deposit
     // is skipped, without a refund.
     if state.is_heze() && deposit.withdrawal_credentials[0] == helpers::BLS_WITHDRAWAL_PREFIX {
-        return Ok(());
-    }
-    if state.is_izar() {
-        // [Modified in Izar:EIP8530] A deposit carries no signature to verify.
-        // `get_validator_from_deposit` [Modified in Izar:EIP8148:EIP8530:EIP8561]: the
-        // credentials' second and third bytes ask for a sweep threshold.
-        let credentials = &deposit.withdrawal_credentials;
-        let requested = u64::from(u16::from_le_bytes([credentials[1], credentials[2]]))
-            * EFFECTIVE_BALANCE_INCREMENT;
-        let max_effective_balance = if (MIN_ACTIVATION_BALANCE
-            ..=helpers::MAX_EFFECTIVE_BALANCE_IZAR)
-            .contains(&requested)
-        {
-            requested
-        } else {
-            helpers::MAX_EFFECTIVE_BALANCE_IZAR
-        };
-        // The validator of a legacy deposit is exited at once, consuming no exit churn:
-        // it was never active.
-        let epoch = helpers::current_epoch(state);
-        let (exit_epoch, withdrawable_epoch) = if xmss::is_legacy_pubkey(&deposit.pubkey) {
-            (epoch, epoch + config.min_validator_withdrawability_delay)
-        } else {
-            (FAR_FUTURE_EPOCH, FAR_FUTURE_EPOCH)
-        };
-        state.validators.push(Validator {
-            pubkey,
-            withdrawal_credentials: [0; 32],
-            effective_balance: (deposit.amount - deposit.amount % EFFECTIVE_BALANCE_INCREMENT)
-                .min(max_effective_balance),
-            slashed: false,
-            activation_eligibility_epoch: FAR_FUTURE_EPOCH,
-            activation_epoch: FAR_FUTURE_EPOCH,
-            exit_epoch,
-            withdrawable_epoch,
-            version: 0,
-            vrf_root: compute_deposit_vrf_root(deposit),
-            execution_address: helpers::credential_address(credentials),
-            max_effective_balance,
-        });
-        state.balances.push(deposit.amount);
-        state.previous_epoch_participation.push(0);
-        state.current_epoch_participation.push(0);
-        state.inactivity_scores.push(0);
         return Ok(());
     }
     if !is_valid_deposit_signature(
@@ -617,6 +532,19 @@ fn apply_pending_deposit(
     Ok(())
 }
 
+/// Where a deposit's validator stands: whether it has an exit epoch, and whether it is
+/// withdrawable by `next_epoch`. Neither for a key the registry does not hold.
+fn deposit_standing(state: &BeaconState, pubkey: &BlsPubkey, next_epoch: u64) -> (bool, bool) {
+    helpers::validator_index(state, pubkey)
+        .and_then(|index| state.validators.get(at(index)))
+        .map_or((false, false), |validator| {
+            (
+                validator.exit_epoch < FAR_FUTURE_EPOCH,
+                validator.withdrawable_epoch < next_epoch,
+            )
+        })
+}
+
 /// `process_pending_deposits`: one step of the transition, public so that the consensus-spec
 /// vectors can run it alone.
 pub fn process_pending_deposits(
@@ -624,6 +552,10 @@ pub fn process_pending_deposits(
     bls: &impl Bls,
     state: &mut BeaconState,
 ) -> Result<(), Invalid> {
+    // [Modified in Izar:EIP8394] The queue is `pending_validator_deposits`.
+    if state.is_izar() {
+        return process_pending_validator_deposits(config, state);
+    }
     let next_epoch = helpers::current_epoch(state) + 1;
     let available = state
         .deposit_balance_to_consume
@@ -641,14 +573,7 @@ pub fn process_pending_deposits(
         {
             break;
         }
-        let (exited, withdrawn) = helpers::validator_index(state, &registry_pubkey(state, deposit))
-            .and_then(|index| state.validators.get(at(index)))
-            .map_or((false, false), |validator| {
-                (
-                    validator.exit_epoch < FAR_FUTURE_EPOCH,
-                    validator.withdrawable_epoch < next_epoch,
-                )
-            });
+        let (exited, withdrawn) = deposit_standing(state, &deposit.pubkey, next_epoch);
         if withdrawn {
             apply_pending_deposit(config, bls, state, deposit)?;
         } else if exited {
@@ -669,6 +594,104 @@ pub fn process_pending_deposits(
     let mut remaining: Vec<PendingDeposit> = pending[next_deposit_index..].to_vec();
     remaining.extend(postponed);
     state.pending_deposits = ProgressiveList::from(remaining);
+    state.deposit_balance_to_consume = if churn_limit_reached {
+        available - processed_amount
+    } else {
+        0
+    };
+    Ok(())
+}
+
+/// `apply_pending_deposit` (`[Modified in Izar:EIP8394]`): a deposit through the new
+/// contract tops up the validator with its key, or creates it. It carries no signature.
+fn apply_pending_validator_deposit(
+    state: &mut BeaconState,
+    deposit: &PendingValidatorDeposit,
+) -> Result<(), Invalid> {
+    let pubkey = xmss::deposit_pubkey(&deposit.pubkey);
+    if let Some(index) = helpers::validator_index(state, &pubkey) {
+        return helpers::increase_balance(state, index, deposit.amount);
+    }
+    // `get_validator_from_deposit` [Modified in Izar:EIP8148:EIP8394:EIP8530:EIP8561]:
+    // the deposit names its own sweep threshold, in whole increments within the bounds.
+    let requested = deposit.max_effective_balance;
+    let max_effective_balance =
+        if (MIN_ACTIVATION_BALANCE..=helpers::MAX_EFFECTIVE_BALANCE_IZAR).contains(&requested) {
+            requested - requested % EFFECTIVE_BALANCE_INCREMENT
+        } else {
+            helpers::MAX_EFFECTIVE_BALANCE_IZAR
+        };
+    // `add_validator_to_registry`.
+    state.validators.push(Validator {
+        pubkey,
+        withdrawal_credentials: [0; 32],
+        effective_balance: (deposit.amount - deposit.amount % EFFECTIVE_BALANCE_INCREMENT)
+            .min(max_effective_balance),
+        slashed: false,
+        activation_eligibility_epoch: FAR_FUTURE_EPOCH,
+        activation_epoch: FAR_FUTURE_EPOCH,
+        exit_epoch: FAR_FUTURE_EPOCH,
+        withdrawable_epoch: FAR_FUTURE_EPOCH,
+        version: helpers::PQ_VALIDATOR_VERSION,
+        vrf_root: deposit.vrf_root,
+        execution_address: deposit.execution_address,
+        max_effective_balance,
+    });
+    state.balances.push(deposit.amount);
+    state.previous_epoch_participation.push(0);
+    state.current_epoch_participation.push(0);
+    state.inactivity_scores.push(0);
+    Ok(())
+}
+
+/// `process_pending_deposits` in Izar (`[Modified in Izar:EIP8394:EIP8558]`): the same
+/// walk over the queue of the new contract's deposits, up to
+/// `MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR` of them.
+fn process_pending_validator_deposits(
+    config: &ChainConfig,
+    state: &mut BeaconState,
+) -> Result<(), Invalid> {
+    let next_epoch = helpers::current_epoch(state) + 1;
+    let available = state
+        .deposit_balance_to_consume
+        .saturating_add(helpers::activation_churn_limit(config, state));
+    let finalized_slot = helpers::start_slot(state.finalized_checkpoint.epoch);
+    let mut processed_amount = 0u64;
+    let mut next_deposit_index = 0usize;
+    let mut postponed = Vec::new();
+    let mut churn_limit_reached = false;
+
+    let pending = state
+        .pending_validator_deposits
+        .take()
+        .unwrap_or_default()
+        .into_inner();
+    for deposit in &pending {
+        if deposit.slot > finalized_slot
+            || next_deposit_index >= helpers::MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR
+        {
+            break;
+        }
+        let pubkey = xmss::deposit_pubkey(&deposit.pubkey);
+        let (exited, withdrawn) = deposit_standing(state, &pubkey, next_epoch);
+        if withdrawn {
+            apply_pending_validator_deposit(state, deposit)?;
+        } else if exited {
+            postponed.push(*deposit);
+        } else {
+            churn_limit_reached = processed_amount.saturating_add(deposit.amount) > available;
+            if churn_limit_reached {
+                break;
+            }
+            processed_amount += deposit.amount;
+            apply_pending_validator_deposit(state, deposit)?;
+        }
+        next_deposit_index += 1;
+    }
+
+    let mut remaining: Vec<PendingValidatorDeposit> = pending[next_deposit_index..].to_vec();
+    remaining.extend(postponed);
+    state.pending_validator_deposits = Some(ProgressiveList::from(remaining));
     state.deposit_balance_to_consume = if churn_limit_reached {
         available - processed_amount
     } else {
@@ -874,7 +897,7 @@ fn core_rank(state: &BeaconState, seed: &Bytes32, index: u64) -> (u64, u64, u64)
 }
 
 /// `compute_core_indices_and_update_churn`: updates `state.core_entry_balance` and
-/// returns the core of `epoch`, in rank order.
+/// returns the core of `epoch`, sorted by validator index.
 ///
 /// Core validators stay while active. An entrant takes a free seat or displaces the
 /// lowest-ranked core validator, which costs twice that validator's effective balance on
@@ -904,6 +927,8 @@ fn compute_core_indices_and_update_churn(
     }
     // During an inactivity leak no validator enters a non-empty core.
     if is_in_inactivity_leak(state) && !core.is_empty() {
+        let mut core = core;
+        core.sort_unstable();
         return Ok(core);
     }
     let seed = helpers::seed(state, epoch, helpers::DOMAIN_ORBIT);
@@ -911,7 +936,7 @@ fn compute_core_indices_and_update_churn(
     let mut budget = state
         .core_entry_balance
         .unwrap_or_default()
-        .saturating_add(helpers::exit_churn_limit(config, state));
+        .saturating_add(helpers::core_entry_churn_limit(config, state));
     // The target core is the top of the core and the candidates that are not exiting.
     let mut target: Vec<u64> = helpers::attesting_candidates(state, epoch)
         .into_iter()
@@ -952,7 +977,7 @@ fn compute_core_indices_and_update_churn(
     // The leftover budget is kept only while an entrant waits.
     let waiting = admitted.len() < entrants.len();
     staying.extend(admitted);
-    staying.sort_unstable_by_key(rank);
+    staying.sort_unstable();
     state.core_entry_balance = Some(if waiting { budget } else { 0 });
     Ok(staying)
 }
@@ -995,4 +1020,89 @@ pub fn process_attesting_set_update(
         sets.edit(|sets| sets[at(epoch % helpers::ATTESTING_SET_EPOCHS)] = set);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use verity_types::beacon::AttestingSets;
+
+    use super::super::fork_choice::tests::state;
+    use super::*;
+
+    /// A state of `validators` active validators holding Izar's lists, empty: the sets
+    /// of epochs 0 and 1 have nobody in them.
+    fn izar_state(validators: usize) -> BeaconState {
+        let mut state = state(validators);
+        let sets = (0..3)
+            .map(|epoch| AttestingSet {
+                epoch: epoch % 2,
+                ..AttestingSet::default()
+            })
+            .collect::<Vec<_>>();
+        state.attesting_sets = Some(AttestingSets::try_from(sets).expect("three sets"));
+        state.core_entry_balance = Some(0);
+        state.pending_validator_deposits = Some(ProgressiveList::new());
+        assert!(state.is_izar());
+        state
+    }
+
+    fn set_of(state: &BeaconState, epoch: u64) -> AttestingSet {
+        helpers::attesting_set(state, epoch)
+            .expect("the set of the epoch")
+            .clone()
+    }
+
+    fn indices(indices: &[ValidatorIndex]) -> Vec<u64> {
+        indices.iter().map(|index| index.0).collect()
+    }
+
+    /// The core is entered through the churn budget, and kept sorted by validator index.
+    #[test]
+    fn should_enter_the_core_through_churn() {
+        let config = ChainConfig {
+            core_size: 32,
+            orbit_size: 16,
+            ..ChainConfig::default()
+        };
+        let mut state = izar_state(200);
+        process_attesting_set_update(&config, &mut state).expect("an update");
+        let core = indices(&set_of(&state, 2).core);
+        // `MIN_PER_EPOCH_CHURN_LIMIT_ELECTRA` admits four validators of 32 ETH an epoch.
+        assert_eq!(core.len(), 4);
+        assert!(core.is_sorted());
+    }
+
+    /// `get_validator_from_deposit`: the deposit's own threshold within the bounds,
+    /// rounded down to an increment, and the largest one otherwise.
+    #[test]
+    fn should_create_a_validator_from_a_deposit_of_the_new_contract() {
+        let mut state = izar_state(4);
+        let deposit = |pubkey: u8, max_effective_balance: u64| PendingValidatorDeposit {
+            pubkey: [pubkey; 40],
+            vrf_root: [9; 40],
+            execution_address: [8; 20],
+            max_effective_balance,
+            amount: 40_500_000_000,
+            slot: Slot(0),
+        };
+        apply_pending_validator_deposit(&mut state, &deposit(1, 64_700_000_000)).expect("new");
+        apply_pending_validator_deposit(&mut state, &deposit(2, 1)).expect("new");
+        let created = &state.validators[4];
+        assert_eq!(created.pubkey, xmss::deposit_pubkey(&[1; 40]));
+        assert_eq!(created.version, helpers::PQ_VALIDATOR_VERSION);
+        assert_eq!(created.vrf_root, [9; 40]);
+        assert_eq!(created.execution_address, [8; 20]);
+        assert_eq!(created.max_effective_balance, 64_000_000_000);
+        assert_eq!(created.effective_balance, 40_000_000_000);
+        assert_eq!(state.balances[4], 40_500_000_000);
+        // Below the minimum: the largest threshold.
+        assert_eq!(
+            state.validators[5].max_effective_balance,
+            helpers::MAX_EFFECTIVE_BALANCE_IZAR
+        );
+        // A second deposit for the same key tops it up.
+        apply_pending_validator_deposit(&mut state, &deposit(1, 0)).expect("a top-up");
+        assert_eq!(state.validators.len(), 6);
+        assert_eq!(state.balances[4], 81_000_000_000);
+    }
 }

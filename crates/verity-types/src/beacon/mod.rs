@@ -60,8 +60,9 @@ pub use execution::{
     BuilderPqRegistrationRequests, ConsolidationRequest, ConsolidationRequests, DepositRequest,
     ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests,
     SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, Transactions,
-    ValidatorPqRegistrationRequest, ValidatorPqRegistrationRequests, Withdrawal, WithdrawalRequest,
-    WithdrawalRequests, Withdrawals,
+    ValidatorDepositRequest, ValidatorDepositRequests, ValidatorPqRegistrationRequest,
+    ValidatorPqRegistrationRequests, Withdrawal, WithdrawalRequest, WithdrawalRequests,
+    Withdrawals, XmssBuilderDepositRequest, XmssBuilderDepositRequests,
 };
 pub use fork::{BlobParameters, ForkData, compute_fork_data_root, compute_fork_digest};
 pub use layout::Izar;
@@ -69,9 +70,9 @@ pub use limit::Limited;
 pub use misc::{
     AttestingSet, AttestingSetIndices, AttestingSets, BeaconBlockHeader, Checkpoint,
     ContributionAndProof, Epoch, Eth1Data, Fork, HistoricalSummary, PendingConsolidation,
-    PendingDeposit, PendingPartialWithdrawal, SignedBeaconBlockHeader, SignedContributionAndProof,
-    SyncAggregate, SyncAggregatorSelectionData, SyncCommittee, SyncCommitteeContribution,
-    SyncCommitteeMessage, Validator,
+    PendingDeposit, PendingPartialWithdrawal, PendingValidatorDeposit, SignedBeaconBlockHeader,
+    SignedContributionAndProof, SyncAggregate, SyncAggregatorSelectionData, SyncCommittee,
+    SyncCommitteeContribution, SyncCommitteeMessage, Validator,
 };
 pub use operations::{
     AggregateAndProof, AggregationBits, Attestation, AttestationData, AttesterSlashing,

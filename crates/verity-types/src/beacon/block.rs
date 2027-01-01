@@ -109,7 +109,7 @@ layout! {
         vrf_reveal: VrfProof,
         graffiti: Bytes32,
         proposer_slashings: Limited<ProgressiveList<Izar<ProposerSlashing>>, { preset::MAX_PROPOSER_SLASHINGS }>,
-        attester_slashings: Limited<ProgressiveList<AttesterSlashing>, { preset::MAX_ATTESTER_SLASHINGS_IZAR }>,
+        attester_slashings: AttesterSlashings,
         attestations: Limited<ProgressiveList<Attestation>, { preset::MAX_ATTESTATIONS_IZAR }>,
         signed_execution_payload_bid: SignedExecutionPayloadBid,
         parent_execution_requests: ExecutionRequests,

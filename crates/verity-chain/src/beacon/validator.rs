@@ -45,8 +45,8 @@ use super::block::{committees_of, payload_withdrawals, process_attestation, proc
 use super::fork_choice::{ExecutionHead, PayloadStatus};
 use super::helpers::{
     self, BUILDER_INDEX_SELF_BUILD, Committees, EPOCHS_PER_SYNC_COMMITTEE_PERIOD,
-    G2_POINT_AT_INFINITY, MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ATTESTATIONS_ELECTRA,
-    MAX_ATTESTATIONS_IZAR, MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK, SLOTS_PER_EPOCH, at,
+    G2_POINT_AT_INFINITY, MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTATIONS_IZAR,
+    MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK, SLOTS_PER_EPOCH, at,
 };
 use super::{Bls, ChainConfig, Invalid, Store, ensure, process_slots};
 
@@ -453,14 +453,15 @@ impl Pool {
         }
     }
 
-    /// `compute_block_attestations` over the votes held, for a block on `state` with no
-    /// attester slashing: one attestation per data, newest slot first and the most
-    /// attested first within a slot, of at most `MAX_ATTESTATIONS_IZAR` attestations and
+    /// `compute_block_attestations` over the votes held, for a block on `state`: one
+    /// attestation per data, newest slot first and the most attested first within a
+    /// slot, of at most `MAX_ATTESTATIONS_IZAR` attestations and
     /// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` signatures, of which
     /// `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK` are the orbit's. An attestation is kept
     /// when `includable` says the block still transitions with it.
     fn block_attestations(
         &self,
+        config: &ChainConfig,
         state: &BeaconState,
         mut includable: impl FnMut(&Attestation) -> bool,
     ) -> Vec<Attestation> {
@@ -475,6 +476,7 @@ impl Pool {
         });
         let mut cache = Vec::with_capacity(2);
         let mut attestations = Vec::new();
+        let max_signatures = at(config.max_attestation_signatures_per_block);
         let (mut signatures, mut orbit_signatures) = (0usize, 0usize);
         for (data, singles) in groups {
             if attestations.len() == MAX_ATTESTATIONS_IZAR {
@@ -489,7 +491,7 @@ impl Pool {
             let mut group: Vec<&SingleAttestation> = Vec::new();
             let mut orbit = 0usize;
             for single in singles {
-                if signatures + group.len() == MAX_ATTESTATION_SIGNATURES_PER_BLOCK {
+                if signatures + group.len() == max_signatures {
                     break;
                 }
                 let attester = single.attester_index;
@@ -1062,7 +1064,9 @@ pub fn produce_block(
     };
     // A full parent from before a fork holds the earlier container; the first block
     // after it carries the same requests in the new one, with none of the new kinds.
-    let parent_execution_requests = if state.is_heze() {
+    let parent_execution_requests = if state.is_izar() {
+        parent_execution_requests.into_izar()
+    } else if state.is_heze() {
         parent_execution_requests.into_heze()
     } else {
         parent_execution_requests
@@ -1075,7 +1079,7 @@ pub fn produce_block(
     };
     // [Modified in Izar:EIP8530:EIP8558] Made of the votes themselves, not of aggregates.
     let attestations: Vec<Attestation> = if state.is_izar() {
-        pool.block_attestations(&state, includable)
+        pool.block_attestations(config, &state, includable)
     } else {
         pool.on_chain_aggregates(bls)
             .into_iter()

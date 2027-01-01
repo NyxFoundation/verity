@@ -7,7 +7,8 @@ use libssz_types::{ProgressiveList, SszList};
 use super::layout::{forked, layout, offset_at, signed};
 use super::limit::Limited;
 use super::preset::{self, BYTES_PER_LOGS_BLOOM, MAX_EXTRA_DATA_BYTES};
-use super::xmss::XmssSignature;
+use super::vrf::VrfRoot;
+use super::xmss::{XmssPubkey, XmssSignature};
 use super::{
     BlsPubkey, BlsSignature, BuilderDepositRequest, BuilderExitRequest, BuilderIndex,
     ExecutionAddress, Gwei, KzgCommitment,
@@ -69,12 +70,39 @@ pub struct BuilderPqRegistrationRequest {
     pub pq_data: [u8; 40],
 }
 
+/// A validator's deposit through the post-quantum-ready deposit contract (Izar,
+/// EIP-8394): the 116-byte record of request type `0x07`. It carries no signature, and
+/// names the validator by the 40 bytes of an `XMSSPubkey`, with no prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct ValidatorDepositRequest {
+    pub pubkey: XmssPubkey,
+    pub vrf_root: VrfRoot,
+    pub execution_address: ExecutionAddress,
+    pub max_effective_balance: Gwei,
+    pub amount: Gwei,
+}
+
+/// A builder's deposit through the post-quantum-ready deposit contract: Izar's
+/// `BuilderDepositRequest` (EIP-8394), the 68-byte record of request type `0x08`. The
+/// shape the earlier forks give that name is [`BuilderDepositRequest`], which Izar keeps
+/// as `LegacyBuilderDepositRequest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct XmssBuilderDepositRequest {
+    pub pubkey: XmssPubkey,
+    pub execution_address: ExecutionAddress,
+    pub amount: Gwei,
+}
+
 /// Everything the execution layer asks the beacon chain to do for one payload.
 ///
 /// Heze adds the two lists of registration requests: they are `Some` in a Heze value and
 /// `None` in a Gloas one, and that is what tells the two apart (see [`super::layout`]).
-/// Izar keeps the Heze container, registration lists included, and no longer processes
-/// those.
+/// Izar keeps them, no longer processed, and adds the two lists of deposits through the
+/// post-quantum-ready deposit contract (EIP-8394), `Some` exactly in an Izar value.
+///
+/// The names are the earlier forks'. In Izar `builder_deposits` is the specification's
+/// `legacy_builder_deposits` (request type `0x03`, refunded), and
+/// `xmss_builder_deposits` its `builder_deposits` (request type `0x08`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionRequests {
     pub deposits: ProgressiveList<DepositRequest>,
@@ -84,6 +112,8 @@ pub struct ExecutionRequests {
     pub builder_exits: BuilderExitRequests,
     pub validator_pq_registrations: Option<ValidatorPqRegistrationRequests>,
     pub builder_pq_registrations: Option<BuilderPqRegistrationRequests>,
+    pub validator_deposits: Option<ValidatorDepositRequests>,
+    pub xmss_builder_deposits: Option<XmssBuilderDepositRequests>,
 }
 
 impl ExecutionRequests {
@@ -91,6 +121,12 @@ impl ExecutionRequests {
     #[must_use]
     pub const fn is_heze(&self) -> bool {
         self.validator_pq_registrations.is_some()
+    }
+
+    /// Whether these are requests of Izar.
+    #[must_use]
+    pub const fn is_izar(&self) -> bool {
+        self.validator_deposits.is_some()
     }
 
     /// `ExecutionRequests.empty()` of the fork `heze` says.
@@ -104,6 +140,8 @@ impl ExecutionRequests {
             builder_exits: Default::default(),
             validator_pq_registrations: heze.then(Default::default),
             builder_pq_registrations: heze.then(Default::default),
+            validator_deposits: None,
+            xmss_builder_deposits: None,
         }
     }
 
@@ -114,8 +152,22 @@ impl ExecutionRequests {
         Self {
             validator_pq_registrations: None,
             builder_pq_registrations: None,
+            validator_deposits: None,
+            xmss_builder_deposits: None,
             ..self.clone()
         }
+    }
+
+    /// The same requests as the Heze container, which is what a bid from before Izar
+    /// committed to (`process_parent_execution_payload`).
+    #[must_use]
+    pub fn as_heze(&self) -> Self {
+        Self {
+            validator_deposits: None,
+            xmss_builder_deposits: None,
+            ..self.clone()
+        }
+        .into_heze()
     }
 
     /// The same requests as the Heze container, with no registration request when they
@@ -126,6 +178,19 @@ impl ExecutionRequests {
             validator_pq_registrations: Some(self.validator_pq_registrations.unwrap_or_default()),
             builder_pq_registrations: Some(self.builder_pq_registrations.unwrap_or_default()),
             ..self
+        }
+    }
+
+    /// The same requests as the Izar container, with no deposit through the new contract
+    /// when they had none: what a proposer makes of a parent's requests from before the
+    /// fork, whose `builder_deposits` become Izar's `legacy_builder_deposits`.
+    #[must_use]
+    pub fn into_izar(self) -> Self {
+        let heze = self.into_heze();
+        Self {
+            validator_deposits: Some(heze.validator_deposits.unwrap_or_default()),
+            xmss_builder_deposits: Some(heze.xmss_builder_deposits.unwrap_or_default()),
+            ..heze
         }
     }
 }
@@ -142,6 +207,8 @@ layout! {
     absent {
         validator_pq_registrations: None,
         builder_pq_registrations: None,
+        validator_deposits: None,
+        xmss_builder_deposits: None,
     }
 }
 
@@ -156,20 +223,48 @@ layout! {
         validator_pq_registrations: ValidatorPqRegistrationRequests,
         builder_pq_registrations: BuilderPqRegistrationRequests,
     }
+    absent {
+        validator_deposits: None,
+        xmss_builder_deposits: None,
+    }
+}
+
+// [Modified in Izar:EIP8394] `builder_deposits` here is the specification's
+// `legacy_builder_deposits` — the same elements under the same limit — and
+// `xmss_builder_deposits` its `builder_deposits`.
+layout! {
+    #[ssz(progressive_container)]
+    IzarRequests of ExecutionRequests {
+        deposits: ProgressiveList<DepositRequest>,
+        withdrawals: WithdrawalRequests,
+        consolidations: ConsolidationRequests,
+        builder_deposits: BuilderDepositRequests,
+        builder_exits: BuilderExitRequests,
+        validator_pq_registrations: ValidatorPqRegistrationRequests,
+        builder_pq_registrations: BuilderPqRegistrationRequests,
+        validator_deposits: ValidatorDepositRequests,
+        xmss_builder_deposits: XmssBuilderDepositRequests,
+    }
     absent {}
 }
 
-/// Every field is a list, so the fixed part is one offset each: seven in Heze, Izar
-/// included, and the first of them says so.
+/// Every field is a list, so the fixed part is one offset each: seven in Heze, nine in
+/// Izar, and the first of them says so.
 const HEZE_REQUESTS_FIXED_LENGTH: usize = 28;
+const IZAR_REQUESTS_FIXED_LENGTH: usize = 36;
 
-forked!(ExecutionRequests { is_heze => HezeRequests, _ => GloasRequests }, |bytes| {
-    if offset_at(bytes, 0) == Some(HEZE_REQUESTS_FIXED_LENGTH) {
-        HezeRequests::from_ssz_bytes(bytes).map(HezeRequests::into_container)
-    } else {
-        GloasRequests::from_ssz_bytes(bytes).map(GloasRequests::into_container)
+forked!(
+    ExecutionRequests { is_izar => IzarRequests, is_heze => HezeRequests, _ => GloasRequests },
+    |bytes| {
+        if offset_at(bytes, 0) == Some(IZAR_REQUESTS_FIXED_LENGTH) {
+            IzarRequests::from_ssz_bytes(bytes).map(IzarRequests::into_container)
+        } else if offset_at(bytes, 0) == Some(HEZE_REQUESTS_FIXED_LENGTH) {
+            HezeRequests::from_ssz_bytes(bytes).map(HezeRequests::into_container)
+        } else {
+            GloasRequests::from_ssz_bytes(bytes).map(GloasRequests::into_container)
+        }
     }
-});
+);
 
 /// An execution block. `base_fee_per_gas` is a `uint256`, kept as its 32 little-endian
 /// bytes: nothing on this side of the engine API does arithmetic on it, and the bytes
@@ -274,8 +369,24 @@ pub type ConsolidationRequests = Limited<
 >;
 
 /// `BuilderDepositRequests`: at most `MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD` of them.
+/// Izar's `LegacyBuilderDepositRequests` is the same list:
+/// `MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD` is the same 64.
 pub type BuilderDepositRequests = Limited<
     ProgressiveList<BuilderDepositRequest>,
+    { preset::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD },
+>;
+
+/// `ValidatorDepositRequests`: at most `MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD` of
+/// them (Izar, EIP-8394).
+pub type ValidatorDepositRequests = Limited<
+    ProgressiveList<ValidatorDepositRequest>,
+    { preset::MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD },
+>;
+
+/// Izar's `BuilderDepositRequests`: at most `MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD` of
+/// the new contract's requests (EIP-8394).
+pub type XmssBuilderDepositRequests = Limited<
+    ProgressiveList<XmssBuilderDepositRequest>,
     { preset::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD },
 >;
 
@@ -345,6 +456,41 @@ mod tests {
             ExecutionRequests::from_ssz_bytes(&requests.to_ssz()).expect("decodes"),
             requests
         );
+    }
+
+    #[test]
+    fn should_round_trip_izar_requests_with_both_new_deposits() {
+        let mut requests = ExecutionRequests::empty(true).into_izar();
+        assert!(requests.is_izar() && requests.is_heze());
+        let validator_deposit = ValidatorDepositRequest {
+            pubkey: [1; 40],
+            vrf_root: [2; 40],
+            execution_address: [3; 20],
+            max_effective_balance: 4,
+            amount: 5,
+        };
+        let builder_deposit = XmssBuilderDepositRequest {
+            pubkey: [6; 40],
+            execution_address: [7; 20],
+            amount: 8,
+        };
+        // The records of request types 0x07 and 0x08.
+        assert_eq!(validator_deposit.to_ssz().len(), 116);
+        assert_eq!(builder_deposit.to_ssz().len(), 68);
+        requests.validator_deposits = Some(vec![validator_deposit].into());
+        requests.xmss_builder_deposits = Some(vec![builder_deposit].into());
+
+        let decoded = ExecutionRequests::from_ssz_bytes(&requests.to_ssz()).expect("decodes");
+        assert_eq!(decoded, requests);
+        // An empty Izar container is told from a Heze one by its nine offsets alone.
+        let empty = ExecutionRequests::empty(true).into_izar();
+        let decoded = ExecutionRequests::from_ssz_bytes(&empty.to_ssz()).expect("decodes");
+        assert!(decoded.is_izar());
+        assert_ne!(
+            empty.hash_tree_root(&Sha2Hasher),
+            empty.as_heze().hash_tree_root(&Sha2Hasher)
+        );
+        assert_eq!(empty.as_heze(), ExecutionRequests::empty(true));
     }
 
     #[test]

@@ -11,13 +11,14 @@ use verity_types::beacon::{
     BeaconBlockHeader, BeaconState, Builder, BuilderDepositRequest, BuilderExitRequest,
     BuilderPendingPayment, BuilderPendingWithdrawal, ConsolidationRequest, DepositRequest,
     ExecutionRequests, IndexedAttestation, PayloadAttestation, PendingConsolidation,
-    PendingDeposit, PendingPartialWithdrawal, ProposerSlashing, SignedBlsToExecutionChange,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedVoluntaryExit, SyncAggregate,
-    Withdrawal, WithdrawalRequest, XmssSignature, XmssSignatures, xmss,
+    PendingDeposit, PendingPartialWithdrawal, PendingValidatorDeposit, ProposerSlashing,
+    SignedBlsToExecutionChange, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    SignedVoluntaryExit, SyncAggregate, ValidatorDepositRequest, Withdrawal, WithdrawalRequest,
+    XmssBuilderDepositRequest, XmssSignature, XmssSignatures, xmss,
 };
 use verity_types::{Slot, ValidatorIndex, ZERO_HASH};
 
-use super::epoch::{compute_deposit_pubkey, is_valid_deposit_signature};
+use super::epoch::is_valid_deposit_signature;
 use super::helpers::{
     self, BUILDER_INDEX_FLAG, BUILDER_INDEX_SELF_BUILD, Committees, EFFECTIVE_BALANCE_INCREMENT,
     Edit, FAR_FUTURE_EPOCH, MAX_WITHDRAWALS_PER_PAYLOAD, MIN_ACTIVATION_BALANCE, PROPOSER_WEIGHT,
@@ -39,7 +40,9 @@ pub fn process_block(
     // A block is of the fork its slot is in. The containers tell the two apart by
     // themselves, so this is also what keeps a Gloas-shaped body out of a Heze state.
     ensure!(
-        block.body.is_heze() == state.is_heze() && block.body.is_izar() == state.is_izar(),
+        block.body.is_heze() == state.is_heze()
+            && block.body.is_izar() == state.is_izar()
+            && block.body.parent_execution_requests.is_izar() == state.is_izar(),
         "the block is not of its slot's fork"
     );
     let parent_slot = state.latest_block_header.slot;
@@ -74,27 +77,39 @@ pub fn process_parent_execution_payload(
     let requests = &block.body.parent_execution_requests;
     if bid.parent_block_hash != state.latest_execution_payload_bid.block_hash {
         // The parent was EMPTY: no execution requests are expected.
+        let empty = ExecutionRequests::empty(requests.is_heze());
+        let empty = if requests.is_izar() {
+            empty.into_izar()
+        } else {
+            empty
+        };
         ensure!(
-            *requests == ExecutionRequests::empty(requests.is_heze()),
+            *requests == empty,
             "execution requests accompany an empty parent payload"
         );
         return Ok(());
     }
-    // [New in Heze:EIP8483] A full parent from before the fork: its bid committed to
-    // the Gloas container, which holds no registration request.
     let parent_bid = &state.latest_execution_payload_bid;
-    // [Modified in Izar] The Izar container is the Heze one, so a full parent from
-    // before Izar is checked like any other.
-    let requests_root =
-        if requests.is_heze() && helpers::epoch_at(parent_bid.slot) < config.heze_fork_epoch {
-            ensure!(
-                *requests == requests.as_gloas().into_heze(),
-                "registration requests accompany a parent payload from before Heze"
-            );
-            helpers::root(&requests.as_gloas())
-        } else {
-            helpers::root(requests)
-        };
+    let parent_epoch = helpers::epoch_at(parent_bid.slot);
+    let requests_root = if requests.is_izar() && parent_epoch < config.izar_fork_epoch {
+        // [Modified in Izar:EIP8394] A full parent from before the fork: its bid
+        // committed to the Heze container, which holds no deposit of the new contract.
+        ensure!(
+            *requests == requests.as_heze().into_izar(),
+            "deposits of the new contract accompany a parent payload from before Izar"
+        );
+        helpers::root(&requests.as_heze())
+    } else if !requests.is_izar() && requests.is_heze() && parent_epoch < config.heze_fork_epoch {
+        // [New in Heze:EIP8483] A full parent from before the fork: its bid committed to
+        // the Gloas container, which holds no registration request.
+        ensure!(
+            *requests == requests.as_gloas().into_heze(),
+            "registration requests accompany a parent payload from before Heze"
+        );
+        helpers::root(&requests.as_gloas())
+    } else {
+        helpers::root(requests)
+    };
     // The parent was FULL: the requests must be the ones its bid committed to.
     ensure!(
         requests_root == parent_bid.execution_requests_root,
@@ -129,8 +144,15 @@ fn apply_parent_execution_payload(
         state.builder_pending_withdrawals.push(withdrawal);
     }
 
+    // [Modified in Izar:EIP8394] A deposit through the legacy contract, a validator's or
+    // a builder's, creates nothing and tops nothing up: its amount is refunded.
+    let izar = state.is_izar();
     for request in &requests.deposits {
-        process_deposit_request(state, request);
+        if izar {
+            queue_legacy_deposit_refund(state, &request.withdrawal_credentials, request.amount);
+        } else {
+            process_deposit_request(state, request);
+        }
     }
     for request in &requests.withdrawals {
         process_withdrawal_request(config, state, request)?;
@@ -139,7 +161,11 @@ fn apply_parent_execution_payload(
         process_consolidation_request(config, state, request)?;
     }
     for request in &requests.builder_deposits {
-        process_builder_deposit_request(config, bls, state, request)?;
+        if izar {
+            queue_legacy_deposit_refund(state, &request.withdrawal_credentials, request.amount);
+        } else {
+            process_builder_deposit_request(config, bls, state, request)?;
+        }
     }
     for request in &requests.builder_exits {
         process_builder_exit_request(config, state, request)?;
@@ -155,6 +181,14 @@ fn apply_parent_execution_payload(
         }
     }
 
+    // [New in Izar:EIP8394]
+    for request in requests.validator_deposits.iter().flatten() {
+        process_validator_deposit_request(state, request);
+    }
+    for request in requests.xmss_builder_deposits.iter().flatten() {
+        process_xmss_builder_deposit_request(config, state, request)?;
+    }
+
     let _ = state
         .execution_payload_availability
         .set(at(parent_slot.0 % SLOTS_PER_HISTORICAL_ROOT), true);
@@ -162,13 +196,50 @@ fn apply_parent_execution_payload(
     Ok(())
 }
 
-/// `process_deposit_request` (Fulu form).
-pub fn process_deposit_request(state: &mut BeaconState, request: &DepositRequest) {
-    // [New in Izar:EIP8530] A request naming a BLS public key is ignored, and its amount
-    // is not credited.
-    if state.is_izar() && xmss::is_legacy_pubkey(&request.pubkey) {
+/// `queue_legacy_deposit_refund` (`[New in Izar:EIP8394]`): the amount of a deposit
+/// through the legacy contract goes back to the execution address its credentials name,
+/// as a builder withdrawal under `BUILDER_INDEX_DEPOSIT_REFUND`. A deposit with BLS
+/// withdrawal credentials names no address and is not refunded.
+pub fn queue_legacy_deposit_refund(state: &mut BeaconState, credentials: &[u8; 32], amount: u64) {
+    if ![
+        helpers::ETH1_ADDRESS_WITHDRAWAL_PREFIX,
+        helpers::COMPOUNDING_WITHDRAWAL_PREFIX,
+        helpers::BUILDER_WITHDRAWAL_PREFIX,
+    ]
+    .contains(&credentials[0])
+    {
         return;
     }
+    state
+        .builder_pending_withdrawals
+        .push(BuilderPendingWithdrawal {
+            fee_recipient: helpers::credential_address(credentials),
+            amount,
+            builder_index: helpers::BUILDER_INDEX_DEPOSIT_REFUND,
+        });
+}
+
+/// `process_validator_deposit_request` (`[New in Izar:EIP8394]`).
+pub fn process_validator_deposit_request(
+    state: &mut BeaconState,
+    request: &ValidatorDepositRequest,
+) {
+    let deposit = PendingValidatorDeposit {
+        pubkey: request.pubkey,
+        vrf_root: request.vrf_root,
+        execution_address: request.execution_address,
+        max_effective_balance: request.max_effective_balance,
+        amount: request.amount,
+        slot: state.slot,
+    };
+    state
+        .pending_validator_deposits
+        .get_or_insert_default()
+        .push(deposit);
+}
+
+/// `process_deposit_request` (Fulu form). Not reached in Izar, which refunds the deposit.
+pub fn process_deposit_request(state: &mut BeaconState, request: &DepositRequest) {
     state.pending_deposits.push(PendingDeposit {
         pubkey: request.pubkey,
         withdrawal_credentials: request.withdrawal_credentials,
@@ -325,15 +396,8 @@ pub fn process_consolidation_request(
     };
     let source = helpers::validator(state, source_index)?;
     let target = helpers::validator(state, target_index)?;
-    // [New in Izar] A consolidation that would leave its target more than an increment
-    // above its maximum effective balance is ignored: the sweep would withdraw the excess
-    // at once.
-    let overfills = izar
-        && state.balances[at(source_index)].saturating_add(state.balances[at(target_index)])
-            > target.max_effective_balance + EFFECTIVE_BALANCE_INCREMENT;
     if !is_withdrawal_address(izar, source, &request.source_address)
         || !(izar || helpers::has_compounding_credential(target))
-        || overfills
         || !helpers::is_active(source, current_epoch)
         || !helpers::is_active(target, current_epoch)
         || source.exit_epoch != FAR_FUTURE_EPOCH
@@ -369,76 +433,10 @@ fn builder_index(state: &BeaconState, pubkey: &[u8; 48]) -> Option<usize> {
         .position(|builder| &builder.pubkey == pubkey)
 }
 
-/// `process_builder_deposit_request`: one step of the transition, public so that the consensus-spec
-/// vectors can run it alone.
-pub fn process_builder_deposit_request(
-    config: &ChainConfig,
-    bls: &impl Bls,
-    state: &mut BeaconState,
-    request: &BuilderDepositRequest,
-) -> Result<(), Invalid> {
-    if request.withdrawal_credentials[0] != helpers::BUILDER_WITHDRAWAL_PREFIX {
-        return Ok(());
-    }
+/// `add_builder_to_registry`: the first exited and swept slot is reused, else the
+/// builder is appended.
+fn add_builder_to_registry(state: &mut BeaconState, builder: Builder) {
     let current_epoch = helpers::current_epoch(state);
-    // [New in Izar:EIP8530]
-    let izar = state.is_izar();
-    let legacy = izar && xmss::is_legacy_pubkey(&request.pubkey);
-    let pubkey = if izar {
-        compute_deposit_pubkey(&request.pubkey, &request.withdrawal_credentials)
-    } else {
-        request.pubkey
-    };
-    let address = helpers::credential_address(&request.withdrawal_credentials);
-    if let Some(index) = builder_index(state, &pubkey) {
-        // [New in Izar:EIP8530] A legacy deposit tops up only a builder with its own
-        // address.
-        if legacy && state.builders[index].execution_address != address {
-            return Ok(());
-        }
-        return state.builders.edit(|builders| {
-            let builder = &mut builders[index];
-            // An exited and swept builder that is topped up waits out the delay again.
-            if builder.withdrawable_epoch != FAR_FUTURE_EPOCH && builder.balance == 0 {
-                builder.withdrawable_epoch =
-                    current_epoch + config.min_builder_withdrawability_delay;
-            }
-            builder.balance = builder
-                .balance
-                .checked_add(request.amount)
-                .ok_or(Invalid("a builder balance overflowed"))?;
-            Ok(())
-        });
-    }
-    // [Modified in Izar:EIP8530] A deposit carries no signature to verify.
-    if !izar
-        && !is_valid_deposit_signature(
-            config,
-            bls,
-            helpers::DOMAIN_BUILDER_DEPOSIT,
-            &request.pubkey,
-            &request.withdrawal_credentials,
-            request.amount,
-            &request.signature,
-        )
-    {
-        return Ok(());
-    }
-    // `add_builder_to_registry`: reuse the first exited and swept slot, else append.
-    let builder = Builder {
-        pubkey,
-        version: helpers::PAYLOAD_BUILDER_VERSION,
-        execution_address: address,
-        balance: request.amount,
-        deposit_epoch: current_epoch,
-        // [New in Izar:EIP8530] The builder of a legacy deposit is exited at once
-        // (`initiate_builder_exit`).
-        withdrawable_epoch: if legacy {
-            current_epoch + config.min_builder_withdrawability_delay
-        } else {
-            FAR_FUTURE_EPOCH
-        },
-    };
     state.builders.edit(|builders| {
         let reusable = builders.iter().position(|existing| {
             existing.withdrawable_epoch <= current_epoch && existing.balance == 0
@@ -448,6 +446,88 @@ pub fn process_builder_deposit_request(
             None => builders.push(builder),
         }
     });
+}
+
+/// A deposit for the builder at `index`.
+fn top_up_builder(
+    config: &ChainConfig,
+    state: &mut BeaconState,
+    index: usize,
+    amount: u64,
+) -> Result<(), Invalid> {
+    let current_epoch = helpers::current_epoch(state);
+    state.builders.edit(|builders| {
+        let builder = &mut builders[index];
+        // An exited and swept builder that is topped up waits out the delay again.
+        if builder.withdrawable_epoch != FAR_FUTURE_EPOCH && builder.balance == 0 {
+            builder.withdrawable_epoch = current_epoch + config.min_builder_withdrawability_delay;
+        }
+        builder.balance = builder
+            .balance
+            .checked_add(amount)
+            .ok_or(Invalid("a builder balance overflowed"))?;
+        Ok(())
+    })
+}
+
+/// `process_builder_deposit_request`, before Izar: one step of the transition, public so
+/// that the consensus-spec vectors can run it alone. Izar refunds this request
+/// (`LegacyBuilderDepositRequest`) instead.
+pub fn process_builder_deposit_request(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    state: &mut BeaconState,
+    request: &BuilderDepositRequest,
+) -> Result<(), Invalid> {
+    if request.withdrawal_credentials[0] != helpers::BUILDER_WITHDRAWAL_PREFIX {
+        return Ok(());
+    }
+    if let Some(index) = builder_index(state, &request.pubkey) {
+        return top_up_builder(config, state, index, request.amount);
+    }
+    if !is_valid_deposit_signature(
+        config,
+        bls,
+        helpers::DOMAIN_BUILDER_DEPOSIT,
+        &request.pubkey,
+        &request.withdrawal_credentials,
+        request.amount,
+        &request.signature,
+    ) {
+        return Ok(());
+    }
+    let builder = Builder {
+        pubkey: request.pubkey,
+        version: helpers::PAYLOAD_BUILDER_VERSION,
+        execution_address: helpers::credential_address(&request.withdrawal_credentials),
+        balance: request.amount,
+        deposit_epoch: helpers::current_epoch(state),
+        withdrawable_epoch: FAR_FUTURE_EPOCH,
+    };
+    add_builder_to_registry(state, builder);
+    Ok(())
+}
+
+/// Izar's `process_builder_deposit_request` (`[Modified in Izar:EIP8394]`): a deposit
+/// through the new contract, which carries neither credentials nor a signature.
+pub fn process_xmss_builder_deposit_request(
+    config: &ChainConfig,
+    state: &mut BeaconState,
+    request: &XmssBuilderDepositRequest,
+) -> Result<(), Invalid> {
+    let pubkey = xmss::deposit_pubkey(&request.pubkey);
+    if let Some(index) = builder_index(state, &pubkey) {
+        return top_up_builder(config, state, index, request.amount);
+    }
+    let builder = Builder {
+        pubkey,
+        version: helpers::PAYLOAD_BUILDER_VERSION,
+        execution_address: request.execution_address,
+        balance: request.amount,
+        deposit_epoch: helpers::current_epoch(state),
+        withdrawable_epoch: FAR_FUTURE_EPOCH,
+    };
+    add_builder_to_registry(state, builder);
     Ok(())
 }
 
@@ -641,10 +721,16 @@ fn expected_withdrawals(state: &BeaconState) -> Result<ExpectedWithdrawals, Inva
         index += 1;
     };
 
-    // `get_builder_withdrawals`.
+    // `get_builder_withdrawals`. [Modified in Izar:EIP8394] Half a payload at most, so
+    // that refunds of legacy deposits leave room for the validators' own withdrawals.
+    let builder_withdrawals_limit = if izar {
+        MAX_WITHDRAWALS_PER_PAYLOAD / 2
+    } else {
+        reserved_limit
+    };
     let mut processed_builder_withdrawals = 0;
     for withdrawal in &state.builder_pending_withdrawals {
-        if withdrawals.len() >= reserved_limit {
+        if withdrawals.len() >= builder_withdrawals_limit {
             break;
         }
         push(
@@ -696,9 +782,14 @@ fn expected_withdrawals(state: &BeaconState) -> Result<ExpectedWithdrawals, Inva
             .get(builder_index)
             .ok_or(Invalid("the builders sweep index is out of range"))?;
         let as_validator = builder_index as u64 | BUILDER_INDEX_FLAG;
-        let balance = builder
-            .balance
-            .saturating_sub(withdrawn(&withdrawals, as_validator));
+        // [Modified in Izar:EIP8394] What the builder still owes is left: the payments
+        // and withdrawals pending, those paid above included, and not only the latter.
+        let committed = if izar {
+            helpers::pending_balance_to_withdraw_for_builder(state, builder_index as u64)
+        } else {
+            withdrawn(&withdrawals, as_validator)
+        };
+        let balance = builder.balance.saturating_sub(committed);
         if builder.withdrawable_epoch <= epoch && balance > 0 {
             push(
                 &mut withdrawals,
@@ -788,6 +879,10 @@ pub fn process_withdrawals(state: &mut BeaconState) -> Result<(), Invalid> {
     for withdrawal in withdrawals {
         let index = withdrawal.validator_index.0;
         if index & BUILDER_INDEX_FLAG != 0 {
+            // [New in Izar:EIP8394] The refund of a legacy deposit debits no builder.
+            if index & !BUILDER_INDEX_FLAG == helpers::BUILDER_INDEX_DEPOSIT_REFUND {
+                continue;
+            }
             let builder_index = at(index & !BUILDER_INDEX_FLAG);
             ensure!(
                 builder_index < state.builders.len(),
@@ -953,7 +1048,7 @@ fn process_operations(
     // [New in Izar:EIP8558]
     if state.is_izar() {
         ensure!(
-            has_valid_signature_counts(body),
+            has_valid_signature_counts(config, body),
             "the block carries too many attestation signatures"
         );
     }
@@ -1004,35 +1099,22 @@ fn process_operations(
     Ok(())
 }
 
-/// `get_attester_slashing_signature_count` (`[New in Izar:EIP8558]`).
-fn attester_slashing_signature_count(body: &BeaconBlockBody) -> usize {
-    body.attester_slashings
-        .iter()
-        .map(|slashing| {
-            slashing.attestation_1.attesting_indices.len()
-                + slashing.attestation_2.attesting_indices.len()
-        })
-        .sum()
-}
-
 /// `has_valid_signature_counts` (`[New in Izar:EIP8558]`): whether `body` carries no more
-/// attestation signatures, and no more attester slashing signatures, than a block can.
-/// Block processing and the `beacon_block` topic both ask.
+/// attestation signatures than a block can. Block processing and the `beacon_block`
+/// topic both ask.
 #[must_use]
-pub fn has_valid_signature_counts(body: &BeaconBlockBody) -> bool {
-    let slashings = attester_slashing_signature_count(body);
-    let attestations: usize = body
+pub fn has_valid_signature_counts(config: &ChainConfig, body: &BeaconBlockBody) -> bool {
+    let attestations: u64 = body
         .attestations
         .iter()
         .map(|attestation| {
             let bits = &attestation.aggregation_bits;
             (0..bits.len())
                 .filter(|position| bits.get(*position) == Some(true))
-                .count()
+                .count() as u64
         })
         .sum();
-    attestations + slashings <= helpers::MAX_ATTESTATION_SIGNATURES_PER_BLOCK
-        && slashings <= helpers::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK
+    attestations <= config.max_attestation_signatures_per_block
 }
 
 /// `process_proposer_slashing`: one step of the transition, public so that the consensus-spec
@@ -1656,7 +1738,8 @@ pub fn verify_execution_payload_envelope(
     // The envelope is of its slot's fork: its requests are the container that fork has.
     // A client with one type per fork cannot decode the other's; this is that refusal.
     ensure!(
-        envelope.execution_requests.is_heze() == state.is_heze(),
+        envelope.execution_requests.is_heze() == state.is_heze()
+            && envelope.execution_requests.is_izar() == state.is_izar(),
         "the envelope is not of its slot's fork"
     );
     let bid = &state.latest_execution_payload_bid;

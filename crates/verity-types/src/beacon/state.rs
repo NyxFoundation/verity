@@ -9,7 +9,8 @@ use super::execution::{ExecutionPayloadBid, Withdrawals};
 use super::layout::{Izar, forked, layout, offset_at};
 use super::misc::{
     AttestingSets, BeaconBlockHeader, Checkpoint, Epoch, Eth1Data, Fork, HistoricalSummary,
-    PendingConsolidation, PendingDeposit, PendingPartialWithdrawal, SyncCommittee, Validator,
+    PendingConsolidation, PendingDeposit, PendingPartialWithdrawal, PendingValidatorDeposit,
+    SyncCommittee, Validator,
 };
 use super::preset::{
     BUILDER_PENDING_PAYMENTS_LENGTH, EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR,
@@ -52,7 +53,9 @@ pub struct BuilderPqRegistration {
 /// Izar removes the sync committees (EIP-8390) and the registrations again — an Izar
 /// state holds empty registration lists, so that it is still `is_heze` — and adds the
 /// attesting sets and the core entry budget (EIP-8558), which are `Some` in an Izar state
-/// and `None` before it. Its validators, builders and PTC window are the Izar shapes.
+/// and `None` before it. Its validators, builders and PTC window are the Izar shapes. It
+/// also replaces `pending_deposits`, empty in an Izar state, by
+/// `pending_validator_deposits` (EIP-8394), `Some` exactly in one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeaconState {
     pub genesis_time: u64,
@@ -105,6 +108,7 @@ pub struct BeaconState {
     pub builder_pq_registrations: Option<ProgressiveList<BuilderPqRegistration>>,
     pub attesting_sets: Option<AttestingSets>,
     pub core_entry_balance: Option<Gwei>,
+    pub pending_validator_deposits: Option<ProgressiveList<PendingValidatorDeposit>>,
 }
 
 impl BeaconState {
@@ -176,6 +180,7 @@ layout! {
         builder_pq_registrations: None,
         attesting_sets: None,
         core_entry_balance: None,
+        pending_validator_deposits: None,
     }
 }
 
@@ -237,13 +242,14 @@ layout! {
         deposit_requests_start_index: 0,
         attesting_sets: None,
         core_entry_balance: None,
+        pending_validator_deposits: None,
     }
 }
 
 layout! {
     #[ssz(
         progressive_container,
-        active_fields = [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1]
+        active_fields = [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1]
     )]
     IzarState of BeaconState {
         genesis_time: u64,
@@ -274,7 +280,6 @@ layout! {
         earliest_exit_epoch: Epoch,
         consolidation_balance_to_consume: Gwei,
         earliest_consolidation_epoch: Epoch,
-        pending_deposits: ProgressiveList<PendingDeposit>,
         pending_partial_withdrawals: ProgressiveList<PendingPartialWithdrawal>,
         pending_consolidations: ProgressiveList<PendingConsolidation>,
         proposer_lookahead: SszVector<ValidatorIndex, PROPOSER_LOOKAHEAD_LENGTH>,
@@ -288,6 +293,7 @@ layout! {
         ptc_window: SszVector<SszVector<ValidatorIndex, PTC_SIZE_IZAR>, PTC_WINDOW_LENGTH>,
         attesting_sets: AttestingSets,
         core_entry_balance: Gwei,
+        pending_validator_deposits: ProgressiveList<PendingValidatorDeposit>,
     }
     absent {
         eth1_data: Eth1Data::default(),
@@ -296,6 +302,7 @@ layout! {
         current_sync_committee: SyncCommittee::empty(),
         next_sync_committee: SyncCommittee::empty(),
         deposit_requests_start_index: 0,
+        pending_deposits: ProgressiveList::new(),
         validator_pq_registrations: Some(ProgressiveList::new()),
         builder_pq_registrations: Some(ProgressiveList::new()),
     }
@@ -308,9 +315,10 @@ layout! {
 const STATE_OFFSET_POSITION: usize = 524_464;
 const HEZE_STATE_FIXED_LENGTH: usize = 3_134_761;
 /// What it says in Izar: the Heze fixed part without the two sync committees (24,624
-/// bytes each), with a PTC window of `PTC_SIZE_IZAR` members a slot (480 × 8 × 96 bytes
+/// bytes each), with a PTC window of `PTC_SIZE_IZAR` members a slot (448 × 8 × 96 bytes
 /// fewer), an offset for the attesting sets where the two registration offsets were, and
-/// the core entry balance.
+/// the core entry balance. The offset of the validator deposits stands for the one of the
+/// pending deposits (EIP-8394).
 const IZAR_STATE_FIXED_LENGTH: usize = HEZE_STATE_FIXED_LENGTH
     - 2 * (SYNC_COMMITTEE_SIZE + 1) * 48
     - (PTC_SIZE - PTC_SIZE_IZAR) * 8 * PTC_WINDOW_LENGTH

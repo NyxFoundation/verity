@@ -183,6 +183,16 @@ fn requests_hash(requests: &ExecutionRequests) -> Bytes32 {
             || (true, Vec::new()),
             |list| (list.is_empty(), list.to_ssz()),
         ),
+        // [New in Izar:EIP8394] Types 0x07 and 0x08, the deposits through the new
+        // contract; type 0x03 above is Izar's legacy builder deposit.
+        requests.validator_deposits.as_ref().map_or_else(
+            || (true, Vec::new()),
+            |list| (list.is_empty(), list.to_ssz()),
+        ),
+        requests.xmss_builder_deposits.as_ref().map_or_else(
+            || (true, Vec::new()),
+            |list| (list.is_empty(), list.to_ssz()),
+        ),
     ];
     let mut hashes = Vec::new();
     for (request_type, (empty, ssz)) in (0u8..).zip(&lists) {
@@ -377,6 +387,8 @@ mod tests {
         let requests = ExecutionRequests {
             validator_pq_registrations: None,
             builder_pq_registrations: None,
+            validator_deposits: None,
+            xmss_builder_deposits: None,
             deposits: ProgressiveList::new(),
             withdrawals: verity_types::beacon::WithdrawalRequests::from(vec![WithdrawalRequest {
                 source_address: [0x88; 20],

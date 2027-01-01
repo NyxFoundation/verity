@@ -35,7 +35,7 @@ pub const SHUFFLE_ROUND_COUNT: u8 = 90;
 pub const SYNC_COMMITTEE_SIZE: u64 = 512;
 pub const PTC_SIZE: u64 = 512;
 /// `[New in Izar]`
-pub const PTC_SIZE_IZAR: u64 = 32;
+pub const PTC_SIZE_IZAR: u64 = 64;
 /// `[New in Izar:EIP8558]`
 pub const ATTESTING_SET_EPOCHS: u64 = 3;
 
@@ -59,6 +59,8 @@ pub const MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP: u64 = 16_384;
 pub const MAX_BUILDERS_PER_WITHDRAWALS_SWEEP: usize = 16_384;
 pub const MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP: usize = 8;
 pub const MAX_PENDING_DEPOSITS_PER_EPOCH: usize = 16;
+/// `[New in Izar:EIP8558]`
+pub const MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR: usize = 128;
 /// The limits the containers declare, which the transition also counts against.
 pub use verity_types::beacon::preset::{
     MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTATIONS_IZAR, MAX_ATTESTER_SLASHINGS_ELECTRA,
@@ -76,10 +78,10 @@ pub const TIMELY_HEAD_FLAG_INDEX: u8 = 2;
 pub const PARTICIPATION_FLAG_WEIGHTS: [u64; 3] = [14, 26, 14];
 /// `[New in Izar:EIP8390]` The sync committees' weight moves to the source and head flags.
 pub const PARTICIPATION_FLAG_WEIGHTS_IZAR: [u64; 3] = [15, 26, 15];
-/// `[New in Izar:EIP8558]` What a block's attestations and attester slashings may carry.
-pub const MAX_ATTESTATION_SIGNATURES_PER_BLOCK: usize = 1024;
-pub const MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: usize = 128;
-pub const MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: usize = 128;
+/// `[New in Izar:EIP8558]` What a block's attestations may carry of the orbit's
+/// signatures. `MAX_ATTESTATION_SIGNATURES_PER_BLOCK`, the bound on all of them, is
+/// `ChainConfig::max_attestation_signatures_per_block`.
+pub const MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: usize = 96;
 pub const SYNC_REWARD_WEIGHT: u64 = 2;
 pub const PROPOSER_WEIGHT: u64 = 8;
 pub const WEIGHT_DENOMINATOR: u64 = 64;
@@ -104,9 +106,12 @@ pub const DOMAIN_ORBIT: u8 = 0x12;
 
 /// `[New in Izar:EIP8530]`
 pub const VRF_LEAF_DOMAIN: &[u8] = b"VRF_LEAF";
-pub const LEGACY_XMSS_PUBKEY_DOMAIN: u8 = 0x00;
-pub const LEGACY_VRF_ROOT_DOMAIN: u8 = 0x01;
-pub const LEGACY_DEPOSIT_PUBKEY_DOMAIN: u8 = 0x02;
+/// `[New in Izar]` `Validator.version`: what kind of validator the record was made as.
+/// The first three are given at the upgrade, by the withdrawal credentials it replaces.
+pub const BLS_VALIDATOR_VERSION: u8 = 0;
+pub const ETH1_VALIDATOR_VERSION: u8 = 1;
+pub const COMPOUNDING_VALIDATOR_VERSION: u8 = 2;
+pub const PQ_VALIDATOR_VERSION: u8 = 3;
 
 pub const BLS_WITHDRAWAL_PREFIX: u8 = 0x00;
 pub const ETH1_ADDRESS_WITHDRAWAL_PREFIX: u8 = 0x01;
@@ -115,6 +120,10 @@ pub const BUILDER_WITHDRAWAL_PREFIX: u8 = 0xB0;
 pub const PAYLOAD_BUILDER_VERSION: u8 = 0;
 pub const BUILDER_INDEX_FLAG: u64 = 1 << 40;
 pub const BUILDER_INDEX_SELF_BUILD: u64 = u64::MAX;
+/// `[New in Izar:EIP8394]` The builder index a refund of a legacy deposit is queued
+/// under. It has no registry entry and no balance: the withdrawal is paid and nothing is
+/// debited.
+pub const BUILDER_INDEX_DEPOSIT_REFUND: u64 = BUILDER_INDEX_FLAG - 1;
 pub const BUILDER_PAYMENT_THRESHOLD_NUMERATOR: u64 = 6;
 pub const BUILDER_PAYMENT_THRESHOLD_DENOMINATOR: u64 = 10;
 
@@ -720,32 +729,70 @@ pub fn ptc(state: &BeaconState, slot: Slot) -> Result<&[ValidatorIndex], Invalid
 
 // --- Churn and exits -----------------------------------------------------------------------
 
-fn base_churn(config: &ChainConfig, state: &BeaconState) -> u64 {
+/// `get_total_core_balance` (`[New in Izar:EIP8558]`): the combined effective balance of
+/// the core of the current epoch.
+#[must_use]
+pub fn total_core_balance(state: &BeaconState) -> u64 {
+    let core = attesting_set(state, current_epoch(state))
+        .map(|set| set.core.iter().map(|index| index.0))
+        .into_iter()
+        .flatten();
+    total_balance(state, core)
+}
+
+/// The balance the churn limits are shares of: the total active balance, and in Izar the
+/// stake of the core (`[Modified in Izar:EIP8558]`), on which the weak subjectivity
+/// period depends. Stake outside the core does not raise them.
+fn churn_balance(state: &BeaconState) -> u64 {
+    if state.is_izar() {
+        total_core_balance(state)
+    } else {
+        total_active_balance(state)
+    }
+}
+
+/// A share of the churn balance, no less than `MIN_PER_EPOCH_CHURN_LIMIT_ELECTRA`,
+/// rounded down to `EFFECTIVE_BALANCE_INCREMENT`.
+fn floored_churn(config: &ChainConfig, state: &BeaconState, quotient: u64) -> u64 {
     let churn = config
         .min_per_epoch_churn_limit_electra
-        .max(total_active_balance(state) / config.churn_limit_quotient_gloas);
+        .max(churn_balance(state) / quotient);
     churn - churn % EFFECTIVE_BALANCE_INCREMENT
 }
 
 /// `get_activation_churn_limit`.
 #[must_use]
 pub fn activation_churn_limit(config: &ChainConfig, state: &BeaconState) -> u64 {
+    // [Modified in Izar:EIP8558] A quotient of its own, and no fixed maximum.
+    if state.is_izar() {
+        return floored_churn(config, state, config.activation_churn_limit_quotient_izar);
+    }
     config
         .max_per_epoch_activation_churn_limit_gloas
-        .min(base_churn(config, state))
+        .min(floored_churn(
+            config,
+            state,
+            config.churn_limit_quotient_gloas,
+        ))
 }
 
 /// `get_exit_churn_limit`.
 #[must_use]
 pub fn exit_churn_limit(config: &ChainConfig, state: &BeaconState) -> u64 {
-    base_churn(config, state)
+    floored_churn(config, state, config.churn_limit_quotient_gloas)
 }
 
 /// `get_consolidation_churn_limit`.
 #[must_use]
 pub fn consolidation_churn_limit(config: &ChainConfig, state: &BeaconState) -> u64 {
-    let churn = total_active_balance(state) / config.consolidation_churn_limit_quotient;
+    let churn = churn_balance(state) / config.consolidation_churn_limit_quotient;
     churn - churn % EFFECTIVE_BALANCE_INCREMENT
+}
+
+/// `get_core_entry_churn_limit` (`[New in Izar:EIP8558]`).
+#[must_use]
+pub fn core_entry_churn_limit(config: &ChainConfig, state: &BeaconState) -> u64 {
+    floored_churn(config, state, config.core_entry_churn_limit_quotient)
 }
 
 /// The shared body of the two `compute_*_epoch_and_update_churn` functions: returns the

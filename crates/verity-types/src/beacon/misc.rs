@@ -218,6 +218,19 @@ pub struct PendingDeposit {
     pub slot: Slot,
 }
 
+/// A deposit through the post-quantum-ready deposit contract, waiting in Izar's deposit
+/// queue (EIP-8394): the request and the slot it arrived in. It names its validator by
+/// the 40 bytes of an `XMSSPubkey`, with no prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
+pub struct PendingValidatorDeposit {
+    pub pubkey: XmssPubkey,
+    pub vrf_root: VrfRoot,
+    pub execution_address: ExecutionAddress,
+    pub max_effective_balance: Gwei,
+    pub amount: Gwei,
+    pub slot: Slot,
+}
+
 /// A partial withdrawal waiting for its withdrawable epoch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
 pub struct PendingPartialWithdrawal {
@@ -238,10 +251,9 @@ pub struct PendingConsolidation {
 pub type AttestingSetIndices =
     Limited<ProgressiveList<ValidatorIndex>, { super::preset::ATTESTING_SET_LIMIT }>;
 
-/// The validators that attest in one epoch (Izar, EIP-8558). `core` is in core rank
-/// order, best first, as of the last update that ranked it; `orbit` is sorted by
-/// validator index; `orbit_candidate_count` is the number of candidates the orbit was
-/// drawn from.
+/// The validators that attest in one epoch (Izar, EIP-8558). `core` and `orbit` are
+/// sorted by validator index; `orbit_candidate_count` is the number of candidates the
+/// orbit was drawn from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, SszEncode, SszDecode, HashTreeRoot)]
 pub struct AttestingSet {
     pub epoch: Epoch,

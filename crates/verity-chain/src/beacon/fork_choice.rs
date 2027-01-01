@@ -654,6 +654,15 @@ impl Store {
                 == Some(self.finalized.root),
             "the block does not descend from the finalized checkpoint"
         );
+        // Attester slashings are disabled (EIP-8560). Izar's `on_block` and its
+        // `beacon_block` topic both refuse the block: a block is relayed on this verdict.
+        // The earlier forks are held to `v1.7.0`, which does not have the rule.
+        ensure!(
+            !(block.body.is_izar()
+                && helpers::epoch_at(block.slot) >= config.attester_slashings_disabled_epoch)
+                || block.body.attester_slashings.is_empty(),
+            "the block carries attester slashings, which are disabled"
+        );
 
         let mut state = parent.state.clone();
         state_transition(config, bls, &mut state, signed_block)?;
@@ -1605,6 +1614,7 @@ pub(crate) mod tests {
         BeaconState {
             attesting_sets: None,
             core_entry_balance: None,
+            pending_validator_deposits: None,
             validator_pq_registrations: None,
             builder_pq_registrations: None,
             genesis_time: 0,
@@ -1710,6 +1720,8 @@ pub(crate) mod tests {
         ExecutionRequests {
             validator_pq_registrations: None,
             builder_pq_registrations: None,
+            validator_deposits: None,
+            xmss_builder_deposits: None,
             deposits: ProgressiveList::new(),
             withdrawals: Default::default(),
             consolidations: Default::default(),

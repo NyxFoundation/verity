@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 use verity_chain::beacon::ChainConfig;
-use verity_types::beacon::preset::SLOTS_PER_EPOCH;
+use verity_types::beacon::preset::{ATTESTING_SET_LIMIT, SLOTS_PER_EPOCH};
 use verity_types::beacon::{BlobParameters, Epoch, ForkDigest, Version, compute_fork_digest};
 use verity_types::{Bytes32, Slot};
 
@@ -222,10 +222,44 @@ impl NetworkSpec {
         for (key, value, field) in [
             ("CORE_SIZE", &raw.core_size, &mut chain.core_size),
             ("ORBIT_SIZE", &raw.orbit_size, &mut chain.orbit_size),
+            (
+                "CORE_ENTRY_CHURN_LIMIT_QUOTIENT",
+                &raw.core_entry_churn_limit_quotient,
+                &mut chain.core_entry_churn_limit_quotient,
+            ),
+            (
+                "ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR",
+                &raw.activation_churn_limit_quotient_izar,
+                &mut chain.activation_churn_limit_quotient_izar,
+            ),
+            (
+                "ATTESTER_SLASHINGS_DISABLED_EPOCH",
+                &raw.attester_slashings_disabled_epoch,
+                &mut chain.attester_slashings_disabled_epoch,
+            ),
         ] {
             if let Some(value) = value {
                 *field = value.uint(key)?;
             }
+        }
+        // Both are divisors in the transition.
+        if chain.core_entry_churn_limit_quotient == 0
+            || chain.activation_churn_limit_quotient_izar == 0
+        {
+            return Err(malformed("a churn limit quotient is zero"));
+        }
+        // What the containers were compiled to hold.
+        if chain.core_size > ATTESTING_SET_LIMIT as u64
+            || chain.orbit_size > ATTESTING_SET_LIMIT as u64
+        {
+            return Err(malformed(
+                "the attesting set is larger than ATTESTING_SET_LIMIT",
+            ));
+        }
+        // A preset, which a network's configuration carries only when it departs from it.
+        if let Some(value) = &raw.max_attestation_signatures_per_block {
+            chain.max_attestation_signatures_per_block =
+                value.uint("MAX_ATTESTATION_SIGNATURES_PER_BLOCK")?;
         }
 
         Ok(Self {
@@ -428,6 +462,14 @@ struct RawConfig {
     core_size: Option<Scalar>,
     #[serde(rename = "ORBIT_SIZE")]
     orbit_size: Option<Scalar>,
+    #[serde(rename = "CORE_ENTRY_CHURN_LIMIT_QUOTIENT")]
+    core_entry_churn_limit_quotient: Option<Scalar>,
+    #[serde(rename = "ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR")]
+    activation_churn_limit_quotient_izar: Option<Scalar>,
+    #[serde(rename = "ATTESTER_SLASHINGS_DISABLED_EPOCH")]
+    attester_slashings_disabled_epoch: Option<Scalar>,
+    #[serde(rename = "MAX_ATTESTATION_SIGNATURES_PER_BLOCK")]
+    max_attestation_signatures_per_block: Option<Scalar>,
     #[serde(rename = "MAX_BLOBS_PER_BLOCK_ELECTRA")]
     max_blobs_per_block_electra: Scalar,
     #[serde(rename = "SLOT_DURATION_MS")]
@@ -601,6 +643,27 @@ BLOB_SCHEDULE:
         let spec = NetworkSpec::parse(&text).expect("a devnet config");
         assert_eq!(spec.chain.shard_committee_period, 64);
         assert_eq!(spec.chain.genesis_fork_version, [0x10, 0x00, 0x00, 0x38]);
+    }
+
+    #[test]
+    fn should_read_the_izar_keys_and_keep_the_rest_at_the_specification_s() {
+        let text = format!(
+            "{DEVNET}IZAR_FORK_VERSION: 0xa0000038\nCORE_SIZE: 7168\n\
+             ATTESTER_SLASHINGS_DISABLED_EPOCH: 0\nMAX_ATTESTATION_SIGNATURES_PER_BLOCK: 700\n"
+        );
+        let chain = NetworkSpec::parse(&text).expect("a devnet config").chain;
+        assert_eq!(chain.core_size, 7168);
+        assert_eq!(chain.attester_slashings_disabled_epoch, 0);
+        assert_eq!(chain.max_attestation_signatures_per_block, 700);
+        assert_eq!(chain.core_entry_churn_limit_quotient, 32_768);
+        assert_eq!(chain.activation_churn_limit_quotient_izar, 2048);
+
+        let chain = NetworkSpec::parse(DEVNET).expect("a devnet config").chain;
+        assert_eq!(chain.max_attestation_signatures_per_block, 576);
+        assert_eq!(chain.attester_slashings_disabled_epoch, 501_248);
+
+        let text = format!("{DEVNET}CORE_ENTRY_CHURN_LIMIT_QUOTIENT: 0\n");
+        assert!(NetworkSpec::parse(&text).is_err());
     }
 
     #[test]

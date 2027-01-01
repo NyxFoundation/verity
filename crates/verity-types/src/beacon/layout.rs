@@ -33,8 +33,7 @@ use libssz_types::{ProgressiveList, SszVector};
 
 use super::limit::Limited;
 use super::preset::{
-    MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTATIONS_IZAR, MAX_ATTESTER_SLASHINGS_ELECTRA,
-    MAX_ATTESTER_SLASHINGS_IZAR, PTC_SIZE, PTC_SIZE_IZAR, PTC_WINDOW_LENGTH,
+    MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTATIONS_IZAR, PTC_SIZE, PTC_SIZE_IZAR, PTC_WINDOW_LENGTH,
 };
 use crate::primitives::ValidatorIndex;
 
@@ -380,8 +379,8 @@ impl<X: Clone, const A: usize, const B: usize> Stored<Limited<ProgressiveList<Iz
     }
 }
 
-/// A list Izar only bounds differently (`MAX_ATTESTATIONS_IZAR`,
-/// `MAX_ATTESTER_SLASHINGS_IZAR`): the same elements, decoded against Izar's limit.
+/// A list Izar only bounds differently (`MAX_ATTESTATIONS_IZAR`): the same elements,
+/// decoded against Izar's limit.
 macro_rules! relimited {
     ($($from:expr => $to:expr,)*) => {$(
         impl<X: Clone> Stored<Limited<ProgressiveList<X>, { $to }>>
@@ -399,7 +398,6 @@ macro_rules! relimited {
 }
 relimited! {
     MAX_ATTESTATIONS_ELECTRA => MAX_ATTESTATIONS_IZAR,
-    MAX_ATTESTER_SLASHINGS_ELECTRA => MAX_ATTESTER_SLASHINGS_IZAR,
 }
 
 type PtcWindow<const SIZE: usize> = SszVector<SszVector<ValidatorIndex, SIZE>, PTC_WINDOW_LENGTH>;

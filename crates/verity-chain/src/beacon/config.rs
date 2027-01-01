@@ -3,7 +3,7 @@
 //!
 //! Presets (mainnet, compile-time) are constants in [`super::helpers`]; these are the
 //! per-network values a devnet may change. Defaults are `configs/mainnet.yaml` at
-//! `v1.7.0`.
+//! `v1.7.0`, and at `v1.7.5` for what Izar adds.
 
 use verity_types::beacon::{BlobParameters, Epoch, Version};
 
@@ -28,6 +28,16 @@ pub struct ChainConfig {
     pub core_size: u64,
     /// `ORBIT_SIZE` (Izar, EIP-8558).
     pub orbit_size: u64,
+    /// `CORE_ENTRY_CHURN_LIMIT_QUOTIENT` (Izar, EIP-8558).
+    pub core_entry_churn_limit_quotient: u64,
+    /// `ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR` (Izar, EIP-8558).
+    pub activation_churn_limit_quotient_izar: u64,
+    /// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` (Izar, EIP-8558). A preset, and here
+    /// because the measurements networks run another value than the specification's.
+    pub max_attestation_signatures_per_block: u64,
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` (EIP-8560): from it on an Izar block carries
+    /// no attester slashing.
+    pub attester_slashings_disabled_epoch: Epoch,
     /// `SLOT_DURATION_MS`.
     pub slot_duration_ms: u64,
     /// `SHARD_COMMITTEE_PERIOD`.
@@ -66,8 +76,12 @@ impl Default for ChainConfig {
             heze_fork_epoch: u64::MAX,
             izar_fork_version: [9, 0, 0, 0],
             izar_fork_epoch: u64::MAX,
-            core_size: 7168,
+            core_size: 5120,
             orbit_size: 1024,
+            core_entry_churn_limit_quotient: 32_768,
+            activation_churn_limit_quotient_izar: 2048,
+            max_attestation_signatures_per_block: 576,
+            attester_slashings_disabled_epoch: 501_248,
             slot_duration_ms: 12_000,
             shard_committee_period: 256,
             min_validator_withdrawability_delay: 256,

@@ -23,6 +23,8 @@ fn requests() -> ExecutionRequests {
     ExecutionRequests {
         validator_pq_registrations: None,
         builder_pq_registrations: None,
+        validator_deposits: None,
+        xmss_builder_deposits: None,
         deposits: ProgressiveList::new(),
         withdrawals: Default::default(),
         consolidations: Default::default(),
@@ -57,6 +59,7 @@ fn state(slot: u64) -> BeaconState {
     BeaconState {
         attesting_sets: None,
         core_entry_balance: None,
+        pending_validator_deposits: None,
         validator_pq_registrations: None,
         builder_pq_registrations: None,
         genesis_time: 0,
