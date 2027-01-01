@@ -509,4 +509,6 @@ allow-git = [
     # merged. It arrives transitively and is branch-tracked at its source, so its revision is
     # pinned in Cargo.lock like Plonky3's, not in any manifest we control.
     "https://github.com/TomWambsgans/leanSig",
+    # Ours, unpublished. The revision is in Cargo.toml.
+    "https://github.com/NyxFoundation/snappy-asm",
 ]

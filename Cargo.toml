@@ -192,6 +192,10 @@ futures = "0.3"
 # Snappy, in both of its formats. leanSpec uses the raw block format for gossip payloads and
 # the CRC-framed format for req/resp chunks; `snap` exposes both (`raw`, `read`/`write`).
 snap = "1.1"
+# The receive step for framed req/resp messages, in assembly proved against a Lean specification.
+# x86-64 Linux GNU only: its build script refuses other targets. See
+# docs/design/snappy-receive.md.
+snappy-asm = { git = "https://github.com/NyxFoundation/snappy-asm", rev = "8916d259e8a8a8d09d1980385a0ad252df72a59d", version = "0.1.0" }
 
 # The HTTP client, for checkpoint sync and nothing else. `default-features = false` drops the
 # native-TLS stack and the JSON and compression layers: the two endpoints return raw SSZ bytes,

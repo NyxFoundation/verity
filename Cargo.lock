@@ -6541,6 +6541,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
+name = "snappy-asm"
+version = "0.1.0"
+source = "git+https://github.com/NyxFoundation/snappy-asm?rev=8916d259e8a8a8d09d1980385a0ad252df72a59d#8916d259e8a8a8d09d1980385a0ad252df72a59d"
+dependencies = [
+ "cc",
+ "futures",
+]
+
+[[package]]
 name = "snow"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7462,6 +7471,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "snap",
+ "snappy-asm",
  "tokio",
  "tracing",
  "tracing-subscriber",

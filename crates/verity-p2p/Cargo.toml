@@ -42,6 +42,10 @@ tracing.workspace = true
 verity-consensus-sys.workspace = true
 verity-types.workspace = true
 
+# The proved reader is assembly for this target. Everywhere else req/resp is read in Rust.
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))'.dependencies]
+snappy-asm.workspace = true
+
 [dev-dependencies]
 serde.workspace = true
 serde_json.workspace = true
