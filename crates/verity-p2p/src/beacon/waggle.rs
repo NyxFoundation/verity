@@ -59,7 +59,7 @@ use super::service::BeaconEvent;
 use super::topic::{GossipKind, GossipTopic};
 use crate::config::max_compressed_len;
 use crate::wire::snappy::{compress_block, decompress_block};
-use crate::wire::varint::{decode_varint, read_varint, write_varint};
+use crate::wire::varint::{decode_varint, read_varint_with_len, write_varint};
 
 /// The protocol ID.
 pub const PROTOCOL: StreamProtocol = StreamProtocol::new("/waggle/1.0");
@@ -68,7 +68,9 @@ pub const PROTOCOL: StreamProtocol = StreamProtocol::new("/waggle/1.0");
 /// `MAX_SIGNED_AGGREGATE_HEADER_SIZE` bytes and a chunk of `MAX_PROOF_CHUNK_SIZE`.
 pub const MAX_PIECE_LENGTH: usize = 23_276;
 
-/// The largest encoded message, framing included.
+/// EIP-8529's maximum message size, framing included. Verity also applies this
+/// budget to subscription handshakes as a local resource policy: Waggle does not
+/// specify a subscription or topic-ID length limit.
 const MAX_MESSAGE_LENGTH: usize = max_compressed_len(MAX_PIECE_LENGTH) + 1024;
 
 /// How long a peer has to say which topic the stream it opened is for.
@@ -112,7 +114,7 @@ fn put(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
 }
 
 /// The length-delimited fields of a protobuf message, in order. A field of another wire
-/// type ends it with an error: neither message has one.
+/// type ends it with an error. This helper is now used only for `ObjectPieces`.
 fn fields(mut bytes: &[u8]) -> io::Result<Vec<(u64, &[u8])>> {
     let malformed = || io::Error::new(io::ErrorKind::InvalidData, "malformed waggle message");
     let mut fields = Vec::new();
@@ -138,12 +140,20 @@ fn encode_subscription(topic: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decode_subscription(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    fields(bytes)?
-        .into_iter()
-        .find(|(field, _)| *field == TOPIC_ID)
-        .map(|(_, topic)| topic.to_vec())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no topic"))
+fn decode_subscription(bytes: &[u8]) -> io::Result<&[u8]> {
+    verity_consensus_sys::decode_topic_subscription(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Application validation after the generic decoder: only a joined beacon topic
+/// is accepted. Empty, malformed, other-fork and unjoined names are rejected here.
+fn subscription_kind(bytes: &[u8], topics: &[(GossipKind, Vec<u8>)]) -> io::Result<GossipKind> {
+    let topic = decode_subscription(bytes)?;
+    topics
+        .iter()
+        .find(|(_, joined)| joined.as_slice() == topic)
+        .map(|(kind, _)| *kind)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unjoined waggle topic"))
 }
 
 impl ObjectPieces {
@@ -201,9 +211,12 @@ async fn write_frame<T: AsyncWrite + Unpin>(io: &mut T, body: &[u8]) -> io::Resu
 }
 
 async fn read_frame<T: AsyncRead + Unpin + Send>(io: &mut T) -> io::Result<Vec<u8>> {
-    let len = usize::try_from(read_varint(io).await?)
+    let (declared, prefix_bytes) = read_varint_with_len(io).await?;
+    // Include every received prefix byte, not the canonical encoding's length.
+    // Reject before allocating or reading the body.
+    let len = usize::try_from(declared)
         .ok()
-        .filter(|len| *len <= MAX_MESSAGE_LENGTH)
+        .filter(|len| *len <= MAX_MESSAGE_LENGTH - prefix_bytes)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "waggle message too long"))?;
     let mut body = vec![0; len];
     io.read_exact(&mut body).await?;
@@ -357,10 +370,7 @@ impl Waggle {
             let Ok(Ok(body)) = subscription.await else {
                 return;
             };
-            let kind = decode_subscription(&body)
-                .ok()
-                .and_then(|topic| topics.into_iter().find(|(_, joined)| *joined == topic));
-            let Some((kind, _)) = kind else {
+            let Ok(kind) = subscription_kind(&body, &topics) else {
                 return;
             };
             let subscription = |subscribed| BeaconEvent::WaggleSubscription {
@@ -449,6 +459,12 @@ impl Waggle {
         }
     }
 }
+
+#[cfg(test)]
+mod framing_tests;
+
+#[cfg(test)]
+mod subscription_tests;
 
 #[cfg(test)]
 mod tests {

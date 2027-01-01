@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Require the pinned producer commit on master
+      - name: Require the pinned producer commit to be in master
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/check-woof-vendor.py --ancestry
@@ -24,6 +24,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - name: Test independent provenance checks
+        run: python3 scripts/test-woof-vendor.py
       - name: Verify vendor checksums and pinned producer files
         run: python3 scripts/check-woof-vendor.py --upstream
       - name: Install the pinned Rust toolchain
@@ -36,11 +38,13 @@ jobs:
           cp "$RUNNER_TEMP/without-lean/lean" "$RUNNER_TEMP/without-lean/lake"
           chmod +x "$RUNNER_TEMP/without-lean/lean" "$RUNNER_TEMP/without-lean/lake"
           echo "$RUNNER_TEMP/without-lean" >> "$GITHUB_PATH"
-      - name: Test the safe FFI against the original Rust splitter
+      - name: Test safe FFI against Rust chunk and subscription references
         run: cargo test --locked -p verity-consensus-sys
+      - name: Test malformed subscriptions, application names, and frame limits
+        run: cargo test --locked -p verity-p2p --lib
       - name: Exercise asm-backed proof chunks through WOOF delivery
         run: cargo test --locked -p verity-chain -p verity-node beacon::woof --lib
-      - name: Start two TCP services and exchange asm-generated chunks
+      - name: Start two TCP services with asm subscriptions and proof chunks
         run: cargo test --locked -p verity-node --test woof_asm_network
       - name: Build the consumer without Lean
         run: cargo build --locked -p verity-node

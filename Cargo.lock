@@ -7465,6 +7465,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "verity-consensus-sys",
  "verity-types",
 ]
 

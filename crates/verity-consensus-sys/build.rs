@@ -4,7 +4,12 @@ fn main() {
         target, "x86_64-unknown-linux-gnu",
         "the proven WOOF backend supports Linux GNU x86-64 only"
     );
-    let assembly = "vendor/nyx_woof_v1_compute_proof_chunks.s";
-    println!("cargo:rerun-if-changed={assembly}");
-    cc::Build::new().file(assembly).compile("nyx_woof_v1");
+    let sources = [
+        "vendor/nyx_woof_v1_compute_proof_chunks.s",
+        "vendor/nyx_woof_v1_decode_topic_subscription.s",
+    ];
+    for source in sources {
+        println!("cargo:rerun-if-changed={source}");
+    }
+    cc::Build::new().files(sources).compile("nyx_woof_v1");
 }

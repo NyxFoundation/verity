@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/NyxFoundation/p2p-asm",
-  "commit": "ed12e43adbf363527f47d100a64fac17103dcd08",
-  "pull_request": "https://github.com/NyxFoundation/p2p-asm/pull/15",
+  "commit": "70e867c56538fb5d4253ca5f666c04804a34a196",
+  "pull_request": "https://github.com/NyxFoundation/p2p-asm/pull/16",
   "target": "x86_64-unknown-linux-gnu",
   "artifacts": {
     "nyx_woof_v1_compute_proof_chunks.s": {
@@ -10,7 +10,11 @@
     },
     "nyx_woof.h": {
       "path": "include/nyx_woof.h",
-      "sha256": "80c7ff04611b7a583344cb76da4d403bacf5947c14e810ec844e9c9e4e643fad"
+      "sha256": "e026debd9793e0d4be5b55017134be1620025beded57b421e1fbf09408ea1b3a"
+    },
+    "nyx_woof_v1_decode_topic_subscription.s": {
+      "path": "asm/x86-64/generated/nyx_woof_v1_decode_topic_subscription.s",
+      "sha256": "4644b89b7f11f0b7e283ceed1f8e226339d5d1055b8faab1f0ea965461d5dd4b"
     }
   }
 }

@@ -8,6 +8,9 @@
 #define NYX_WOOF_PROOF_CHUNKS 64
 #define NYX_WOOF_MAX_PROOF_BYTES UINT64_C(1048576)
 #define NYX_WOOF_LAYOUT_BYTES UINT64_C(1024)
+#define NYX_WOOF_TOPIC_SCRATCH_BYTES UINT64_C(816)
+#define NYX_WOOF_TOPIC_SPAN_BYTES UINT64_C(16)
+#define NYX_WOOF_TOPIC_MAX_DEPTH UINT64_C(100)
 
 typedef struct { uint64_t x[NYX_WOOF_CONTEXT_WORDS]; } nyx_woof_context_v1;
 typedef struct { uint64_t offset; uint64_t length; } nyx_woof_span_v1;
@@ -17,7 +20,10 @@ enum nyx_woof_status_v1 {
     NYX_WOOF_LENGTH = 1,
     NYX_WOOF_VALUE = 2,
     NYX_WOOF_GEOMETRY = 4,
-    NYX_WOOF_CAPACITY = 5
+    NYX_WOOF_CAPACITY = 5,
+    NYX_WOOF_MALFORMED = 6,
+    NYX_WOOF_MISSING = 7,
+    NYX_WOOF_RESOURCE = 8
 };
 
 /* Linux x86-64 SysV only. See docs/woof-x64-contract.md for ownership.
@@ -32,6 +38,17 @@ enum nyx_woof_status_v1 {
 extern "C" {
 #endif
 uint64_t nyx_woof_v1_compute_proof_chunks(nyx_woof_context_v1 *context);
+
+/* See docs/topic-subscription-x64-contract.md for the complete contract.
+ * x[0] = 1; x[2..3] = scratch address/capacity; x[1,4..9,14..31] = 0.
+ * x[10..13] = input address, protobuf body length, output address/capacity.
+ * Scratch is 816 writable bytes aligned to 8, with unspecified final contents.
+ * Output is a 16-byte span aligned to 8, written only on success.
+ * Return = x[10] = status; x[11..12] = topic offset/length, else 0,0.
+ * Unknown fields are checked and skipped; the last top-level topic wins.
+ * Only x[10..12], scratch, and successful output may change.
+ */
+uint64_t nyx_woof_v1_decode_topic_subscription(nyx_woof_context_v1 *context);
 #ifdef __cplusplus
 }
 #endif

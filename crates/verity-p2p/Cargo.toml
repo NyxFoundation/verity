@@ -39,6 +39,7 @@ sha2.workspace = true
 snap.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+verity-consensus-sys.workspace = true
 verity-types.workspace = true
 
 [dev-dependencies]

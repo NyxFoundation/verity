@@ -2,6 +2,9 @@
 
 #[allow(unsafe_code)]
 mod ffi;
+mod subscription;
+
+pub use subscription::{TopicSubscriptionError, decode_topic_subscription};
 
 pub const PROOF_CHUNKS: usize = 64;
 pub const MAX_PROOF_BYTES: usize = 1 << 20;
