@@ -201,8 +201,8 @@ it is on, moves there (`BeaconHandle::rejoin`): the channels of the old digest a
 and the new ones joined, `MetaData`'s number goes up, the record's `eth2`, `nfd`,
 `attnets` are signed again and `syncnets` removed where the fork has no sync committee,
 and `Status` and discovery go by the new digest. A node no longer has to be restarted
-across a fork. The specification's two epochs of both forks' channels are not kept: the
-move is at the fork's first slot.
+across a fork. Gossip moves at the fork's first slot: the specification's two epochs of both
+forks' channels are not kept there. They are kept for the aggregates on Waggle (decision 8).
 
 A follower joins `compute_subscribed_subnets` — two of 64 by its record's identifier,
 one of sixteen from this fork on, moving every 256 epochs. A validating node joins all
@@ -257,6 +257,15 @@ joins it nor publishes on it — and is on the Waggle topic of the same name
   time in each, and the gap would fall on the next one. `libp2p-stream` takes any
   connection to the peer for the next stream, so while a dead one is left it may take
   several tries of ten seconds each.
+- **Around a change of digest the node is on both topics**, as Altair's "Transitioning the
+  gossip" asks and EIP-8529 takes over: on the next one's an epoch ahead, and on the former
+  one's for two epochs after. An aggregate goes on the topic of its own slot's digest, and a
+  message that comes on another topic is ignored. **Only the subscription to the topic of the
+  digest in force is made again when it ends or is quiet.** Another is made once, and again
+  when its digest comes into force: nothing comes on it before, and a peer may keep one
+  subscription only, as Silver does (below). Two that were both made again would end each
+  other without an end. With fifty peers the second topic doubles the streams for those
+  three epochs or so, and takes about 1 MB for the 51 nodes of that test together.
 - **One task tracks and decides** (`verity_node::beacon::woof`). Per aggregate: the
   header, the chunks held, and per peer what it holds, what it was sent and what it was
   told. Its own aggregate is pushed, each chunk to two subscribed peers spread over all
@@ -438,14 +447,28 @@ Verity follower without keys or engine, peered with both.
   Silver's alone, after a median of 821 ms, where before the change it was all of them
   after 28 ms. Votes came over gossip, so blocks and finality did not suffer.
 
-  A peer is now subscribed to the topic its stream names and to no other. After a move the
-  streams to the old topic are left open and unused: closing them is the peers' to do, and
-  Silver would open them again. Chunks are asked of subscribed peers alone.
+  A peer is now subscribed to the topic its stream names and to no other. Once the node has
+  left the old topic, the streams to it are left open and unused: closing them is the peers'
+  to do, and Silver would open them again. Chunks are asked of subscribed peers alone.
   With that, on the same setup, Verity completed one in all 73 such slots after the change,
   after a median of 65 ms, and lost none in the slots around it. Neither Silver node had a
   message of Verity's to drop, and no stream was opened in turns. When one Silver node was
   restarted it took Verity's aggregates again, 83 of them in the 90 slots left. The other,
   once it was connected anew, asked for the old topic about every 32 s and was refused.
+- **Silver keeps one Waggle subscription for a peer** (2027-01-01, a bare libp2p peer again).
+  It takes one to the next topic before the change and one to the old topic after it, but
+  ends the stream it had as soon as another comes, in either order. Everything it sends then
+  goes on the one that is left, whatever the slot.
+- **On both topics around the change** (2027-01-01, the same setup, the digest changing at
+  slot 64). Both Verity nodes joined the next topic at slot 32 and left the former one at
+  slot 128. Silver ended the subscription to the topic in force when the next one came, and
+  the node made it again within a second; at the change it moved to the new one. No other
+  stream was opened over this, and neither Silver node had a message of Verity's to drop.
+- **Gossip still moves all at once, and what comes meanwhile is lost.** In that run Silver
+  published the payload of slot 64 on gossip 0.2 s after the slot had begun, before the
+  validating node was on the new topics. Its own block on top of 64 left the payload out,
+  Silver's did not, and the node could not follow Silver's until its next sync from the
+  finalized block, at slot 75.
 - **For six and a half hours on a network set up the same way** (2027-01-01, before that
   fix, slots 6 to 1,947, both changes in it). No connection was lost, and every epoch was
   finalized in turn. 618 of 624 blocks Verity proposed were canonical: all 543 from epoch 7

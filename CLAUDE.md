@@ -377,8 +377,15 @@ The fork after Heze, on top of the Heze node and in the same modules. The design
   - **Silver stays on the Waggle topic of the digest it started with** (#112). After a
     change of fork digest it takes no aggregate from anybody until it is restarted. Verity
     cannot cure that: when its stream is closed, Silver opens another for the old topic. So
-    a stream a peer opened counts for the topic it names alone. After a move nothing is
-    written on it, it is left open, and the peer is asked for no chunk.
+    a stream a peer opened counts for the topic it names alone. Once the node has left that
+    topic nothing is written on it, it is left open, and the peer is asked for no chunk.
+  - **Around a change of fork digest the node is on both Waggle topics** (gossip moves at
+    the change, all at once): the next one's from an epoch ahead, the former one's for two
+    epochs after. An aggregate goes on the topic of its slot's digest, and one that comes on
+    another is ignored. **Insist on the topic of the digest in force alone**: the others are
+    subscribed to once, and their silence means nothing. Silver keeps one subscription for a
+    peer and ends it when another comes, whatever the digests. With two that are both made
+    again when they end, they end each other without an end.
   - Seen on the devnet, both ways: Verity verifies Silver's aggregates, and Silver logs
     Verity's whole (`aggregate from segments … received=64`). To check again:
     `RUST_LOG=info,verity_node::beacon::woof=debug` prints `aggregate pushed` and
