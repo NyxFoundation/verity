@@ -18,8 +18,12 @@ Run `python3 scripts/woof-perf/prepare.py /tmp/new-experiment`, then
 `python3 scripts/woof-perf/analyze.py /tmp/new-evidence`.
 Use a new directory for each preparation. CPU affinity is pinned to the first
 available CPU; model, compiler, kernel, affinity and load are recorded. Builds
-finish before timing starts. The two network binaries are copied after their
-builds so a shared Cargo target directory cannot overwrite the earlier binary.
+finish before timing starts. Rust and assembly use separate Cargo output trees,
+`<experiment>/target/rust` and `<experiment>/target/asm`, including the assembly
+microbenchmark. This prevents source variants with identical dependencies from
+reusing one another's compiled crates. The two network binaries are also copied
+into the evidence directory after building; copying alone does not prevent stale
+build reuse. Keep using a fresh experiment directory for each comparison.
 
 Microbenchmarks assert equal results on canonical jointly valid inputs first.
 They report 25 alternating paired blocks, after calibration/warmup. Original
@@ -60,17 +64,41 @@ The original 1.02 threshold and bootstrap procedure are unchanged; additional
 blocks address the wider process-to-process spread on those runners.
 A failed threshold is a failed result, including noisy or inconclusive runs.
 
-After this workflow exists on the default branch, use the Actions UI or
-`gh workflow run woof-performance.yml --ref <branch>` to start a comparison.
-Until then, an isolated benchmark branch can register a temporary push trigger;
-its measurement code and production commit must be recorded with the evidence.
+Start a comparison with
+`gh workflow run woof-performance.yml --repo NyxFoundation/verity --ref <branch>`.
+Direct dispatch succeeded for this feature branch before the file was on develop;
+the earlier claim that a default-branch merge was required was incorrect.
 
-The pre-review `cd6b4e5` run is historical, not the final checked-slice revision.
-Its standalone chunk ratios were 1.67-1.80x for empty input, 1.94-2.13x for
-65 bytes, and 1.67-1.89x for 1 MiB. Topic encoding was 1.30-1.67x for empty
-input and 1.08-1.35x for 28,204 bytes. These cases remain in the archived raw
-data; larger payload performance does not imply every condition is faster.
-The review revision restores checked addition and checked slice indexing.
-All subsequent CPU-search attempts must be retained, including failures and
-runners other than EPYC 9V74, with at most ten workflow attempts before reporting
-that the requested CPU was not obtained.
+## Reviewed checked-slice results
+
+[Run 52918113148](https://github.com/NyxFoundation/verity/actions/runs/52918113148)
+measured `08fcad499f7c6bc71042b263e54ec03030e7137c` directly, with checked chunk
+addition and indexing restored. The first attempt obtained two EPYC 9V74 runners,
+so no additional attempt was made. All four runners passed the 1.02 gate:
+
+| CPU / runner | Empty upper95 | 65-byte upper95 | 1-MiB upper95 |
+|---|---:|---:|---:|
+| Xeon 8573C / ubuntu-22.04-1 | 0.999207 | 0.996929 | 1.002435 |
+| EPYC 9V74 / ubuntu-22.04-2 | 1.007146 | 1.006073 | 1.012888 |
+| Xeon 6975P-C / ubuntu-24.04-1 | 0.998878 | 0.996993 | 1.003248 |
+| EPYC 9V74 / ubuntu-24.04-2 | 0.997286 | 0.997242 | 1.002057 |
+
+The first 9V74 runner's 1-MiB median ratio is 1.00549 (95% interval
+1.00100–1.01289): the gate passes, but this does not mean assembly is always faster.
+Slower standalone conditions for this same checked-slice revision are:
+
+| Condition | Assembly/Rust ratio across four runners |
+|---|---:|
+| Chunk API, empty | 2.44–2.62 |
+| Chunk API, 65 bytes | 2.58–2.93 |
+| Chunk API, 1 MiB | 2.44–2.63 |
+| Topic encode, empty | 1.31–1.43 |
+| Topic encode, 28,204 bytes | 1.05–1.38 |
+| ObjectPieces encode, 16 KiB, Intel only | 1.15–1.32 |
+
+The previous `cd6b4e5` results are historical and must not stand in for this
+checked-slice revision. Review verified the CI build records: changed crates were
+built separately, so the shared-target defect did not invalidate run 52918113148.
+The later output-directory isolation change above hardens future comparisons;
+it is not a new performance measurement. All attempts, raw data and failures are
+retained in the linked runs, including runners other than the requested CPU.
