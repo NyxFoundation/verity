@@ -40,5 +40,9 @@ serde_norway.workspace = true
 snap.workspace = true
 verity-crypto.workspace = true
 
+# `beacon::testing`, for the tests of the crates above.
+[features]
+test-utils = []
+
 [lints]
 workspace = true

@@ -54,6 +54,7 @@
 //!   That is exact and fits a devnet; a mainnet-sized registry needs tree caching and
 //!   structural sharing, which arrive with the storage port.
 
+mod advanced;
 pub mod aggregation;
 pub mod block;
 pub mod block_hash;
@@ -65,6 +66,8 @@ pub mod gossip;
 pub mod helpers;
 pub mod pq_registration;
 pub mod preregistration;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing;
 pub mod validator;
 pub mod vrf;
 pub mod woof;
@@ -245,9 +248,18 @@ pub fn state_transition(
     state: &mut BeaconState,
     signed_block: &SignedBeaconBlock,
 ) -> Result<(), Invalid> {
-    let block = &signed_block.message;
-    process_slots(config, bls, state, block.slot)?;
+    process_slots(config, bls, state, signed_block.message.slot)?;
+    apply_block(config, bls, state, signed_block)
+}
 
+/// [`state_transition`] from a state that is at the block's slot already.
+fn apply_block(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    state: &mut BeaconState,
+    signed_block: &SignedBeaconBlock,
+) -> Result<(), Invalid> {
+    let block = &signed_block.message;
     let proposer = helpers::validator(state, block.proposer_index.0)?;
     let domain = helpers::domain(
         state,
@@ -451,7 +463,7 @@ pub fn upgrade_to_pq(config: &ChainConfig, state: &mut BeaconState) -> Result<()
 mod tests {
     use verity_types::beacon::{BuilderPendingWithdrawal, PendingDeposit, ValidatorPqRegistration};
 
-    use super::fork_choice::tests::state;
+    use super::testing::state;
     use super::*;
 
     fn registration(validator: u64, target: u64, pq_data: [u8; 80]) -> ValidatorPqRegistration {

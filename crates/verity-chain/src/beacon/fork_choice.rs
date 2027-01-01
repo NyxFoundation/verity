@@ -37,6 +37,7 @@
 //! port.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use verity_types::beacon::{
     Attestation, AttestationData, AttesterSlashing, BeaconState, Checkpoint,
@@ -45,13 +46,14 @@ use verity_types::beacon::{
 };
 use verity_types::{Bytes32, Slot, ZERO_HASH};
 
+use super::advanced::Advanced;
 use super::block::{
     attesting_indices, is_valid_indexed_attestation, payload_attesting_indices,
     verify_execution_payload_envelope,
 };
 use super::epoch::process_justification_and_finalization;
 use super::helpers::{self, Committees, PTC_SIZE, SLOTS_PER_EPOCH, at};
-use super::{Bls, ChainConfig, Invalid, ensure, process_slots, state_transition, xmss};
+use super::{Bls, ChainConfig, Invalid, apply_block, ensure, process_slots, xmss};
 
 /// `on_block`: the parent is not in the store. A node that sees this fetches the gap.
 pub const UNKNOWN_PARENT: Invalid = Invalid("the block's parent is unknown");
@@ -227,6 +229,8 @@ pub struct Store {
     /// `store.checkpoint_states`, for the targets no block's own state can speak for: a
     /// target more than an epoch past the block it names ([`Store::target_state`]).
     checkpoint_states: HashMap<Checkpoint, BeaconState>,
+    /// The states of the slots around the current one ([`Store::advanced`]).
+    advanced: Advanced,
 }
 
 impl Store {
@@ -270,6 +274,7 @@ impl Store {
             latest_messages: HashMap::new(),
             queued_messages: Vec::new(),
             checkpoint_states: HashMap::new(),
+            advanced: Advanced::default(),
         }
     }
 
@@ -516,6 +521,7 @@ impl Store {
         }
         let new_epoch = helpers::epoch_at(slot) > helpers::epoch_at(self.current_slot);
         self.current_slot = slot;
+        self.advanced.prune(slot);
         self.proposer_boost_root = ZERO_HASH;
         if new_epoch {
             self.update_checkpoints(self.unrealized_justified, self.unrealized_finalized);
@@ -640,8 +646,13 @@ impl Store {
             "the block does not descend from the finalized checkpoint"
         );
 
-        let mut state = parent.state.clone();
-        state_transition(config, bls, &mut state, signed_block)?;
+        // Read and not kept: a peer may send blocks for any slot, on any block held.
+        let (parent_root, slot) = (block.parent_root, block.slot);
+        let ready = self
+            .advanced
+            .reach(config, bls, parent_root, &parent.state, slot)?;
+        let mut state = Arc::unwrap_or_clone(ready);
+        apply_block(config, bls, &mut state, signed_block)?;
 
         // `compute_pulled_up_tip`, on a copy: what this block's chain will justify and
         // finalize at the next epoch boundary.
@@ -1023,6 +1034,46 @@ impl Store {
             self.checkpoint_states.insert(target, state);
         }
         Ok(&self.checkpoint_states[&target])
+    }
+
+    /// `process_slots` of the state that `root`'s block leaves, up to `slot`. Kept until
+    /// `slot` is over, for whoever asks next: a caller must not let a peer choose the two
+    /// freely.
+    ///
+    /// # Errors
+    ///
+    /// [`Invalid`] when the block is not held, or is not before `slot`.
+    pub fn advanced(
+        &mut self,
+        config: &ChainConfig,
+        bls: &impl Bls,
+        root: Bytes32,
+        slot: Slot,
+    ) -> Result<Arc<BeaconState>, Invalid> {
+        let block = self.blocks.get(&root).ok_or(UNKNOWN_BLOCK)?;
+        let state = self.advanced.reach(config, bls, root, &block.state, slot)?;
+        if slot >= self.current_slot {
+            self.advanced.keep(root, Arc::clone(&state));
+        }
+        Ok(state)
+    }
+
+    /// Where [`Store::advanced`] would start from, for a caller that advances the state
+    /// elsewhere and hands it in with [`Store::keep_advanced`]. `None` when there is
+    /// nothing to do: it is kept already, or the block is not held or not before `slot`.
+    #[must_use]
+    pub fn to_advance(&self, root: Bytes32, slot: Slot) -> Option<&BeaconState> {
+        let block = self.blocks.get(&root)?;
+        let needed = block.state.slot < slot && !self.advanced.holds(root, slot);
+        needed.then(|| self.advanced.nearest(root, &block.state, slot))
+    }
+
+    /// Takes the state that `root`'s block leaves, advanced by `process_slots`.
+    pub fn keep_advanced(&mut self, root: Bytes32, state: BeaconState) {
+        if self.blocks.contains_key(&root) {
+            self.advanced.keep(root, Arc::new(state));
+            self.advanced.prune(self.current_slot);
+        }
     }
 
     /// `on_attestation` for an attestation from the wire. Returns its attesters. The vote
@@ -1559,104 +1610,12 @@ impl Store {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use libssz_types::{ProgressiveList, SszBitvector, SszList};
+    use libssz_types::{ProgressiveList, SszBitvector};
     use verity_types::ValidatorIndex;
-    use verity_types::beacon::{
-        BeaconBlockHeader, Eth1Data, ExecutionPayloadBid, Fork, SyncCommittee, Validator,
-    };
+    use verity_types::beacon::Eth1Data;
 
+    use super::super::testing::state;
     use super::*;
-
-    fn vector<T: Clone, V: TryFrom<Vec<T>>>(value: T, length: usize) -> V {
-        V::try_from(vec![value; length])
-            .ok()
-            .expect("the length is the type's")
-    }
-
-    /// A state with `validators` active validators of 32 ETH and nothing else.
-    pub(crate) fn state(validators: usize) -> BeaconState {
-        let committee = || SyncCommittee {
-            pubkeys: vector([0u8; 48], 512),
-            aggregate_pubkey: [0u8; 48],
-        };
-        let validator = Validator {
-            pubkey: [0u8; 48],
-            withdrawal_credentials: [0u8; 32],
-            effective_balance: 32_000_000_000,
-            slashed: false,
-            activation_eligibility_epoch: 0,
-            activation_epoch: 0,
-            exit_epoch: u64::MAX,
-            withdrawable_epoch: u64::MAX,
-            vrf_root: [0u8; 40],
-        };
-        BeaconState {
-            validator_pq_registrations: None,
-            builder_pq_registrations: None,
-            genesis_time: 0,
-            genesis_validators_root: [0u8; 32],
-            slot: Slot(0),
-            fork: Fork::default(),
-            latest_block_header: BeaconBlockHeader::default(),
-            block_roots: vector([0u8; 32], 8192),
-            state_roots: vector([0u8; 32], 8192),
-            historical_roots: SszList::new(),
-            eth1_data: Eth1Data::default(),
-            eth1_data_votes: SszList::new(),
-            eth1_deposit_index: 0,
-            validators: ProgressiveList::from(vec![validator; validators]),
-            balances: ProgressiveList::from(vec![32_000_000_000; validators]),
-            randao_mixes: vector([0u8; 32], 65_536),
-            slashings: vector(0u64, 8192),
-            previous_epoch_participation: ProgressiveList::from(vec![0u8; validators]),
-            current_epoch_participation: ProgressiveList::from(vec![0u8; validators]),
-            justification_bits: SszBitvector::new(),
-            previous_justified_checkpoint: Checkpoint::default(),
-            current_justified_checkpoint: Checkpoint::default(),
-            finalized_checkpoint: Checkpoint::default(),
-            inactivity_scores: ProgressiveList::from(vec![0u64; validators]),
-            current_sync_committee: committee(),
-            next_sync_committee: committee(),
-            latest_block_hash: [0u8; 32],
-            next_withdrawal_index: 0,
-            next_withdrawal_validator_index: ValidatorIndex(0),
-            historical_summaries: SszList::new(),
-            deposit_requests_start_index: 0,
-            deposit_balance_to_consume: 0,
-            exit_balance_to_consume: 0,
-            earliest_exit_epoch: 0,
-            consolidation_balance_to_consume: 0,
-            earliest_consolidation_epoch: 0,
-            pending_deposits: ProgressiveList::new(),
-            pending_partial_withdrawals: ProgressiveList::new(),
-            pending_consolidations: ProgressiveList::new(),
-            proposer_lookahead: vector(ValidatorIndex(0), 64),
-            builders: ProgressiveList::new(),
-            next_withdrawal_builder_index: 0,
-            execution_payload_availability: SszBitvector::new(),
-            builder_pending_payments: vector(Default::default(), 64),
-            builder_pending_withdrawals: ProgressiveList::new(),
-            latest_execution_payload_bid: ExecutionPayloadBid {
-                parent_block_hash: [0u8; 32],
-                parent_block_root: [0u8; 32],
-                block_hash: [0xe0; 32],
-                prev_randao: [0u8; 32],
-                fee_recipient: [0u8; 20],
-                gas_limit: 0,
-                builder_index: 0,
-                slot: Slot(0),
-                value: 0,
-                execution_payment: 0,
-                blob_kzg_commitments: Default::default(),
-                execution_requests_root: [0u8; 32],
-            },
-            payload_expected_withdrawals: Default::default(),
-            ptc_window: vector(vector(ValidatorIndex(0), 512), 96),
-            validator_preregistrations: None,
-            builder_preregistrations: None,
-            aggregation_committee_window: None,
-        }
-    }
 
     /// A store anchored at slot 0 with three validators, and the anchor's root.
     fn store() -> (Store, Bytes32) {
@@ -1669,6 +1628,7 @@ pub(crate) mod tests {
     /// payload hash is its root, and its payload is verified when `payload` says so.
     fn add(store: &mut Store, root: u8, slot: u64, parent: Bytes32, on_full: bool, payload: bool) {
         let parent_hash = store.blocks[&parent].block_hash;
+        let unrealized_justified = store.blocks[&parent].unrealized_justified;
         let state = store.blocks[&parent].state.clone();
         store.blocks.insert(
             [root; 32],
@@ -1689,7 +1649,7 @@ pub(crate) mod tests {
                     Payload::Unseen
                 },
                 timeliness: [false, false],
-                unrealized_justified: Checkpoint::default(),
+                unrealized_justified,
                 ptc_votes: vec![None; at(PTC_SIZE)],
             },
         );

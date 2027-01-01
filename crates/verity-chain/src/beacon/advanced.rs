@@ -1,0 +1,213 @@
+//! States carried through the empty slots behind a block, kept to be read again.
+//!
+//! A block's proposal, its import and the bids for its slot all start from the same state:
+//! the parent's, at the block's slot. Reaching it hashes the state once a slot, and crosses
+//! an epoch at the first slot of one, which takes a second at 45,000 validators. What a
+//! block leaves and how many empty slots follow decide the state, so it is kept by the two.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use verity_types::beacon::BeaconState;
+use verity_types::{Bytes32, Slot};
+
+use super::{Bls, ChainConfig, Invalid, process_slots};
+
+/// The states kept, by block and slot.
+#[derive(Debug, Default)]
+pub struct Advanced(HashMap<(Bytes32, Slot), Arc<BeaconState>>);
+
+impl Advanced {
+    /// `process_slots` of `block`, the state that `root`'s block leaves, up to `slot` —
+    /// from the state kept nearest to it.
+    ///
+    /// # Errors
+    ///
+    /// What [`process_slots`] refuses.
+    pub fn reach(
+        &self,
+        config: &ChainConfig,
+        bls: &impl Bls,
+        root: Bytes32,
+        block: &BeaconState,
+        slot: Slot,
+    ) -> Result<Arc<BeaconState>, Invalid> {
+        if let Some(state) = self.0.get(&(root, slot)) {
+            return Ok(Arc::clone(state));
+        }
+        let mut state = self.nearest(root, block, slot).clone();
+        process_slots(config, bls, &mut state, slot)?;
+        Ok(Arc::new(state))
+    }
+
+    /// Of `block` and the states kept behind it, the last that is not past `slot`.
+    pub fn nearest<'a>(
+        &'a self,
+        root: Bytes32,
+        block: &'a BeaconState,
+        slot: Slot,
+    ) -> &'a BeaconState {
+        self.0
+            .iter()
+            .filter(|((of, at), _)| *of == root && *at <= slot)
+            .max_by_key(|((_, at), _)| *at)
+            .map_or(block, |(_, state)| state)
+    }
+
+    /// Whether the state of `root`'s block is kept at `slot`.
+    pub fn holds(&self, root: Bytes32, slot: Slot) -> bool {
+        self.0.contains_key(&(root, slot))
+    }
+
+    /// Keeps `state`, which follows `root`'s block.
+    pub fn keep(&mut self, root: Bytes32, state: Arc<BeaconState>) {
+        self.0.insert((root, state.slot), state);
+    }
+
+    /// Lets go of the states from before the slot ahead of `current`: that one is what
+    /// `current`'s is reached from when it stays empty.
+    pub fn prune(&mut self, current: Slot) {
+        self.0.retain(|(_, slot), _| slot.0 + 1 >= current.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cell::Cell;
+
+    use verity_types::beacon::SignedBeaconBlock;
+
+    use super::super::fork_choice::tests::add_with;
+    use super::super::helpers::{self, SLOTS_PER_EPOCH};
+    use super::super::testing::state;
+    use super::super::validator::Pool;
+    use super::super::validator::tests::produced;
+    use super::super::{Store, process_slots};
+    use super::*;
+
+    /// The slot of the head, which begins an epoch.
+    const HEAD_SLOT: u64 = FIRST - SLOTS_PER_EPOCH;
+    /// The first slot of the next one, and of a sync-committee period: reaching it asks for
+    /// an aggregate of public keys, and nothing else here does.
+    const FIRST: u64 = 256 * SLOTS_PER_EPOCH;
+
+    /// Every signature is valid.
+    #[derive(Default)]
+    struct Crossings(Cell<usize>);
+
+    impl Bls for Crossings {
+        fn verify(&self, _: &[u8; 48], _: &[u8; 32], _: &[u8; 96]) -> bool {
+            true
+        }
+        fn fast_aggregate_verify(&self, _: &[[u8; 48]], _: &[u8; 32], _: &[u8; 96]) -> bool {
+            true
+        }
+        fn aggregate_pubkeys(&self, _: &[[u8; 48]]) -> Option<[u8; 48]> {
+            self.0.set(self.0.get() + 1);
+            Some([0; 48])
+        }
+        fn aggregate_signatures(&self, _: &[[u8; 96]]) -> Option<[u8; 96]> {
+            None
+        }
+    }
+
+    /// A store whose head is at [`HEAD_SLOT`], and the head's root.
+    fn store() -> (Store, Bytes32) {
+        let mut anchor = state(64);
+        anchor.slot = Slot(HEAD_SLOT);
+        anchor.latest_block_header.slot = anchor.slot;
+        let store = Store::new(anchor);
+        let head = store.head().root;
+        (store, head)
+    }
+
+    /// The state of `root`'s block at `slot`, reached at once.
+    fn straight(store: &Store, root: Bytes32, slot: u64) -> Bytes32 {
+        let mut state = store.state(&root).expect("held").clone();
+        let config = ChainConfig::default();
+        process_slots(&config, &Crossings::default(), &mut state, Slot(slot)).expect("empty slots");
+        helpers::root(&state)
+    }
+
+    #[test]
+    fn should_cross_an_epoch_once_for_a_proposal_and_its_own_import() {
+        let (mut store, _) = store();
+        let crossings = Crossings::default();
+        store.on_tick(Slot(FIRST));
+        let block = produced(&crossings, &mut store, &Pool::default(), FIRST);
+        let signed = SignedBeaconBlock {
+            message: block,
+            signature: [0; 96],
+            xmss_signature: None,
+        };
+        // The import compares the block's state root with the one it reaches.
+        let root = store.on_block(&ChainConfig::default(), &crossings, &signed, 0);
+        assert_eq!(crossings.0.get(), 1);
+
+        // What the import builds on is as it was: the same block is valid elsewhere.
+        let mut other = self::store().0;
+        other.on_tick(Slot(FIRST));
+        let elsewhere = other.on_block(&ChainConfig::default(), &crossings, &signed, 0);
+        assert!(root.is_ok(), "{root:?}");
+        assert_eq!(root, elsewhere);
+    }
+
+    #[test]
+    fn should_reach_the_same_state_from_one_kept_on_the_way() {
+        let (mut store, head) = store();
+        let config = ChainConfig::default();
+        let crossings = Crossings::default();
+        for slot in [FIRST, FIRST + 1, FIRST + 4] {
+            let state = store
+                .advanced(&config, &crossings, head, Slot(slot))
+                .expect("empty slots");
+            assert_eq!(state.slot, Slot(slot));
+            assert_eq!(helpers::root(&*state), straight(&store, head, slot));
+        }
+        assert_eq!(crossings.0.get(), 1);
+    }
+
+    #[test]
+    fn should_keep_the_states_of_two_branches_apart() {
+        let (mut store, head) = store();
+        let config = ChainConfig::default();
+        let other = [2; 32];
+        add_with(&mut store, 2, HEAD_SLOT, head, |state| {
+            state.genesis_time = 7
+        });
+        let slot = Slot(FIRST);
+        for root in [head, other] {
+            let state = store.advanced(&config, &Crossings::default(), root, slot);
+            let state = state.expect("empty slots");
+            assert_eq!(helpers::root(&*state), straight(&store, root, slot.0));
+        }
+    }
+
+    #[test]
+    fn should_keep_a_state_until_the_slot_after_its_own_is_over() {
+        let (mut store, head) = store();
+        let config = ChainConfig::default();
+        let slot = Slot(FIRST);
+        store
+            .advanced(&config, &Crossings::default(), head, slot)
+            .expect("empty slots");
+        assert!(store.to_advance(head, slot).is_none());
+        // The slot stayed empty, and the next one's state is reached from there.
+        store.on_tick(Slot(slot.0 + 1));
+        let from = store.to_advance(head, Slot(slot.0 + 1));
+        assert_eq!(from.expect("to be reached").slot, slot);
+        store.on_tick(Slot(slot.0 + 2));
+        let from = store.to_advance(head, Slot(slot.0 + 2));
+        assert_eq!(from.expect("to be reached").slot, Slot(HEAD_SLOT));
+    }
+
+    #[test]
+    fn should_refuse_a_slot_that_is_not_past_the_block() {
+        let (mut store, head) = store();
+        let config = ChainConfig::default();
+        let refused = store.advanced(&config, &Crossings::default(), head, Slot(HEAD_SLOT));
+        assert!(refused.is_err());
+        let unknown = store.advanced(&config, &Crossings::default(), [9; 32], Slot(FIRST));
+        assert!(unknown.is_err());
+    }
+}

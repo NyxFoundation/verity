@@ -147,6 +147,11 @@ extending this. Facts that break interop silently when wrong:
   clock, head not optimistic. The sync lock is held until the node is level with the
   peer's *current* head (it re-asks `Status`); releasing it earlier makes a restarting node
   propose on a half-synced head (seen twice on the devnet: the block is orphaned).
+- **The head's state at the next slot is reached ahead, on a thread of its own**
+  (`verity_node::beacon::chain::ahead`, `Store::advanced`, `docs/design/gloas-interop.md`
+  decision 23). Take a state from `Store::advanced` and do not call `process_slots` again:
+  across an epoch it takes 1 s at 45,000 validators. Never let a peer choose both the block
+  and the slot of it, and check a bid's signature first.
 - **Slashing protection is a file, and it is load-bearing**: `<keys>.protection` by
   default, one line per validator (`index block_slot source_epoch target_epoch`), synced
   before each signature. A validator it has never seen signs nothing for the slot and
