@@ -92,7 +92,7 @@ rust-libp2p, RocksDB, snap) are never the subject of a harness. Facts that are e
   establishing `current > seen`; `attestation_retention_is_total_at_the_slot_boundary` proves the
   boundary behavior.
 
-## Gloas interop (2026-12-20, branch `gloas`)
+## Gloas interop (2026-12-20, branch `beacon`)
 
 Moving Verity onto the beacon chain's Gloas fork in stages, **additive** to the lean client
 (which is untouched and still passes). Stage 1 is wire-level interop with Lighthouse;
@@ -255,7 +255,7 @@ extending this. Facts that break interop silently when wrong:
   blocks are canonical and its attestations included (steps in the design record). A
   state-root mismatch stops the sync loudly.
 
-## Heze (2026-12-22, branch `heze`)
+## Heze (2026-12-22, branch `beacon`)
 
 The fork after Gloas, on top of the Gloas node and in the same modules. The design record
 is `docs/design/heze.md`. Facts that are easy to get wrong:
@@ -396,6 +396,7 @@ Per global rules, every `.md` under `docs/` requires YAML frontmatter (`title`, 
 
 - `develop` — DEV. Default branch. Feature PRs land here.
 - `main` — PRD. Receives `develop` via release; docs.verityclient.com deploys from here only.
+- `beacon` — the beacon-chain node (Gloas and Heze), ahead of `develop`. It replaced the `gloas` and `heze` branches on 2027-01-01.
 
 ## CI / deployment
 
