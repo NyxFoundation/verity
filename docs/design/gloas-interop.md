@@ -125,9 +125,11 @@ the gossip it validated, and finds its peers by discovery.*
    batches of blocks, then envelopes, each block imported before its envelope. A gossip
    block that does not link — unknown parent, or built on a parent payload not yet seen —
    triggers the same sync from the peer that forwarded it, then one retry. A peer whose
-   chain does not link to the head is synced once more from the finalized block. An
-   envelope that overtakes its block on gossip is held (a handful at most) and applied
-   when the block arrives.
+   chain does not link to what the node holds is synced once more from the finalized
+   block: one on another fork, and one that went on with a payload this node missed and
+   then left out of its own next block. That payload is below the head, so the range from
+   the head does not bring it. An envelope that overtakes its block on gossip is held (a
+   handful at most) and applied when the block arrives.
 10. **Fork choice is the specification's, less proposer re-orgs.** Stage 2 had only the
     part needed to follow. A validator's votes and proposals depend on the rest, so stage 3
     added it: store time (`on_tick`, at slot granularity), block timeliness and the

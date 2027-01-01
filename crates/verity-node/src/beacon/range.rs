@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use libssz::SszDecode;
 use verity_chain::beacon::Invalid;
-use verity_chain::beacon::fork_choice::UNKNOWN_PARENT;
+use verity_chain::beacon::fork_choice::{PARENT_PAYLOAD_UNVERIFIED, UNKNOWN_PARENT};
 use verity_chain::beacon::gossip::SEEN;
 use verity_p2p::beacon::{
     BeaconHandle, BlocksByRangeRequest, Chunk, ColumnsByRangeRequest, ColumnsByRootIdentifier,
@@ -110,9 +110,10 @@ pub struct SyncReport {
 
 /// Fetches `[head slot, to_slot]` from `peer` and imports it.
 ///
-/// When the peer's chain does not link to this node's head — the two are on different
-/// forks — the sync restarts once from the finalized block, which every chain this node can
-/// follow descends from.
+/// When the peer's chain does not link to this node's head, the sync restarts once from the
+/// finalized block, which every chain this node can follow descends from. Either the two are
+/// on different forks, or the peer's goes on with a payload this node missed: one below the
+/// head, when a block on top of it left the payload out, is in no range that starts there.
 ///
 /// # Errors
 ///
@@ -187,7 +188,10 @@ pub async fn sync(
             let slot = block.message.slot;
             let root = match chain.import_block(block).await {
                 Ok(root) => root,
-                Err(reason) if reason == UNKNOWN_PARENT && !restarted => {
+                Err(reason)
+                    if (reason == UNKNOWN_PARENT || reason == PARENT_PAYLOAD_UNVERIFIED)
+                        && !restarted =>
+                {
                     unlinked = true;
                     break;
                 }
@@ -216,7 +220,7 @@ pub async fn sync(
         if unlinked {
             restarted = true;
             start = chain.view().finalized_slot.0;
-            tracing::info!(%peer, start, "the peer's chain does not link to the head; restarting from the finalized block");
+            tracing::info!(%peer, start, "the peer's chain does not link to what is held; restarting from the finalized block");
             continue;
         }
         tracing::debug!(%peer, start, count, "synced a range");
@@ -311,6 +315,12 @@ fn decode_chunk<T: SszDecode>(
 
 #[cfg(test)]
 mod tests {
+    use libssz::SszEncode;
+    use verity_chain::beacon::helpers;
+    use verity_p2p::beacon::{BeaconConfig, BeaconEvent, BeaconEvents};
+    use verity_p2p::{Multiaddr, identity::Keypair};
+
+    use super::super::chain::scripted::{self, Taken, block, envelope};
     use super::*;
 
     const DIGEST: ForkDigest = [0x25, 0x4f, 0xa0, 0xbf];
@@ -344,6 +354,120 @@ mod tests {
             Err(SyncError::Undecodable {
                 what: "block",
                 bytes: 3
+            })
+        );
+    }
+    async fn network() -> (BeaconHandle, BeaconEvents, Multiaddr) {
+        let listen = vec!["/ip4/127.0.0.1/tcp/0".parse().expect("multiaddr")];
+        let config = BeaconConfig::new(Keypair::generate_secp256k1(), listen, DIGEST);
+        let (handle, mut events, _) = verity_p2p::beacon::spawn(config).await.expect("a node");
+        loop {
+            if let Some(BeaconEvent::NewListenAddr(address)) = events.recv().await {
+                return (handle, events, address);
+            }
+        }
+    }
+
+    /// Serves `held` by range and nothing by root.
+    async fn serve(
+        handle: BeaconHandle,
+        mut events: BeaconEvents,
+        held: Vec<(SignedBeaconBlock, SignedExecutionPayloadEnvelope)>,
+    ) {
+        while let Some(event) = events.recv().await {
+            let BeaconEvent::DataRequest {
+                request, channel, ..
+            } = event
+            else {
+                continue;
+            };
+            let within = |start: Slot, count: u64| {
+                held.iter().filter(move |(block, _)| {
+                    (start.0..start.0 + count).contains(&block.message.slot.0)
+                })
+            };
+            let payloads: Vec<Vec<u8>> = match request {
+                Request::BlocksByRange(by) => within(by.start_slot, by.count)
+                    .map(|(block, _)| block.to_ssz())
+                    .collect(),
+                Request::EnvelopesByRange(by) => within(by.start_slot, by.count)
+                    .map(|(_, envelope)| envelope.to_ssz())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let chunks = payloads.into_iter().map(|payload| Chunk {
+                fork_digest: DIGEST,
+                payload,
+            });
+            let _ = handle
+                .respond(channel, Response::Chunks(chunks.collect()))
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn should_sync_past_a_payload_that_is_missing_below_the_head() {
+        let root = |block: &SignedBeaconBlock| helpers::root(&block.message);
+        // The node missed the payload of slot 2, and its own block on slot 3 left it out. The
+        // peer's chain went on with the payload.
+        let anchor = block(1, [0; 32], 0xa0, 0);
+        let missed = block(2, root(&anchor), 0xa1, 0xa0);
+        let own = block(3, root(&missed), 0xa2, 0xa0);
+        let theirs = block(4, root(&missed), 0xa3, 0xa1);
+        let (chain, mut taken) = scripted::spawn(anchor.clone());
+        for held in [&missed, &own] {
+            chain.import_block(held.clone()).await.expect("it links");
+            assert_eq!(taken.recv().await, Some(Taken::Block(root(held))));
+        }
+
+        let (peer, peer_events, address) = network().await;
+        let peer_id = peer.local_peer_id();
+        let held = [(&anchor, 0xa0), (&missed, 0xa1), (&theirs, 0xa3)]
+            .map(|(block, hash)| (block.clone(), envelope(root(block), hash)));
+        tokio::spawn(serve(peer, peer_events, held.to_vec()));
+        let (node, mut events, _) = network().await;
+        node.dial(address).await.expect("a dial");
+        while !matches!(
+            events.recv().await.expect("the node runs"),
+            BeaconEvent::PeerConnected { .. }
+        ) {}
+
+        sync(&node, &chain, peer_id, &digests(), Slot(4))
+            .await
+            .expect("the sync completes");
+        assert_eq!(taken.recv().await, Some(Taken::Payload(root(&missed))));
+        assert_eq!(taken.recv().await, Some(Taken::Block(root(&theirs))));
+        assert_eq!(taken.recv().await, Some(Taken::Payload(root(&theirs))));
+    }
+
+    #[tokio::test]
+    async fn should_give_up_when_the_peer_does_not_serve_the_missing_payload() {
+        let root = |block: &SignedBeaconBlock| helpers::root(&block.message);
+        let anchor = block(1, [0; 32], 0xa0, 0);
+        let missed = block(2, root(&anchor), 0xa1, 0xa0);
+        let theirs = block(3, root(&missed), 0xa2, 0xa1);
+        let (chain, _taken) = scripted::spawn(anchor.clone());
+
+        let (peer, peer_events, address) = network().await;
+        let peer_id = peer.local_peer_id();
+        // The envelope it has for the missed one is some other block's.
+        let held = vec![
+            (missed.clone(), envelope([9; 32], 0xa1)),
+            (theirs.clone(), envelope(root(&theirs), 0xa2)),
+        ];
+        tokio::spawn(serve(peer, peer_events, held));
+        let (node, mut events, _) = network().await;
+        node.dial(address).await.expect("a dial");
+        while !matches!(
+            events.recv().await.expect("the node runs"),
+            BeaconEvent::PeerConnected { .. }
+        ) {}
+
+        assert_eq!(
+            sync(&node, &chain, peer_id, &digests(), Slot(3)).await,
+            Err(SyncError::Rejected {
+                slot: Slot(3),
+                reason: PARENT_PAYLOAD_UNVERIFIED
             })
         );
     }

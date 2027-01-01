@@ -1668,116 +1668,12 @@ const fn payload_word(status: PayloadStatus) -> &'static str {
 }
 
 #[cfg(test)]
+pub(super) mod scripted;
+
+#[cfg(test)]
 mod tests {
-    use libssz_types::{ProgressiveList, SszBitvector, SszList};
-    use verity_types::ValidatorIndex;
-    use verity_types::beacon::{
-        BeaconBlockBody, Eth1Data, ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope,
-        ExecutionRequests, SignedExecutionPayloadBid, SyncAggregate,
-    };
-
+    use super::scripted::{block, envelope};
     use super::*;
-
-    fn requests() -> ExecutionRequests {
-        ExecutionRequests {
-            builder_preregistrations: None,
-            validator_preregistrations: None,
-            voluntary_exits: None,
-            validator_pq_registrations: None,
-            builder_pq_registrations: None,
-            deposits: ProgressiveList::new(),
-            withdrawals: Default::default(),
-            consolidations: Default::default(),
-            builder_deposits: Default::default(),
-            builder_exits: Default::default(),
-        }
-    }
-
-    /// A block at `slot` on `parent` whose payload is `hash` and builds on `built_on`.
-    fn block(slot: u64, parent: u8, hash: u8, built_on: u8) -> Arc<SignedBeaconBlock> {
-        Arc::new(SignedBeaconBlock {
-            xmss_signature: None,
-            message: BeaconBlock {
-                slot: Slot(slot),
-                proposer_index: ValidatorIndex(0),
-                parent_root: [parent; 32],
-                state_root: [0; 32],
-                body: BeaconBlockBody {
-                    proof: None,
-                    vrf_reveal: None,
-                    randao_reveal: [0; 96],
-                    eth1_data: Eth1Data::default(),
-                    graffiti: [0; 32],
-                    proposer_slashings: Default::default(),
-                    attester_slashings: Default::default(),
-                    attestations: Default::default(),
-                    deposits: Default::default(),
-                    voluntary_exits: Default::default(),
-                    sync_aggregate: SyncAggregate {
-                        sync_committee_bits: SszBitvector::new(),
-                        sync_committee_signature: [0; 96],
-                    },
-                    bls_to_execution_changes: Default::default(),
-                    signed_execution_payload_bid: SignedExecutionPayloadBid {
-                        xmss_signature: None,
-                        message: ExecutionPayloadBid {
-                            parent_block_hash: [built_on; 32],
-                            parent_block_root: [parent; 32],
-                            block_hash: [hash; 32],
-                            prev_randao: [0; 32],
-                            fee_recipient: [0; 20],
-                            gas_limit: 0,
-                            builder_index: 0,
-                            slot: Slot(slot),
-                            value: 0,
-                            execution_payment: 0,
-                            blob_kzg_commitments: Default::default(),
-                            execution_requests_root: [0; 32],
-                        },
-                        signature: [0; 96],
-                    },
-                    payload_attestations: Default::default(),
-                    parent_execution_requests: requests(),
-                },
-            },
-            signature: [0; 96],
-        })
-    }
-
-    /// The envelope of `root`'s payload, whose hash is `hash`.
-    fn envelope(root: u8, hash: u8) -> Arc<SignedExecutionPayloadEnvelope> {
-        Arc::new(SignedExecutionPayloadEnvelope {
-            xmss_signature: None,
-            message: ExecutionPayloadEnvelope {
-                payload: ExecutionPayload {
-                    parent_hash: [0; 32],
-                    fee_recipient: [0; 20],
-                    state_root: [0; 32],
-                    receipts_root: [0; 32],
-                    logs_bloom: [0; 256],
-                    prev_randao: [0; 32],
-                    block_number: 0,
-                    gas_limit: 0,
-                    gas_used: 0,
-                    timestamp: 0,
-                    extra_data: SszList::new(),
-                    base_fee_per_gas: [0; 32],
-                    block_hash: [hash; 32],
-                    transactions: Default::default(),
-                    withdrawals: Default::default(),
-                    blob_gas_used: 0,
-                    excess_blob_gas: 0,
-                    block_access_list: ProgressiveList::new(),
-                    slot_number: 0,
-                },
-                execution_requests: requests(),
-                builder_index: 0,
-                beacon_block_root: [root; 32],
-                parent_beacon_block_root: [0; 32],
-            },
-            signature: [0; 96],
-        })
-    }
 
     /// Roots 1 → 2 → 3 → 4 on a block 0 written last, payload hashes 0xa0 + root. Block 2
     /// built on 1's payload, 3 did not build on 2's, 4 built on 3's. Block 9 is a fork.
@@ -1786,15 +1682,15 @@ mod tests {
         HashMap<Bytes32, Arc<SignedExecutionPayloadEnvelope>>,
     ) {
         let blocks = HashMap::from([
-            ([1; 32], block(1, 0, 0xa1, 0xa0)),
-            ([2; 32], block(2, 1, 0xa2, 0xa1)),
-            ([3; 32], block(4, 2, 0xa3, 0xa1)),
-            ([4; 32], block(5, 3, 0xa4, 0xa3)),
-            ([9; 32], block(3, 2, 0xa9, 0xa2)),
+            ([1; 32], Arc::new(block(1, [0; 32], 0xa1, 0xa0))),
+            ([2; 32], Arc::new(block(2, [1; 32], 0xa2, 0xa1))),
+            ([3; 32], Arc::new(block(4, [2; 32], 0xa3, 0xa1))),
+            ([4; 32], Arc::new(block(5, [3; 32], 0xa4, 0xa3))),
+            ([9; 32], Arc::new(block(3, [2; 32], 0xa9, 0xa2))),
         ]);
         let envelopes = (0..=4u8)
             .chain([9])
-            .map(|root| ([root; 32], envelope(root, 0xa0 + root)))
+            .map(|root| ([root; 32], Arc::new(envelope([root; 32], 0xa0 + root))))
             .collect();
         (blocks, envelopes)
     }
