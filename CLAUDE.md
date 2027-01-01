@@ -20,7 +20,11 @@ Owner-ratified ground rules for the first Rust code. Do not re-open these withou
 - **Dependencies**:
   - XMSS: [`leansig`](https://github.com/leanEthereum/leanSig) as a git dependency on branch `devnet4`, with the revision pinned in `Cargo.lock` (see below for why the manifest cannot hold it), for per-validator sign / verify. Aggregation and aggregate-proof verification come from [`leanVM`](https://github.com/leanEthereum/leanVM) (renamed upstream from `leanMultisig` on 2026-08-14; the old URL redirects) — both sit behind `verity-crypto`'s one capability contract, so a doc naming only one of them is incomplete, not contradictory.
   - SSZ: `libssz` 0.3.0 (lambdaclass; bumped from 0.2.2 on 2026-12-20 because 0.2.2 merkleizes EIP-7688 progressive containers with the subtree and remainder swapped — every Gloas root came out wrong — and 0.3.0 adds `#[ssz(progressive_container)]`). [NyxFoundation/leanSSZ](https://github.com/NyxFoundation/leanSSZ) (proven Lean SSZ, C ABI PoC complete) is deliberately NOT adopted initially — it is the future Lean-adoption candidate for SSZ.
-  - Networking: upstream `rust-libp2p` (QUIC, gossipsub, reqresp). Fork only if a concrete need materializes, as lambdaclass did for ethlambda.
+  - Networking: upstream `rust-libp2p` (QUIC, gossipsub, reqresp). Fork only if a concrete need materializes, as lambdaclass did for ethlambda. `libp2p` 0.57, `enr` 0.14 and `discv5` 0.12 share one RustCrypto generation: move the three together, and `libp2p-stream` with them.
+    - **Gossipsub 0.50's own limits are too low for a beacon network, and fail silently.** A peer on more than 100 topics counts as subscribed to nothing; an RPC with more than 16 KiB of control messages, or more messages than the limit, closes the stream, after which a go-libp2p peer counts *this* node as subscribed to nothing until it reconnects. So the messages one RPC may publish must stay at or above what one `IWANT` asks for (5,000). `verity_p2p::gossip::limits` sets every one of them, the send queue and the accepted topic names included; build a behaviour through its `anonymous_behaviour`.
+    - **Gossip can stop when a peer has more than one connection, and is left so — owner decision 2027-01-01** (#98). Gossipsub 0.50.1 sends nothing after the older one closes until something wakes the other, which the beacon node's `Ping` does every 30 s, and tells a peer its subscriptions once. A go-libp2p-pubsub peer (Prysm) forgets them with a stream, and may not be heard again before every connection to it has closed. `publish` succeeds all the while; the log may warn `one of several connections to a peer closed`, or show only `another connection to a connected peer`. Stopping the node for 45 s and starting it cures it; starting it at once over QUIC does not. Do not work around it in `verity-p2p`: two layers around gossipsub were tried, and each brought stops of its own. A patched gossipsub is on the branch `proto/gossipsub-one-sender`.
+    - **Two TLS providers are in the tree.** libp2p's QUIC names `aws-lc-rs` (X25519MLKEM768 first); the HTTP clients install `ring`. rustls picks no default when both are there, so an HTTPS client built before the install fails at runtime.
+    - **Never set `SSLKEYLOGFILE` in production**: libp2p's TLS then writes the secrets of every QUIC connection to that file. The binary warns at startup when it is set.
   - Storage: **RocksDB** behind a backend trait with an in-memory sibling implementation (ethlambda's `StorageBackend` split). Decided 2026-08-10 — see **Storage** below.
   - **leanSig pins Plonky3 to nothing — `Cargo.lock` is load-bearing here.** leanSig's manifest declares `p3-* = { git = ".../Plonky3.git" }` with neither rev nor branch, so a fresh resolve floats to Plonky3's default-branch HEAD. That HEAD (v0.6.0) moved to `num-bigint` 0.5 while leanSig's code is written against 0.4, so leanSig stops compiling with no change on our side. The pin that holds it is `3f67d136c71bec40f180c85d0bb2b654acddef22` (v0.5.1) — the rev ethlambda locks against the same leanSig rev.
     - The pin was re-established when `verity-crypto` landed (2026-08-27), with `cargo update p3-field --precise 3f67d136c71bec40f180c85d0bb2b654acddef22`. It had been pruned from the lockfile when the day-one canary crate was retired and nothing depended on leanSig any more.
@@ -188,8 +192,8 @@ extending this. Facts that break interop silently when wrong:
   node announce `SignedProposerPreferences`, and a bid validates only against announced
   preferences. A bid is taken when `bid.value` exceeds the engine's `blockValue`; the node
   then reveals no envelope and publishes no column for that slot.
-- **Discovery is discv5 0.9 on UDP `--listen-port`** (QUIC stays one port up). 0.9 is the
-  line on `enr` 0.13 and the RustCrypto generation libp2p brings; later lines would
+- **Discovery is discv5 0.12 on UDP `--listen-port`** (QUIC stays one port up). 0.12 is the
+  line on `enr` 0.14 and the RustCrypto generation libp2p brings; another line would
   duplicate both. Without `--enr-address` the record has no address until ten peers agree
   on one, and a node without an address in its record is not put in anyone's table.
 - **Blocks and envelopes are served, from the finalized block on.** All four protocols
@@ -362,8 +366,17 @@ The fork after Heze, on top of the Heze node and in the same modules. The design
   - **The specs are drafts pinned by commit**: EIP-8529 at `ethereum/EIPs` PR 12792
     `2d8a5963`, Waggle at `libp2p/specs` PR 732 `9328b68f`. `XMSS_SIGNATURE_SIZE` stays
     this repository's 2,264 where the EIP's text says 2,404.
-  - **`libp2p-stream` is pinned `=0.4.0-alpha`**: the release on libp2p 0.56's swarm. A
-    later one brings a second swarm.
+  - **`libp2p-stream` is pinned `=0.5.0-alpha`**: the release on libp2p 0.57's swarm.
+    Another one brings a second swarm: move it with libp2p.
+  - **The stream a node subscribes with is opened again when it ends**, after 0.5 s and then
+    ever longer (`waggle::subscribe`). A subscription is refused in passing at every fork,
+    by the peer that has not moved yet, and dropped when several arrive at once. Do not
+    read a reset as a fault of the peer's. One that brings nothing for three and a half
+    slots is opened again as well: that is the only way a dead TCP connection is noticed.
+    Keep that off a whole number of slots, or the gap falls on the next aggregate.
+  - **Silver drops what Verity says on Waggle after a change of fork digest** (`why="fork
+    digest"` in its log), because Verity writes on the stream Silver opened before it, and
+    Silver opens no other. Requests go unanswered, and some aggregates stay incomplete.
   - Seen on the devnet, both ways: Verity verifies Silver's aggregates, and Silver logs
     Verity's whole (`aggregate from segments … received=64`). To check again:
     `RUST_LOG=info,verity_node::beacon::woof=debug` prints `aggregate pushed` and
