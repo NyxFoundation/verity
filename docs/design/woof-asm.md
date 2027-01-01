@@ -1,6 +1,6 @@
 ---
 title: WOOF assembly integration
-last_updated: 2026-12-30
+last_updated: 2027-01-01
 tags:
   - woof
   - assembly
@@ -16,10 +16,12 @@ the workspace's `cc` crate. Cargo does not execute Lean or regenerate assembly.
 Other targets fail explicitly; there is no alternate chunking implementation.
 
 The producer is [p2p-asm PR 15](https://github.com/NyxFoundation/p2p-asm/pull/15),
-commit `640673f9b1d6ae43d1acacaa3950d8bfcf3b4e3f`.
+commit `ed12e43adbf363527f47d100a64fac17103dcd08`.
 `crates/verity-consensus-sys/vendor/UPSTREAM.json` records the exact source paths
 and SHA-256 digests of both the assembly and the ABI header. CI checks those
 digests and compares the files with that immutable producer commit.
+A separate CI job requires that exact commit to be an ancestor of
+p2p-asm master; it does not gate execution of the consumer tests.
 
 ## Contract and call path
 
@@ -37,7 +39,7 @@ header construction, gossip validation, signing, and broadcast preparation.
 The existing hash, Merkle root, and inclusion-proof code remains Rust; this
 unit establishes no hash choice or proof for those operations.
 
-The [producer contract](https://github.com/NyxFoundation/p2p-asm/blob/640673f9b1d6ae43d1acacaa3950d8bfcf3b4e3f/docs/woof-x64-contract.md)
+The [producer contract](https://github.com/NyxFoundation/p2p-asm/blob/ed12e43adbf363527f47d100a64fac17103dcd08/docs/woof-x64-contract.md)
 defines rejection precedence, pointer geometry, empty descriptors, and the
 caller ownership assumptions. It pins consensus-specs at
 `4aa9b2e5dcb4062f6314ec48a780c80ff5673287` (2264-byte signatures, 40-byte keys),
@@ -49,7 +51,7 @@ The producer's Kraken procedure theorem proves results, termination, modeled
 SysV preservation, and frame preservation for accepted and rejected calls.
 Its byte-level refinement yields the abstract Lean chunks; its axiom audit
 allows only Lean's standard `propext`, `Classical.choice`, and `Quot.sound`.
-The [producer CI](https://github.com/NyxFoundation/p2p-asm/actions/runs/52546937510)
+The [producer CI](https://github.com/NyxFoundation/p2p-asm/actions/runs/52564030884)
 checks proofs, deterministic generation, GCC/Clang native execution, all
 1,048,577 accepted lengths, 5007 Lean vectors, and ABI/error cases.
 

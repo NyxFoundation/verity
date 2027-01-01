@@ -198,9 +198,9 @@ pub(crate) fn http_client(base: &str) -> Result<reqwest::Client, CheckpointError
 /// Installs `ring` as the process's rustls provider, once.
 ///
 /// reqwest is built with `rustls-no-provider`, so nothing selects a provider on its behalf;
-/// without this the first HTTPS request fails at runtime rather than at build time. `ring` is
-/// the provider libp2p-quic already uses, so this keeps one implementation in the process
-/// instead of adding `aws-lc-rs` and its C toolchain (see the workspace manifest).
+/// without this the first HTTPS request fails at runtime rather than at build time. libp2p's
+/// QUIC names its own provider, `aws-lc-rs`, and is not affected by this one (see the
+/// workspace manifest).
 ///
 /// A provider installed by someone else wins and this is a no-op: the install is attempted
 /// once and its result deliberately ignored, because "somebody already chose" is success.

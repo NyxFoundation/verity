@@ -27,7 +27,6 @@ default = []
 test-utils = []
 
 [dependencies]
-async-trait.workspace = true
 futures.workspace = true
 libp2p.workspace = true
 libp2p-stream.workspace = true
@@ -35,14 +34,18 @@ libssz.workspace = true
 libssz-derive.workspace = true
 libssz-merkle.workspace = true
 libssz-types.workspace = true
+rand.workspace = true
 sha2.workspace = true
 snap.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 verity-types.workspace = true
 
 [dev-dependencies]
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

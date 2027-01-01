@@ -9,6 +9,16 @@ permissions:
   contents: read
 
 jobs:
+  producer-ancestry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require the pinned producer commit on master
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/check-woof-vendor.py --ancestry
+
   consumer:
     runs-on: ubuntu-24.04
     timeout-minutes: 40

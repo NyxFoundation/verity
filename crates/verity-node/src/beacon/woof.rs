@@ -515,6 +515,9 @@ impl Task {
 }
 
 #[cfg(test)]
+mod network_tests;
+
+#[cfg(test)]
 mod tests {
     use verity_chain::beacon::validator::{AttesterDuty, single_vote};
     use verity_types::ValidatorIndex;
