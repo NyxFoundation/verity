@@ -77,9 +77,8 @@ mod tests {
 
     use verity_types::beacon::SignedBeaconBlock;
 
-    use super::super::fork_choice::tests::add_with;
+    use super::super::fork_choice::tests::{add_with, state};
     use super::super::helpers::{self, SLOTS_PER_EPOCH};
-    use super::super::testing::state;
     use super::super::validator::Pool;
     use super::super::validator::tests::produced;
     use super::super::{Store, process_slots};

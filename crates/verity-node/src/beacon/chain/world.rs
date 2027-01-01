@@ -45,7 +45,7 @@ fn vector<T: Clone, V: TryFrom<Vec<T>>>(value: T, length: usize) -> V {
 }
 
 /// A Gloas state at slot 0 whose one validator proposes every slot and is the whole PTC.
-fn genesis(genesis_time: u64, pubkey: BlsPubkey) -> BeaconState {
+pub fn genesis(genesis_time: u64, pubkey: BlsPubkey) -> BeaconState {
     let committee = SyncCommittee {
         pubkeys: vector(pubkey, 512),
         aggregate_pubkey: pubkey,
@@ -258,7 +258,7 @@ fn propose(
     key: &SecretKey,
 ) -> (SignedBeaconBlock, SignedExecutionPayloadEnvelope) {
     let (config, bls) = (&task.config, &BlstVerifier);
-    let context = validator::proposal_context(config, bls, &task.store, SLOT, |_| true)
+    let context = validator::proposal_context(config, bls, &mut task.store, SLOT, |_| true)
         .expect("the anchor advances")
         .expect("the slot is ahead of the head");
     let requests = ExecutionRequests::empty(false);
@@ -275,8 +275,9 @@ fn propose(
             payload.fee_recipient,
         ),
     };
-    let block = validator::produce_block(config, bls, &task.store, &task.pool, &context, inputs)
-        .expect("the block transitions");
+    let block =
+        validator::produce_block(config, bls, &mut task.store, &task.pool, &context, inputs)
+            .expect("the block transitions");
     let envelope = validator::envelope(&block, payload, requests);
     let envelope = SignedExecutionPayloadEnvelope {
         xmss_signature: None,

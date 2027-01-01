@@ -75,11 +75,10 @@ use super::engine::EngineClient;
 use early::Early;
 use payloads::HeldPayload;
 
+mod ahead;
 mod columns;
 mod early;
 mod payloads;
-
-mod ahead;
 
 /// Imports waiting for the chain task. Gossip beyond this is dropped before it is decoded
 /// further (the lean node's channel ③): a node that cannot keep up re-syncs by range.
@@ -829,6 +828,7 @@ pub fn spawn(
     db: Option<BeaconDb>,
 ) -> (ChainHandle, JoinHandle<()>) {
     let (handle, task) = build(store, spec, genesis_time, engine, custody, kzg, db);
+    tokio::spawn(ahead::wake(task.clock.clone(), handle.commands.downgrade()));
     (handle, tokio::task::spawn_blocking(move || task.run()))
 }
 
@@ -857,7 +857,6 @@ fn build(
             None
         }
     });
-    tokio::spawn(ahead::wake(clock.clone(), commands.downgrade()));
     let unserved_below = Slot(anchor_slot.0 + 1);
     let served_from = stored_from.unwrap_or(unserved_below);
     let (publish, view) = watch::channel(ChainView::of(&store, served_from));

@@ -169,7 +169,7 @@ pub fn process_builder_pq_registration_request(
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::state;
+    use super::super::fork_choice::tests::state;
     use super::super::{ChainConfig, upgrade_to_heze};
     use super::*;
 

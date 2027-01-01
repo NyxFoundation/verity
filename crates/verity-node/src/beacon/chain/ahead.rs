@@ -130,25 +130,19 @@ pub(super) fn needed(command: &Command, head: Bytes32, current: Slot) -> Option<
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use verity_chain::beacon::helpers::SLOTS_PER_EPOCH;
-    use verity_chain::beacon::testing::state;
-
     use tokio::sync::oneshot;
 
     use super::super::scripted::block as signed_block;
+    use super::super::world::genesis;
     use super::*;
     use crate::beacon::config::NetworkSpec;
     use crate::beacon::peer_tests::spec;
 
-    const LAST_SLOT: Slot = Slot(4 * SLOTS_PER_EPOCH - 1);
-    const NEXT: Slot = Slot(LAST_SLOT.0 + 1);
+    const NEXT: Slot = Slot(1);
 
-    /// A store whose head is the last block of an epoch, and that block's root.
+    /// A store whose head is at slot 0, and the head's root.
     fn store() -> (Store, Bytes32) {
-        let mut anchor = state(64);
-        anchor.slot = LAST_SLOT;
-        anchor.latest_block_header.slot = LAST_SLOT;
-        let store = Store::new(anchor);
+        let store = Store::new(genesis(0, [0; 48]));
         let head = store.head().root;
         (store, head)
     }
@@ -182,7 +176,7 @@ mod tests {
     fn should_reach_no_state_far_from_the_head() {
         let (store, head) = store();
         let mut ahead = Ahead::default();
-        let far = Slot(LAST_SLOT.0 + ENGINE_HEAD_WITHIN_SLOTS + 1);
+        let far = Slot(ENGINE_HEAD_WITHIN_SLOTS + 1);
         ahead.begin(&ChainConfig::default(), &store, head, far);
         assert!(ahead.0.is_none());
         ahead.begin(&ChainConfig::default(), &store, [9; 32], NEXT);

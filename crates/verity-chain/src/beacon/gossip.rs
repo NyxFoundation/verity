@@ -1079,10 +1079,9 @@ mod tests {
     use verity_types::ValidatorIndex;
     use verity_types::beacon::{Builder, ExecutionPayloadBid};
 
-    use super::super::fork_choice::tests::add_with;
+    use super::super::fork_choice::tests::{add_with, state};
     use super::super::helpers::Edit as _;
     use super::super::process_slots;
-    use super::super::testing::state;
     use super::*;
 
     #[test]

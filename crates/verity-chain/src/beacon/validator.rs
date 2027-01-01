@@ -1498,7 +1498,7 @@ pub fn envelope(
 pub(crate) mod tests {
     use verity_types::beacon::{PayloadAttestationMessage, SignedBeaconBlock};
 
-    use super::super::testing::state;
+    use super::super::fork_choice::tests::state;
     use super::*;
 
     /// Signatures are opaque here: aggregation is concatenation-free bookkeeping, so the

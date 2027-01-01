@@ -66,8 +66,6 @@ pub mod gossip;
 pub mod helpers;
 pub mod pq_registration;
 pub mod preregistration;
-#[cfg(any(test, feature = "test-utils"))]
-pub mod testing;
 pub mod validator;
 pub mod vrf;
 pub mod woof;
@@ -464,7 +462,7 @@ pub fn upgrade_to_pq(config: &ChainConfig, state: &mut BeaconState) -> Result<()
 mod tests {
     use verity_types::beacon::{BuilderPendingWithdrawal, PendingDeposit, ValidatorPqRegistration};
 
-    use super::testing::state;
+    use super::fork_choice::tests::state;
     use super::*;
 
     fn registration(validator: u64, target: u64, pq_data: [u8; 80]) -> ValidatorPqRegistration {
