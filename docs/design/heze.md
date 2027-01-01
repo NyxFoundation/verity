@@ -1,6 +1,6 @@
 ---
 title: Heze
-last_updated: 2027-01-01
+last_updated: 2027-01-02
 tags:
   - heze
   - gloas
@@ -190,10 +190,9 @@ Of the 13 payloads whose successor was looked at, the next proposer built on 10.
 other three blocks stayed canonical with their payload voted absent by the other nodes'
 PTC members: two were the first proposals seconds after the node started, one was the
 first slot of an epoch. Verity
-reveals the envelope within 50 ms of publishing the block; a Lighthouse node
-that gets it before it has imported the block does not pass it on (12 of 12, 2027-01-01, #126). It is the
-Gloas proposer's behaviour and not something Heze changes, and it is the first thing to
-look at in a longer run.
+revealed the envelope within 50 ms of publishing the block then. Lighthouse passes on no
+envelope that it has before the block is imported; since 2027-01-02 the payload waits for
+that (`gloas-interop.md`, decision 22).
 
 Five attestations were not published (`no mesh peer subscribed to the topic`): the node
 had one peer, and that peer was not on the subnet at that moment.
