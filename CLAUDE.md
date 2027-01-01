@@ -318,44 +318,68 @@ is `docs/design/heze.md`. Facts that are easy to get wrong:
   request); its blocks arrive through Lighthouse. Not a Heze matter: it refuses yamux on
   a TCP connection it did not dial (diagnosed 2026-12-24, see **Izar** below).
 
-## Izar (2026-12-24, branch `orb-devnet-1`)
+## Izar (2026-12-24, branch `orb-devnet-1`; 2027-01-02, branch `orb-devnet`)
 
 The fork after Heze — leanXMSS signatures, a VRF RANDAO reveal, attesting sets, no sync
 committee — on top of the Heze node and in the same modules. The design record is
 `docs/design/izar.md`. Facts that are easy to get wrong:
 
-- **Izar is consensus-specs v1.7.3; Gloas and Heze stay at v1.7.0.** Two pins:
-  `consensus-spec-tests.sha256` (v1.7.0) and `consensus-spec-tests-izar.sha256` (v1.7.3).
-  Run all three forks: `VERITY_CONSENSUS_SPEC_FORK=izar` with the v1.7.3 tree, `heze` and
-  unset with the v1.7.0 tree. Not in CI.
-- **v1.7.2 and v1.7.3 do not interoperate** (moved 2026-12-28). v1.7.3 removes execution
-  request types 0x07 and 0x08 and the Izar `ExecutionRequests` container: Izar's requests
-  are the Heze container, and the root of even an empty one differs between the two
-  revisions. A validator leaves by a withdrawal request.
+- **Izar is consensus-specs v1.7.5 plus the Orbit measurements commit `3da78e0f`; Gloas
+  and Heze stay at v1.7.0.** Two pins: `consensus-spec-tests.sha256` (v1.7.0) and
+  `consensus-spec-tests-izar.sha256` (v1.7.5 — the commit has no vectors of its own).
+  Run all three forks: `VERITY_CONSENSUS_SPEC_FORK=izar` with the v1.7.5 tree, `heze` and
+  unset with the v1.7.0 tree. Not in CI. What later releases change in Gloas and Heze is
+  switched on `is_izar()`, not taken for them.
+- **No two releases of this line interoperate** (v1.7.2, v1.7.3, v1.7.5): each gives
+  execution request types 0x07 and 0x08 another meaning or none, and the root of even an
+  empty `ExecutionRequests` differs. In v1.7.5 they are EIP-8394's deposits — a
+  validator's, with a leanXMSS key and a VRF root, and a builder's — and a deposit
+  through a legacy contract creates nothing: it is refunded or dropped. A validator
+  leaves by a withdrawal request.
+- **The sweep of the core is read from the network's `config.yaml`**
+  (`CORE_SIZE_MAX`, `CORE_SIZE_CYCLE_EPOCHS`, `CORE_SIZE_HOLD_EPOCHS`) and a network that
+  names none has v1.7.5's fixed core and churn. The measurements commit also moves two
+  *preset* values that no `config.yaml` carries: `ATTESTING_SET_LIMIT` is 2^15 for every
+  network (it only bounds decoding), and `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` is 576
+  unless the configuration names it or sweeps the core, then 1,600. Do not make either a
+  constant of one network.
 - **`upgrade_to_izar` is not transcribed** — the devnet starts in Izar. `process_slots`
   refuses to cross `IZAR_FORK_EPOCH` with an earlier state, and the Izar `fork` and
   `transition` vectors are not replayed.
 - **`pq` is the specification's placeholder for the fork's name — owner instruction: no
   `pq` module or file.** What the fork adds is placed by feature (`xmss`, `vrf`).
-- **Same one-type rule as Heze.** `is_izar()` is a state holding `attesting_sets`;
-  execution requests have no Izar form. A signed container carries both `signature` (BLS) and
+- **Same one-type rule as Heze.** `is_izar()` is a state holding `attesting_sets`, and
+  execution requests holding EIP-8394's two lists (`builder_deposits` is Izar's
+  `legacy_builder_deposits`). A signed container carries both `signature` (BLS) and
   `xmss_signature: Option<_>`, `Some` exactly in Izar. A pubkey stays 48 bytes in memory
   — eight zero bytes then the 40-byte `XMSSPubkey`; the Izar layout writes the 40.
   `ProposerSlashing` is fixed-size and cannot say its fork, so its Izar form is
   `Izar<ProposerSlashing>`.
-- **leanXMSS and the VRF tree are leanVM's `lean_xmss` and `lean_vrf` crates, pinned by
-  `rev` at `bindings-v0.25.0`** — the release the devnet names; do not move ahead of it.
-  They are not the `lean-pq` binding and bring no prover, and this is a second revision
-  of the leanVM repository beside the aggregation one — different packages, so nothing
-  splits. The lockfile gained `keccak256`, `lean_vrf`, `lean_xmss` and nothing else.
-- **A pruned key is a different key.** The public key and the VRF root depend on the
-  leaf and slot ranges, so `--xmss-leaves` and `--vrf-slots` are network parameters; a
-  key whose VRF root is not the state's is refused at startup. `verity_crypto::{xmss,vrf}`
-  hold known answers from `eth2-val-tools pq-keys`.
+- **leanXMSS and the VRF tree are `eth-xmss-vrf`, pinned by `rev` at `v0.7.0`**
+  (`9fecc3ce`) — the release the devnet names and ERC-8519 fixes its caches to; do not
+  move ahead of it. It replaced leanVM's `lean_xmss` and `lean_vrf` at `bindings-v0.25.0`
+  (`orb-devnet-1`): the same schemes, byte for byte. It brings no prover and no git
+  dependency; the lockfile lost `keccak256`, `lean_vrf`, `lean_xmss` and gained it.
+- **A pruned key is a different key, and a key is over leaves `0..=2^b - 1` only.** The
+  public key and the VRF root depend on the ranges, so `--xmss-leaves` and `--vrf-slots`
+  are network parameters; a key whose VRF root is not the state's is refused at startup.
+  `verity_crypto::{xmss,vrf}` hold known answers from `eth2-val-tools pq-keys` and from
+  ERC-8519.
+- **`--validator-keys` is a directory of ERC-8519 version 5 keystores, or a file of
+  seeds** (`verity_node::beacon::keystore`, `signer.rs`). A keystore directory needs
+  `--validator-secrets` and a `DEPOSIT_CHAIN_ID` in the network configuration, and a
+  pruned keystore needs the two range flags, which must be its ranges. Passwords are
+  verified before anything is built. A seeds line is `xmss_seed vrf_seed`. Verity
+  derives nothing from a mnemonic and signs for no builder.
+- **A cache is a hint, never the authority.** `.xmsscache` is read at level 13 and
+  `.vrfcache` at `ceil(vrf_log_lifetime / 2)`, the levels ERC-8519 has every signer
+  read, and only when its header is the keystore's range; whatever is built from it must
+  be the keystore's public key or root. Anything else — the level-10 caches of
+  `orb-devnet-1` included — is logged and the key built from its seed. A refused file is
+  not overwritten. Do not let a cache decide a range or skip the comparison.
 - **A leaf signs once.** The slashing-protection record's fifth field is the next unused
   leaf, written and synced before the signature exists. Taking keys over from another
-  signer needs `--xmss-first-leaf`. A key file line is `xmss_seed vrf_seed`, from
-  `eth2-val-tools pq-seeds` (ERC-8517); Verity derives nothing from a mnemonic.
+  signer needs `--xmss-first-leaf`: neither a keystore nor a cache holds signing state.
 - **Votes are not aggregated.** `beacon_attestation_0` is the only attestation topic;
   the pool keeps each `SingleAttestation` (`Pool::insert_single`) and a proposer groups
   them (`Pool::block_attestations`). There is no aggregate topic, no sync-committee
@@ -366,21 +390,23 @@ committee — on top of the Heze node and in the same modules. The design record
   did not dial and closes it; `discovery::dialable` takes a record's `quic` port when it
   has one. From the host only TCP is published, so run Verity on the enclave's docker
   network (`docker build -t <tag> .`, `--network kt-<enclave>`).
-- **The devnet generation for this revision is `orb-devnet-1`**
-  (`ethpandaops/<client>:orb-devnet-1` over `ethpandaops/geth:hegota-devnet-1`), and
-  `devnet/izar/up.sh` starts one from nothing — `check.sh` and `down.sh` beside it, the
-  parameters in `network_params.yaml`. Run on 2026-12-28 beside Lighthouse, Prysm and
-  Lodestar with 9,216 validators, Verity the validator of 32: head and finality agreed
-  and finality advanced an epoch at a time. Nothing is built locally but Verity.
-- **The devnet's tooling images are pinned to fit the client images**; with the newer
-  `:master` builds the network starts and never has a block. `eth2-val-tools` is at
-  `a75bec2`, in `up.sh` and by the ethereum-package commit pinned there: move both only
-  once all three clients open the newer keystores ("invalid password" otherwise). The
-  genesis generator is pinned by digest in `network_params.yaml`: move it with `el_image`,
-  since geth calls the registration contracts at the addresses of its own generation.
-- **`genesis_delay` there is 35 minutes and must stay long.** Generating 9,216 keys and
-  loading them into the validator clients takes 25; a client that is not ready at
-  genesis builds a chain of its own.
+- **The devnet generation for this revision is `orb-devnet-2`**
+  (`ethpandaops/<client>:orb-devnet-2` over `ethpandaops/geth:hegota-devnet-1`), and
+  `devnet/izar/up.sh` starts one from nothing, scaled down — 384 validators, a core swept
+  over 64 to 160 — with `check.sh` and `down.sh` beside it and the parameters in
+  `network_params.yaml`. Run on 2027-01-02 beside Lighthouse, Teku, Prysm and Lodestar,
+  Verity the validator of 32, for 84 epochs: head and finality agreed and all 242 of its
+  blocks were canonical. `orb-devnet-1` (v1.7.3, 9,216 validators) was run on 2026-12-28.
+  Nothing is built locally but Verity.
+- **The devnet's tooling is pinned to fit the client images**: ethereum-package at a
+  commit of `izar-v1.7.5`, and `eth2-val-tools` at the build that commit names
+  (`erc8519-5ef4917`, by digest in `up.sh`) — the one writing ERC-8519 version 5
+  keystores. Move them together, and only once every client opens what the newer tool
+  writes. The sweep and `ATTESTER_SLASHINGS_DISABLED_EPOCH` reach `config.yaml` through
+  the generator's `extra_env`.
+- **`genesis_delay` there is five minutes, for 384 keys.** It must grow with the
+  validator count (35 minutes for 9,216): a client that is not ready at genesis builds a
+  chain of its own.
 - **`Store::head` sums the votes per fork-choice node before it descends.** One entry
   per voter made a head computation a second long with an attesting set of 8,192, and
   the chain task then answers gossip and its own duties late. Do not hand `voters` back

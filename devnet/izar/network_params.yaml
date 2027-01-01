@@ -1,32 +1,42 @@
-# Arguments for ethereum-package (branch izar-v1.7.3, pinned in up.sh): a local Izar
+# Arguments for ethereum-package (branch izar-v1.7.5, pinned in up.sh): a local Izar
 # devnet with Gloas, Heze and Izar at epoch 0. See docs/design/izar.md, "On a devnet".
 #
-# The three validating nodes export the `cl`, `orbit` and `cl-attestation` families of
+# It is orb-devnet-2 scaled down, as the package's own .github/tests/orb-devnet-2.yaml
+# scales it: 384 validators, an orbit of 32, and a core swept over 64, 96, 128 and 160
+# validators, two epochs each, starting over at epoch 8. The devnet itself has 45,216
+# validators, an orbit of 1,024 and sweeps the core from 4,096 to 19,456. Accounts 0-351
+# belong to the four clients below; 352-383 are in genesis with no client, and are
+# Verity's (up.sh).
+#
+# The four validating nodes export the `cl`, `orbit` and `cl-attestation` families of
 # eth.telemetry to the weaver service, which checks every record against the registry of
 # pq-measurement-spec at the commit below.
-#
-# 9,216 validators against the specification's CORE_SIZE 7,168 and ORBIT_SIZE 1,024 (the
-# package's defaults, left alone): the core is full and each epoch's orbit is drawn from
-# the 2,048 validators outside it. Accounts 0-9,183 belong to the three clients below;
-# 9,184-9,215 are in genesis with no client, and are Verity's (up.sh).
 participants:
   - el_type: geth
     el_image: ethpandaops/geth:hegota-devnet-1
     cl_type: lighthouse
-    cl_image: ethpandaops/lighthouse:orb-devnet-1
+    cl_image: ethpandaops/lighthouse:orb-devnet-2
     supernode: true
-    validator_count: 3061
+    validator_count: 96
     telemetry_events: [cl, orbit, cl-attestation]
     telemetry_receiver: weaver
     cl_extra_params:
       - "--telemetry-attestation-slots=4,8,16,24"
   - el_type: geth
     el_image: ethpandaops/geth:hegota-devnet-1
-    cl_type: prysm
-    cl_image: ethpandaops/prysm-beacon-chain:orb-devnet-1
-    vc_image: ethpandaops/prysm-validator:orb-devnet-1
+    cl_type: teku
+    cl_image: ethpandaops/teku:orb-devnet-2
     supernode: true
-    validator_count: 3061
+    validator_count: 96
+    telemetry_events: [cl, orbit, cl-attestation]
+    telemetry_receiver: weaver
+  - el_type: geth
+    el_image: ethpandaops/geth:hegota-devnet-1
+    cl_type: prysm
+    cl_image: ethpandaops/prysm-beacon-chain:orb-devnet-2
+    vc_image: ethpandaops/prysm-validator:orb-devnet-2
+    supernode: true
+    validator_count: 96
     telemetry_events: [cl, orbit, cl-attestation]
     telemetry_receiver: weaver
     cl_extra_params:
@@ -34,9 +44,9 @@ participants:
   - el_type: geth
     el_image: ethpandaops/geth:hegota-devnet-1
     cl_type: lodestar
-    cl_image: ethpandaops/lodestar:orb-devnet-1
+    cl_image: ethpandaops/lodestar:orb-devnet-2
     supernode: true
-    validator_count: 3062
+    validator_count: 64
     telemetry_events: [cl, orbit, cl-attestation]
     telemetry_receiver: weaver
     cl_extra_params:
@@ -45,32 +55,37 @@ participants:
   - el_type: geth
     el_image: ethpandaops/geth:hegota-devnet-1
     cl_type: lighthouse
-    cl_image: ethpandaops/lighthouse:orb-devnet-1
+    cl_image: ethpandaops/lighthouse:orb-devnet-2
     supernode: true
     validator_count: 0
 
 network_params:
-  preregistered_validator_count: 9216
+  preregistered_validator_count: 384
   gloas_fork_epoch: 0
   heze_fork_epoch: 0
   izar_fork_epoch: 0
-  # Keys are built at launch over these ranges (about a quarter of an hour for 9,216)
-  # instead of downloaded: the published keys the package would otherwise fetch are
-  # 60 kB a validator. 16,384 slots is 54 hours. up.sh gives Verity the same ranges.
+  core_size: 64
+  orbit_size: 32
+  # Keys are built at launch over these ranges instead of downloaded: the published keys
+  # the package would otherwise fetch are over ranges of a million leaves, which a key
+  # cannot be rebuilt over in a laptop's time. 16,384 slots is 54 hours. up.sh gives
+  # Verity the same ranges.
   xmss_leaves: "0:16383"
   vrf_slots: "0:16383"
-  # Counted from before the genesis is generated. On a 10-core laptop that takes 13
-  # minutes for 9,216 keys and the validator clients then load theirs for as long again;
-  # a client still loading at genesis misses the first blocks, and Lodestar then builds
-  # a chain of its own.
-  genesis_delay: 2100
+  # Counted from before the genesis is generated: the keys are built and the validator
+  # clients load theirs within it. A client still loading at genesis misses the first
+  # blocks, and Lodestar then builds a chain of its own.
+  genesis_delay: 300
 
-# The genesis generator, held at the build that places the registration contracts where
-# geth:hegota-devnet-1 looks for them. From c230146a on it places those of hegota-devnet-2,
-# at other addresses, and geth then builds no payload ("no code at 0x8874C93c..."), so the
-# chain has no block. Move it together with el_image. The package's default is `:master`.
+# What orb-devnet-2 sets beside the specification's values (consensus-specs
+# orbit-measurements-v1.7.5, 3da78e0f): the sweep of the core, and attester slashings
+# refused from genesis. The package's default generator image is the one of this devnet.
 ethereum_genesis_generator_params:
-  image: ghcr.io/ethpandaops/ethereum-genesis-generator@sha256:512b7c337a0f83ffa3214a1c93b0f2df44ed331b16791e4fb8dae438dd0f85d7
+  extra_env:
+    CORE_SIZE_MAX: 160
+    CORE_SIZE_CYCLE_EPOCHS: 4
+    CORE_SIZE_HOLD_EPOCHS: 2
+    ATTESTER_SLASHINGS_DISABLED_EPOCH: 0
 
 additional_services:
   - weaver

@@ -6,7 +6,7 @@
 set -euo pipefail
 
 ENCLAVE=${ENCLAVE:-izar}
-NODES=(cl-1-lighthouse-geth cl-2-prysm-geth cl-3-lodestar-geth)
+NODES=(cl-1-lighthouse-geth cl-2-teku-geth cl-3-prysm-geth cl-4-lodestar-geth)
 
 api() { curl -fsS -m 10 "$(kurtosis port print "$ENCLAVE" "$1" http)$2"; }
 
