@@ -26,7 +26,9 @@
 //!   nothing after — a peer of that client resets a stream its subscriber writes more on;
 //! - it writes its `ObjectPieces` for a peer on the stream **that peer opened**: a
 //!   subscription is a request to be sent the topic's messages, on the stream that made it;
-//! - it reads `ObjectPieces` on both.
+//! - it reads `ObjectPieces` on both;
+//! - it opens the stream it subscribes with again when that ends, less and less often while
+//!   the peer keeps ending it.
 //!
 //! A peer counts as subscribed while a stream it opened for the topic is open, and that
 //! is exactly while there is a stream to write to it on.
@@ -50,6 +52,7 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::{PeerId, Stream, StreamProtocol};
 use libp2p_stream::{Control, IncomingStreams};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use verity_types::beacon::ForkDigest;
 
 use super::service::BeaconEvent;
@@ -72,6 +75,20 @@ const MAX_MESSAGE_LENGTH: usize = max_compressed_len(MAX_PIECE_LENGTH) + 1024;
 
 /// How long a peer has to say which topic the stream it opened is for.
 const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The wait before a subscription that ended is made again, the first time: as long again
+/// at most, spread at random. A node moves to a fork within a second of its peers.
+const RENEW_AFTER: Duration = Duration::from_millis(500);
+/// The longest that wait grows by doubling. A stream that lasted this long starts it over.
+const RENEW_AFTER_MAX: Duration = Duration::from_secs(32);
+
+/// How long a subscription may bring nothing before it is made again: three and a half
+/// slots. A subscriber is told of an aggregate in nearly every slot, and TCP takes many
+/// minutes to find a connection dead.
+///
+/// Not a whole number of slots: aggregates come at the same time in each, and the new
+/// subscription would be missing just when the next one is due.
+const QUIET: Duration = Duration::from_secs(42);
 
 /// `ObjectPieces`: what is said about one object. `pieces` is uncompressed here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,14 +233,16 @@ async fn read_frame<T: AsyncRead + Unpin + Send>(io: &mut T) -> io::Result<Vec<u
     Ok(body)
 }
 
-/// Reads `ObjectPieces` until the stream ends or says something malformed, which ends it.
+/// Reads `ObjectPieces` until the stream ends, says something malformed, which ends it, or
+/// brings no message for as long as `patience`.
 async fn read_pieces<T: AsyncRead + Unpin + Send>(
     mut io: T,
     source: PeerId,
     kind: GossipKind,
     events: mpsc::Sender<BeaconEvent>,
+    patience: Duration,
 ) {
-    while let Ok(body) = read_frame(&mut io).await {
+    while let Ok(Ok(body)) = tokio::time::timeout(patience, read_frame(&mut io)).await {
         let Ok(message) = ObjectPieces::decode(&body) else {
             return;
         };
@@ -234,6 +253,45 @@ async fn read_pieces<T: AsyncRead + Unpin + Send>(
             message,
         });
     }
+}
+
+/// Keeps this node subscribed to `kind` at `peer`: opens a stream, reads it to its end or
+/// until it was [`QUIET`], and opens another.
+///
+/// A stream ends for reasons that pass — its connection closed while another to the peer
+/// stays, the peer has not moved to this fork yet, or it dropped the stream because several
+/// arrived at once — and for reasons that do not: the peer does not speak Waggle, or resets
+/// every stream. The two look the same from here, so the wait covers both: short enough at
+/// first to miss little, and longer with each failure, so that a peer that never accepts
+/// costs one stream every [`RENEW_AFTER_MAX`] at most. A reset is no fault of the peer's and
+/// has no other consequence.
+async fn subscribe(
+    mut control: Control,
+    peer: PeerId,
+    kind: GossipKind,
+    subscription: Vec<u8>,
+    events: mpsc::Sender<BeaconEvent>,
+) {
+    let mut wait = Duration::ZERO;
+    loop {
+        let started = Instant::now();
+        if let Ok(mut stream) = control.open_stream(peer, PROTOCOL).await
+            && write_frame(&mut stream, &subscription).await.is_ok()
+        {
+            read_pieces(stream, peer, kind, events.clone(), QUIET).await;
+        }
+        wait = next_wait(wait, started.elapsed());
+        // Spread, so that peers dropped together do not come back together.
+        tokio::time::sleep(wait.mul_f64(rand::random_range(1.0..2.0))).await;
+    }
+}
+
+/// The wait after a stream that `lasted` so long, when the one before it was `former`.
+fn next_wait(former: Duration, lasted: Duration) -> Duration {
+    if lasted >= RENEW_AFTER_MAX {
+        return RENEW_AFTER;
+    }
+    (former * 2).clamp(RENEW_AFTER, RENEW_AFTER_MAX)
 }
 
 /// What is written to each subscribed peer, with the number of the stream it goes on.
@@ -252,7 +310,7 @@ pub(super) struct Waggle {
     /// The channels joined over Waggle.
     kinds: Vec<GossipKind>,
     fork_digest: ForkDigest,
-    /// The streams opened, by the tasks that read them: ending one unsubscribes.
+    /// The subscriptions made, by the tasks that keep them: ending one unsubscribes.
     opened: HashMap<PeerId, Vec<tokio::task::AbortHandle>>,
     /// The peers that subscribed, shared with the tasks that hold their streams.
     subscribers: Arc<Mutex<Subscribers>>,
@@ -291,32 +349,23 @@ impl Waggle {
             .into_bytes()
     }
 
-    /// Subscribes to every joined channel at `peer`: a stream each, read to its end.
+    /// Subscribes to every joined channel at `peer`, and goes on doing so until the peer is
+    /// [`Waggle::disconnected`]. What was subscribed there before is replaced.
     pub(super) fn open(&mut self, peer: PeerId) {
-        for kind in self.kinds.clone() {
-            let mut control = self.control.clone();
-            let subscription = encode_subscription(&self.topic(kind));
-            let events = self.events.clone();
-            let task = tokio::spawn(async move {
-                let subscription = match subscription {
-                    Ok(subscription) => subscription,
-                    Err(error) => {
-                        tracing::warn!(%peer, %error, "failed to encode waggle subscription");
-                        return;
-                    }
-                };
-                let Ok(mut stream) = control.open_stream(peer, PROTOCOL).await else {
-                    return;
-                };
-                if write_frame(&mut stream, &subscription).await.is_ok() {
-                    read_pieces(stream, peer, kind, events).await;
+        self.close(&peer);
+        let tasks = self.kinds.iter().filter_map(|kind| {
+            let subscription = match encode_subscription(&self.topic(*kind)) {
+                Ok(subscription) => subscription,
+                Err(error) => {
+                    tracing::warn!(%peer, %error, "failed to encode waggle subscription");
+                    return None;
                 }
-            });
-            self.opened
-                .entry(peer)
-                .or_default()
-                .push(task.abort_handle());
-        }
+            };
+            let (control, events) = (self.control.clone(), self.events.clone());
+            Some(tokio::spawn(subscribe(control, peer, *kind, subscription, events)).abort_handle())
+        });
+        let tasks = tasks.collect();
+        self.opened.insert(peer, tasks);
     }
 
     /// Takes a stream `peer` opened: its subscription, then this node's messages for it
@@ -357,7 +406,8 @@ impl Waggle {
                 }
             };
             tokio::select! {
-                () = read_pieces(read, peer, kind, events) => {}
+                // A subscriber need not say anything.
+                () = read_pieces(read, peer, kind, events, Duration::MAX) => {}
                 () = writing => {}
             }
             // A later stream of the same peer and channel has taken the place: it stays.
@@ -379,9 +429,28 @@ impl Waggle {
         }
     }
 
-    /// Forgets the streams opened to `peer`, which its disconnection closed.
-    pub(super) fn close(&mut self, peer: &PeerId) {
-        self.opened.remove(peer);
+    /// Ends the subscriptions at `peer`. After its disconnection that has to come before
+    /// their tasks try again: opening a stream to a peer that is gone dials it.
+    fn close(&mut self, peer: &PeerId) {
+        for task in self.opened.remove(peer).into_iter().flatten() {
+            task.abort();
+        }
+    }
+
+    /// Forgets `peer` once its last connection has closed. The streams it opened are gone
+    /// with it, but a connection closed from this side does not end them.
+    pub(super) fn disconnected(&mut self, peer: &PeerId) {
+        self.close(peer);
+        held(&self.subscribers).retain(|(subscriber, kind), _| {
+            if subscriber == peer {
+                let _ = self.control_events.send(BeaconEvent::WaggleSubscription {
+                    kind: *kind,
+                    peer: *peer,
+                    subscribed: false,
+                });
+            }
+            subscriber != peer
+        });
     }
 
     /// Moves to `kinds` on `fork_digest`: the streams opened are closed, which
@@ -396,7 +465,7 @@ impl Waggle {
         if kinds == self.kinds && fork_digest == self.fork_digest {
             return;
         }
-        for (_, tasks) in self.opened.drain() {
+        for tasks in std::mem::take(&mut self.opened).into_values() {
             tasks.iter().for_each(tokio::task::AbortHandle::abort);
         }
         self.kinds = kinds;
@@ -415,7 +484,74 @@ mod subscription_tests;
 
 #[cfg(test)]
 mod tests {
+    use futures::{StreamExt, TryStreamExt};
+
     use super::*;
+
+    #[test]
+    fn should_wait_twice_as_long_each_time_until_a_stream_lasted() {
+        let short = Duration::from_secs(1);
+        let mut waits = vec![next_wait(Duration::ZERO, short)];
+        for _ in 0..7 {
+            waits.push(next_wait(waits[waits.len() - 1], short));
+        }
+        let millis: Vec<_> = waits.iter().map(Duration::as_millis).collect();
+        let doubled = [500, 1000, 2000, 4000, 8000, 16_000, 32_000, 32_000];
+        assert_eq!(millis, doubled);
+        assert_eq!(next_wait(RENEW_AFTER_MAX, RENEW_AFTER_MAX), RENEW_AFTER);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn should_give_a_subscription_up_when_it_was_quiet_for_three_and_a_half_slots() {
+        let message = ObjectPieces {
+            object_id: vec![1],
+            metadata: None,
+            pieces: None,
+        };
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &message.encode()).await.unwrap();
+        let slot = Duration::from_secs(12);
+        // Five messages, one every second slot, and then nothing.
+        let frames = futures::stream::repeat(frame)
+            .take(5)
+            .then(async |frame| {
+                tokio::time::sleep(2 * slot).await;
+                Ok::<_, io::Error>(frame)
+            })
+            .chain(futures::stream::pending());
+        let stream = Box::pin(frames).into_async_read();
+        let (events, mut heard) = mpsc::channel(8);
+        let kind = GossipKind::AggregateAndProof;
+        let started = Instant::now();
+        read_pieces(stream, PeerId::random(), kind, events, QUIET).await;
+        assert_eq!(
+            started.elapsed().as_secs(),
+            (5 * 2 * slot + QUIET).as_secs()
+        );
+        assert_eq!(std::iter::from_fn(|| heard.try_recv().ok()).count(), 5);
+    }
+
+    #[tokio::test]
+    async fn should_replace_the_subscription_at_a_peer_when_it_is_made_again() {
+        let control = libp2p_stream::Behaviour::new().new_control();
+        let (events, _events) = mpsc::channel(1);
+        let (control_events, _control_events) = mpsc::unbounded_channel();
+        let kinds = vec![GossipKind::AggregateAndProof];
+        let mut waggle = Waggle::new(control, kinds, [1; 4], events, control_events).unwrap();
+        let peer = PeerId::random();
+        waggle.open(peer);
+        let former = waggle.opened[&peer][0].clone();
+        waggle.open(peer);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !former.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the former subscription goes on");
+        assert_eq!(waggle.opened[&peer].len(), 1);
+        assert!(!waggle.opened[&peer][0].is_finished());
+    }
 
     #[test]
     fn should_encode_the_two_messages_as_the_schema_numbers_their_fields() {

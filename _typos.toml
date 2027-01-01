@@ -13,8 +13,9 @@ extend-exclude = [
 
 [default]
 # ENR records are base64url and land in tests as real-world samples; any 2-4 letter run inside
-# one is noise to a spell-checker, not a word.
-extend-ignore-re = ["enr:-[A-Za-z0-9_-]+"]
+# one is noise to a spell-checker, not a word. The same goes for secp256k1 peer ids, which are
+# base58 and all start alike.
+extend-ignore-re = ["enr:-[A-Za-z0-9_-]+", "16Uiu2HA[A-Za-z0-9]+"]
 
 [default.extend-words]
 # "ser" — serialization abbreviation (mermaid node IDs, serde ser/de), not a typo of "set".
