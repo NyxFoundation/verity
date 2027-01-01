@@ -19,7 +19,7 @@ const ELSEWHERE: Slot = Slot(10);
 const STAGE: Duration = Duration::from_secs(20);
 const GENESIS_ROOT: Bytes32 = [7; 32];
 
-fn spec() -> NetworkSpec {
+pub(super) fn spec() -> NetworkSpec {
     NetworkSpec {
         gloas_fork_version: [0x80, 0, 0, 0x38],
         gloas_fork_epoch: 0,

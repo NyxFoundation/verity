@@ -7,7 +7,7 @@
 //!
 //! | When in the slot | Duty |
 //! |---|---|
-//! | start | announce proposer preferences (once an epoch, when a target gas limit is set); propose: have the engine build a payload, sign the block around its bid — or around a builder's that pays more — then publish the payload's data columns and reveal it in an envelope |
+//! | start | announce proposer preferences (once an epoch, when a target gas limit is set); propose: have the engine build a payload, sign the block around its bid — or around a builder's that pays more — then, once peers had time to import the block, reveal the payload in an envelope and publish its data columns |
 //! | 25 % (`ATTESTATION_DUE_BPS_GLOAS`) | attest to the head; sign the head root as a sync-committee member |
 //! | 50 % (`AGGREGATE_DUE_BPS_GLOAS`, `CONTRIBUTION_DUE_BPS_GLOAS`) | as a selected aggregator, broadcast the committee's aggregate or the sync subcommittee's contribution |
 //! | 75 % (`PAYLOAD_ATTESTATION_DUE_BPS`) | as a PTC member, say whether the slot's payload was seen in time and its data is here |
@@ -30,7 +30,6 @@ use std::sync::Arc;
 use libssz::SszEncode;
 use tokio::sync::{Mutex, watch};
 use verity_chain::beacon::Bls as _;
-use verity_chain::beacon::das;
 use verity_chain::beacon::fork_choice::{ATTESTATION_DUE_BPS, PAYLOAD_ATTESTATION_DUE_BPS};
 use verity_chain::beacon::gossip::SEEN;
 use verity_chain::beacon::helpers::{
@@ -45,11 +44,10 @@ use verity_chain::beacon::woof;
 use verity_crypto::kzg::Kzg;
 use verity_p2p::beacon::{BeaconHandle, GossipKind, GossipTopic};
 use verity_types::beacon::{
-    AggregateAndProof, Attestation, AttestationProof, ContributionAndProof, DataColumnSidecar,
-    Epoch, ExecutionAddress, KzgProof, NUMBER_OF_COLUMNS, PayloadAttestationMessage,
-    SignedAggregateAndProof, SignedBeaconBlock, SignedContributionAndProof,
-    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SingleAttestation,
-    SyncAggregatorSelectionData, SyncCommitteeMessage,
+    AggregateAndProof, Attestation, AttestationProof, ContributionAndProof, Epoch,
+    ExecutionAddress, PayloadAttestationMessage, SignedAggregateAndProof, SignedBeaconBlock,
+    SignedContributionAndProof, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
+    SingleAttestation, SyncAggregatorSelectionData, SyncCommitteeMessage,
 };
 use verity_types::{Bytes32, Slot, ValidatorIndex};
 
@@ -58,6 +56,10 @@ use super::config::{ForkDigests, epoch_of};
 use super::engine::EngineClient;
 use super::signer::Signer;
 use super::woof::WoofHandle;
+
+mod reveal;
+
+use reveal::Reveal;
 
 /// Gwei to wei: a bid's value is in the one, the engine's block value in the other.
 const WEI_PER_GWEI: u128 = 1_000_000_000;
@@ -566,93 +568,21 @@ impl Duties {
             return Ok(());
         }
 
-        // Published before this node has checked its own columns, unlike the block: the
-        // check costs seconds for a full block's blobs, the payload is due at the PTC's
-        // deadline, and what it could find — an engine whose proofs do not match its own
-        // blobs — every other node finds too, and leaves the payload out as if it had
-        // never been revealed.
-        let kept = if built.blobs.is_empty() {
-            Vec::new()
-        } else {
-            self.publish_columns(root, slot, built.blobs, &built.cell_proofs)
-                .await?
-        };
-        self.publish(
-            GossipKind::ExecutionPayload,
-            "payload envelope",
+        // Its own task: the slot's next duties do not wait for it.
+        let reveal = Reveal {
+            clock: self.clock.clone(),
+            chain: self.chain.clone(),
+            network: self.network.clone(),
+            fork_digests: self.fork_digests.clone(),
+            kzg: Arc::clone(&self.kzg),
             slot,
-            signed_envelope.to_ssz(),
-        )
-        .await;
-        for sidecar in kept {
-            let index = sidecar.index;
-            if let Err(reason) = self.chain.submit(Gossip::Column(sidecar, None)).await
-                && reason != SEEN
-            {
-                tracing::warn!(slot = slot.0, index, %reason, "own data column refused");
-            }
-        }
-        self.chain
-            .import_envelope(signed_envelope.clone())
-            .await
-            .map_err(|reason| format!("own payload rejected: {reason}"))?;
-        tracing::info!(
-            slot = slot.0,
-            block_hash = %hex::encode(signed_envelope.message.payload.block_hash),
-            transactions = signed_envelope.message.payload.transactions.len(),
-            "payload revealed"
-        );
+            block_root: root,
+            envelope: signed_envelope,
+            blobs: built.blobs,
+            cell_proofs: built.cell_proofs,
+        };
+        tokio::spawn(reveal.run());
         Ok(())
-    }
-
-    /// The sidecars of a self-built payload's blobs: every column is published, and the
-    /// ones this node keeps are returned for the chain task — its own payload waits for
-    /// them like anyone's.
-    async fn publish_columns(
-        &self,
-        block_root: Bytes32,
-        slot: Slot,
-        blobs: Vec<Vec<u8>>,
-        cell_proofs: &[KzgProof],
-    ) -> Result<Vec<DataColumnSidecar>, String> {
-        let columns = NUMBER_OF_COLUMNS as usize;
-        if cell_proofs.len() != blobs.len() * columns {
-            return Err("the engine's blobs bundle does not hold a proof per cell".to_string());
-        }
-        let blob_count = blobs.len();
-        let kzg = Arc::clone(&self.kzg);
-        let cells = tokio::task::spawn_blocking(move || {
-            blobs
-                .iter()
-                .map(|blob| kzg.compute_cells(blob))
-                .collect::<Option<Vec<_>>>()
-        })
-        .await
-        .ok()
-        .flatten()
-        .ok_or("the engine's blobs cannot be extended into cells")?;
-        let proofs: Vec<Vec<KzgProof>> = cell_proofs.chunks(columns).map(<[_]>::to_vec).collect();
-
-        let mut published = 0usize;
-        let mut kept = Vec::new();
-        for sidecar in das::sidecars(block_root, slot, &cells, &proofs) {
-            // A subnet none of this node's peers is on has nobody to publish to.
-            let kind = GossipKind::DataColumnSidecar(sidecar.index as u8);
-            let topic = GossipTopic::new(kind, self.fork_digests.at(slot));
-            if self.network.publish(topic, sidecar.to_ssz()).await.is_ok() {
-                published += 1;
-            }
-            if self.chain.custody().contains(&sidecar.index) {
-                kept.push(sidecar);
-            }
-        }
-        tracing::info!(
-            slot = slot.0,
-            blobs = blob_count,
-            published,
-            "data columns published"
-        );
-        Ok(kept)
     }
 
     /// The attestation and the sync-committee message, a quarter into the slot.
