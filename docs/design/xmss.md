@@ -421,23 +421,36 @@ Verity follower without keys or engine, peered with both.
 - **Silver received no aggregate after the first such change**, from the other Silver node
   either. It accepts subscriptions to the new topic. It opened no stream of its own at the
   change; after a later new connection it opened some, again and again at doubling
-  intervals, which looks like subscriptions to the old topic being refused (the topic was
-  not logged). Whether it does so at the fork itself is not known.
+  intervals, for the old topic (below). Whether it does so at the fork itself is not known.
 - The follower was then killed and started again with its key, inside the ten seconds its
   old QUIC connection takes to fail. The other Verity node subscribed at it again when that
   connection was gone, and aggregates arrived from it from the next slot on.
-- **Silver drops whatever Verity says on Waggle after such a change**, with `why="fork
-  digest"` in its log. A node writes for a peer on the stream that peer opened, and the one
-  Silver opened belongs to the old digest. So Verity's aggregates do not count there, and
-  its requests are not answered: Silver pushes 42 or 43 of the 64 chunks to each of three
-  peers, and what the others do not make up stays missing. Two Verity nodes that exchange
-  chunks completed an aggregate in 372 of 529 slots that had Silver's alone, against 33 of
-  33 before the change (in the run below). Votes still come over gossip.
-- **For six and a half hours on a network set up the same way** (2027-01-01, slots 6 to
-  1,947, both changes in it). No connection was lost, and every epoch was finalized in turn. 618 of 624
-  blocks Verity proposed were canonical: all 543 from epoch 7 on, and six lost before it,
-  while other work kept the machine busy. Five of those followed a block of its own that
-  was published 6.5 to 10.2 s into the slot.
+- **Silver stays on the topic of the digest it started with** (2027-01-01, #112). A bare
+  libp2p peer read the topic of each stream Silver opened: the old one on a new connection,
+  and the old one again each of the four times its stream was closed. A Silver node that was
+  restarted after the change named the new one. So until a restart it takes nobody's
+  aggregates, and drops what comes on the old topic (`why="fork digest"`), as EIP-8529 has
+  it. It goes on pushing its own to whoever subscribes to the new topic.
+- **Verity took the old subscription for one to the new topic**, which Waggle forbids: it
+  wrote the new topic's messages on the old topic's stream, and asked Silver for chunks
+  there. Each of those requests kept the chunk from being asked of another peer for about
+  0.76 s. Beside a second Verity node it completed an aggregate in 59 of 86 slots that had
+  Silver's alone, after a median of 821 ms, where before the change it was all of them
+  after 28 ms. Votes came over gossip, so blocks and finality did not suffer.
+
+  A peer is now subscribed to the topic its stream names and to no other. After a move the
+  streams to the old topic are left open and unused: closing them is the peers' to do, and
+  Silver would open them again. Chunks are asked of subscribed peers alone.
+  With that, on the same setup, Verity completed one in all 73 such slots after the change,
+  after a median of 65 ms, and lost none in the slots around it. Neither Silver node had a
+  message of Verity's to drop, and no stream was opened in turns. When one Silver node was
+  restarted it took Verity's aggregates again, 83 of them in the 90 slots left. The other,
+  once it was connected anew, asked for the old topic about every 32 s and was refused.
+- **For six and a half hours on a network set up the same way** (2027-01-01, before that
+  fix, slots 6 to 1,947, both changes in it). No connection was lost, and every epoch was
+  finalized in turn. 618 of 624 blocks Verity proposed were canonical: all 543 from epoch 7
+  on, and six lost before it, while other work kept the machine busy. Five of those followed
+  a block of its own that was published 6.5 to 10.2 s into the slot.
 
 ## Compared with the specification again
 

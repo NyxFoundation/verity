@@ -33,6 +33,14 @@
 //! A peer counts as subscribed while a stream it opened for the topic is open, and that
 //! is exactly while there is a stream to write to it on.
 //!
+//! # After a move to another fork digest
+//!
+//! A stream belongs to the topic it was opened for, and a piece "MUST be disseminated
+//! through the corresponding topic stream". So the peers that subscribed before the move
+//! are no subscribers any more until they open a stream for the new topic, and nothing is
+//! written on the old one. It is left open, because to unsubscribe is the peer's to do:
+//! one that does not move would only open it again, for the old topic.
+//!
 //! # Framing
 //!
 //! Not in the draft either: every message is prefixed with its length as an unsigned
@@ -312,16 +320,21 @@ async fn subscribe(
     mut control: Control,
     peer: PeerId,
     kind: GossipKind,
-    subscription: Vec<u8>,
+    subscription: impl Fn() -> io::Result<Vec<u8>>,
     events: mpsc::Sender<BeaconEvent>,
 ) {
     let mut wait = Duration::ZERO;
     loop {
         let started = Instant::now();
-        if let Ok(mut stream) = control.open_stream(peer, PROTOCOL).await
-            && write_frame(&mut stream, &subscription).await.is_ok()
-        {
-            read_pieces(stream, peer, kind, events.clone(), QUIET).await;
+        match subscription() {
+            Ok(subscription) => {
+                if let Ok(mut stream) = control.open_stream(peer, PROTOCOL).await
+                    && write_frame(&mut stream, &subscription).await.is_ok()
+                {
+                    read_pieces(stream, peer, kind, events.clone(), QUIET).await;
+                }
+            }
+            Err(error) => tracing::warn!(%peer, %error, "failed to encode waggle subscription"),
         }
         wait = next_wait(wait, started.elapsed());
         // Spread, so that peers dropped together do not come back together.
@@ -337,8 +350,32 @@ fn next_wait(former: Duration, lasted: Duration) -> Duration {
     (former * 2).clamp(RENEW_AFTER, RENEW_AFTER_MAX)
 }
 
-/// What is written to each subscribed peer, with the number of the stream it goes on.
-type Subscribers = HashMap<(PeerId, GossipKind), (u64, mpsc::UnboundedSender<ObjectPieces>)>;
+/// What is written to peers, by peer and channel, with the number of the stream it goes on.
+type Streams = HashMap<(PeerId, GossipKind), (u64, mpsc::UnboundedSender<ObjectPieces>)>;
+
+/// The streams peers opened.
+#[derive(Default)]
+struct Subscribers {
+    /// How often the node moved. A subscription read across a move is to a topic it left.
+    moves: u64,
+    /// Those to the topics the node is on: the peers that are subscribed.
+    joined: Streams,
+    /// Those to topics it left. Nothing is written on them, but dropping one closes it.
+    left: Streams,
+}
+
+impl Subscribers {
+    /// Takes stream `number` out once it has ended. Returns whether the peer was subscribed
+    /// with it: a later stream that took its place stays.
+    fn ended(&mut self, stream: &(PeerId, GossipKind), number: u64) -> bool {
+        let remove = |streams: &mut Streams| {
+            let held = streams.get(stream).is_some_and(|(held, _)| *held == number);
+            held && streams.remove(stream).is_some()
+        };
+        remove(&mut self.left);
+        remove(&mut self.joined)
+    }
+}
 
 fn held(subscribers: &Mutex<Subscribers>) -> std::sync::MutexGuard<'_, Subscribers> {
     subscribers.lock().unwrap_or_else(PoisonError::into_inner)
@@ -396,16 +433,11 @@ impl Waggle {
     /// [`Waggle::disconnected`]. What was subscribed there before is replaced.
     pub(super) fn open(&mut self, peer: PeerId) {
         self.close(&peer);
-        let tasks = self.kinds.iter().filter_map(|kind| {
-            let subscription = match encode_subscription(&self.topic(*kind)) {
-                Ok(subscription) => subscription,
-                Err(error) => {
-                    tracing::warn!(%peer, %error, "failed to encode waggle subscription");
-                    return None;
-                }
-            };
+        let tasks = self.kinds.iter().map(|kind| {
+            let topic = self.topic(*kind);
+            let subscription = move || encode_subscription(&topic);
             let (control, events) = (self.control.clone(), self.events.clone());
-            Some(tokio::spawn(subscribe(control, peer, *kind, subscription, events)).abort_handle())
+            tokio::spawn(subscribe(control, peer, *kind, subscription, events)).abort_handle()
         });
         let tasks = tasks.collect();
         self.opened.insert(peer, tasks);
@@ -422,6 +454,7 @@ impl Waggle {
         let events = self.events.clone();
         let control_events = self.control_events.clone();
         let subscribers = Arc::clone(&self.subscribers);
+        let moves = held(&subscribers).moves;
         self.accepted += 1;
         let number = self.accepted;
         tokio::spawn(async move {
@@ -438,8 +471,15 @@ impl Waggle {
                 subscribed,
             };
             let (sender, messages) = mpsc::unbounded_channel::<ObjectPieces>();
-            held(&subscribers).insert((peer, kind), (number, sender));
-            let _ = control_events.send(subscription(true));
+            {
+                let mut subscribers = held(&subscribers);
+                if subscribers.moves != moves {
+                    return;
+                }
+                subscribers.left.remove(&(peer, kind));
+                subscribers.joined.insert((peer, kind), (number, sender));
+                let _ = control_events.send(subscription(true));
+            }
             let (read, write) = stream.split();
             let writing = write_pieces(write, messages, peer);
             tokio::select! {
@@ -447,13 +487,8 @@ impl Waggle {
                 () = read_pieces(read, peer, kind, events, Duration::MAX) => {}
                 () = writing => {}
             }
-            // A later stream of the same peer and channel has taken the place: it stays.
             let mut subscribers = held(&subscribers);
-            if subscribers
-                .get(&(peer, kind))
-                .is_some_and(|(held, _)| *held == number)
-            {
-                subscribers.remove(&(peer, kind));
+            if subscribers.ended(&(peer, kind), number) {
                 let _ = control_events.send(subscription(false));
             }
         });
@@ -461,7 +496,7 @@ impl Waggle {
 
     /// Queues `message` on the stream `peer` subscribed to `kind` with.
     pub(super) fn send(&self, kind: GossipKind, peer: PeerId, message: ObjectPieces) {
-        if let Some((_, subscriber)) = held(&self.subscribers).get(&(peer, kind)) {
+        if let Some((_, subscriber)) = held(&self.subscribers).joined.get(&(peer, kind)) {
             let _ = subscriber.send(message);
         }
     }
@@ -478,21 +513,29 @@ impl Waggle {
     /// with it, but a connection closed from this side does not end them.
     pub(super) fn disconnected(&mut self, peer: &PeerId) {
         self.close(peer);
-        held(&self.subscribers).retain(|(subscriber, kind), _| {
+        let mut subscribers = held(&self.subscribers);
+        subscribers
+            .left
+            .retain(|(subscriber, _), _| subscriber != peer);
+        subscribers.joined.retain(|(subscriber, kind), _| {
             if subscriber == peer {
-                let _ = self.control_events.send(BeaconEvent::WaggleSubscription {
-                    kind: *kind,
-                    peer: *peer,
-                    subscribed: false,
-                });
+                self.unsubscribed(*peer, *kind);
             }
             subscriber != peer
         });
     }
 
+    fn unsubscribed(&self, peer: PeerId, kind: GossipKind) {
+        let _ = self.control_events.send(BeaconEvent::WaggleSubscription {
+            kind,
+            peer,
+            subscribed: false,
+        });
+    }
+
     /// Moves to `kinds` on `fork_digest`: the streams opened are closed, which
     /// unsubscribes, and one is opened to each of `peers` for each channel. The streams
-    /// peers opened are theirs to close.
+    /// peers opened are theirs to close, and no longer subscribe them.
     pub(super) fn rejoin(
         &mut self,
         kinds: Vec<GossipKind>,
@@ -505,10 +548,25 @@ impl Waggle {
         for tasks in std::mem::take(&mut self.opened).into_values() {
             tasks.iter().for_each(tokio::task::AbortHandle::abort);
         }
+        self.leave(|kind| fork_digest != self.fork_digest || !kinds.contains(&kind));
         self.kinds = kinds;
         self.fork_digest = fork_digest;
         for peer in peers {
             self.open(peer);
+        }
+    }
+
+    /// Ends what peers subscribed to with the channels the node is `leaving`.
+    fn leave(&self, leaving: impl Fn(GossipKind) -> bool) {
+        let mut subscribers = held(&self.subscribers);
+        subscribers.moves += 1;
+        let (left, joined): (Streams, Streams) = std::mem::take(&mut subscribers.joined)
+            .into_iter()
+            .partition(|((_, kind), _)| leaving(*kind));
+        subscribers.joined = joined;
+        for (stream, writer) in left {
+            self.unsubscribed(stream.0, stream.1);
+            subscribers.left.insert(stream, writer);
         }
     }
 }
@@ -571,6 +629,27 @@ mod tests {
             (5 * 2 * slot + QUIET).as_secs()
         );
         assert_eq!(std::iter::from_fn(|| heard.try_recv().ok()).count(), 5);
+    }
+
+    /// Encoding fails for want of memory at most, which passes like the other reasons a
+    /// subscription is not made.
+    #[tokio::test(start_paused = true)]
+    async fn should_try_again_when_a_subscription_cannot_be_encoded() {
+        let control = libp2p_stream::Behaviour::new().new_control();
+        let (events, _events) = mpsc::channel(1);
+        let tries = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let count = Arc::clone(&tries);
+        let encode = move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(io::Error::other("no memory"))
+        };
+        let kind = GossipKind::AggregateAndProof;
+        let subscribing = subscribe(control, PeerId::random(), kind, encode, events);
+        let ended = tokio::time::timeout(Duration::from_secs(10), subscribing).await;
+        assert!(ended.is_err(), "gave up");
+        // After 0.5, 1, 2 and 4 seconds at the soonest, and twice that at the latest.
+        let tries = tries.load(std::sync::atomic::Ordering::Relaxed);
+        assert!((3..=5).contains(&tries), "tried {tries} times in 10 s");
     }
 
     #[tokio::test]

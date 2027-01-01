@@ -374,9 +374,11 @@ The fork after Heze, on top of the Heze node and in the same modules. The design
     read a reset as a fault of the peer's. One that brings nothing for three and a half
     slots is opened again as well: that is the only way a dead TCP connection is noticed.
     Keep that off a whole number of slots, or the gap falls on the next aggregate.
-  - **Silver drops what Verity says on Waggle after a change of fork digest** (`why="fork
-    digest"` in its log), because Verity writes on the stream Silver opened before it, and
-    Silver opens no other. Requests go unanswered, and some aggregates stay incomplete.
+  - **Silver stays on the Waggle topic of the digest it started with** (#112). After a
+    change of fork digest it takes no aggregate from anybody until it is restarted. Verity
+    cannot cure that: when its stream is closed, Silver opens another for the old topic. So
+    a stream a peer opened counts for the topic it names alone. After a move nothing is
+    written on it, it is left open, and the peer is asked for no chunk.
   - Seen on the devnet, both ways: Verity verifies Silver's aggregates, and Silver logs
     Verity's whole (`aggregate from segments … received=64`). To check again:
     `RUST_LOG=info,verity_node::beacon::woof=debug` prints `aggregate pushed` and
