@@ -478,7 +478,7 @@ async fn should_settle_on_the_topic_in_force_with_a_peer_that_keeps_one_subscrip
 }
 
 /// Publishes until the queue to the only peer has no room.
-async fn fill_the_gossip_queue(node: &BeaconHandle, kind: GossipKind) {
+async fn fill_the_gossip_queue(node: &BeaconHandle, topic: GossipTopic) {
     let mut noise = 1u32;
     timeout(STAGE_TIMEOUT, async {
         loop {
@@ -490,7 +490,7 @@ async fn fill_the_gossip_queue(node: &BeaconHandle, kind: GossipKind) {
                 noise.to_le_bytes()
             });
             match node
-                .publish(kind, payload.take(4096).flatten().collect())
+                .publish(topic, payload.take(4096).flatten().collect())
                 .await
             {
                 Ok(()) => {}
@@ -511,7 +511,11 @@ async fn carry_waggle_past_a_full_gossip_queue(listen: &str) {
     let mut to_node = peer.subscribe().await;
     assert!(subscribed(&mut events).await);
     let _unread = peer.join_and_never_read(GossipKind::BeaconBlock).await;
-    fill_the_gossip_queue(&node, GossipKind::BeaconBlock).await;
+    fill_the_gossip_queue(
+        &node,
+        GossipTopic::new(GossipKind::BeaconBlock, FORK_DIGEST),
+    )
+    .await;
 
     node.waggle(on(FORK_DIGEST), peer.id, about(1))
         .await

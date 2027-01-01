@@ -99,14 +99,13 @@ pub struct BeaconConfig {
     pub keypair: Keypair,
     /// Addresses to listen on, e.g. `/ip4/0.0.0.0/tcp/9000` and `/ip4/0.0.0.0/udp/9001/quic-v1`.
     pub listen: Vec<Multiaddr>,
-    /// The digest of the fork the node is on: the topic segment, and the context of every
-    /// block chunk it expects.
+    /// The digest in force: of the Waggle topics joined, the one insisted on (`waggle`).
     pub fork_digest: ForkDigest,
     /// Peers to dial at startup.
     pub peers: Vec<Multiaddr>,
-    /// The gossip channels to join: [`GossipKind::ALL`], and whichever subnets the node
-    /// serves.
-    pub topics: Vec<GossipKind>,
+    /// The gossip topics to join: [`GossipKind::ALL`], and whichever subnets the node
+    /// serves. They may be of other digests than `fork_digest`.
+    pub topics: Vec<GossipTopic>,
     /// The topics to join over Waggle, whose channels are not on gossipsub (`waggle`). They
     /// may be of other digests than `fork_digest`.
     pub waggle: Vec<GossipTopic>,
@@ -119,7 +118,8 @@ pub struct BeaconConfig {
 }
 
 impl BeaconConfig {
-    /// A configuration with the tunables at their defaults.
+    /// A configuration on the global topics of `fork_digest`, with the tunables at their
+    /// defaults.
     #[must_use]
     pub fn new(keypair: Keypair, listen: Vec<Multiaddr>, fork_digest: ForkDigest) -> Self {
         Self {
@@ -127,7 +127,9 @@ impl BeaconConfig {
             listen,
             fork_digest,
             peers: Vec::new(),
-            topics: GossipKind::ALL.to_vec(),
+            topics: GossipKind::ALL
+                .map(|kind| GossipTopic::new(kind, fork_digest))
+                .to_vec(),
             waggle: Vec::new(),
             metadata: MetaData::default(),
             command_buffer: 64,

@@ -1,6 +1,6 @@
 ---
 title: Heze
-last_updated: 2026-12-22
+last_updated: 2027-01-01
 tags:
   - heze
   - gloas
@@ -91,8 +91,8 @@ slot, and a received chunk is accepted when its digest is one of the network's (
 container says by itself which fork it is).
 
 **Gossip topics move at the fork** (since 2026-12-22; `docs/design/xmss.md`, decision 7).
-The peer task leaves the old digest's channels and joins the new one's at the fork's
-first slot, for a blob-parameter-only fork as well. Before that a node running across a
+The peer task joins the new digest's channels an epoch ahead and leaves the old one's two
+epochs after, for a blob-parameter-only fork as well. Before that a node running across a
 fork heard nothing on gossip until it was restarted, which is how the devnet run below
 crossed it. The move has unit tests and has not yet been run across a live fork.
 

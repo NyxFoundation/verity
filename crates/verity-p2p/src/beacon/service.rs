@@ -39,7 +39,7 @@ use verity_types::beacon::ForkDigest;
 use super::BeaconConfig;
 use super::behaviour::{Behaviour, BehaviourEvent};
 use super::messages::{MetaData, Protocol, Request, Response, Status};
-use super::topic::{GossipKind, GossipTopic};
+use super::topic::GossipTopic;
 use super::waggle::{ObjectPieces, Waggle};
 use crate::config::MAX_PAYLOAD_SIZE;
 use crate::error::{BuildError, CommandError, PublishError, RequestError};
@@ -119,12 +119,12 @@ pub enum BeaconEvent {
         /// Where the answer goes.
         channel: StatusChannel,
     },
-    /// A gossip message on a subscribed topic of this fork: uncompressed SSZ, undecoded
+    /// A gossip message on a subscribed topic: uncompressed SSZ, undecoded
     /// and unvalidated. It is forwarded to no one until [`BeaconHandle::report`] is called
     /// with `id` and `source`.
     Gossip {
-        /// The channel it arrived on.
-        kind: GossipKind,
+        /// The topic it arrived on.
+        topic: GossipTopic,
         /// The peer that forwarded it.
         source: PeerId,
         /// The message ID, which the verdict is reported under.
@@ -173,7 +173,7 @@ enum Command {
         accept: bool,
     },
     Publish {
-        kind: GossipKind,
+        topic: GossipTopic,
         payload: Vec<u8>,
         reply: oneshot::Sender<Result<(), PublishError>>,
     },
@@ -187,7 +187,7 @@ enum Command {
     },
     Rejoin {
         fork_digest: ForkDigest,
-        topics: Vec<GossipKind>,
+        topics: Vec<GossipTopic>,
         waggle: Vec<GossipTopic>,
         metadata: MetaData,
     },
@@ -265,13 +265,13 @@ impl BeaconHandle {
         self.send(Command::Report { id, source, accept }).await
     }
 
-    /// Publishes uncompressed SSZ bytes this node originated on a gossip channel of its
-    /// fork. A subnet the node has not joined is reached through the peers that have.
-    pub async fn publish(&self, kind: GossipKind, payload: Vec<u8>) -> Result<(), PublishError> {
+    /// Publishes uncompressed SSZ bytes this node originated on `topic`. A topic the node
+    /// has not joined is reached through the peers that have.
+    pub async fn publish(&self, topic: GossipTopic, payload: Vec<u8>) -> Result<(), PublishError> {
         let (reply, response) = oneshot::channel();
         self.commands
             .send(Command::Publish {
-                kind,
+                topic,
                 payload,
                 reply,
             })
@@ -301,14 +301,14 @@ impl BeaconHandle {
         self.send(Command::Disconnect { peer }).await
     }
 
-    /// Moves the node to `fork_digest`: leaves the channels it is on, joins `topics` on
-    /// the new digest and answers `MetaData` requests with `metadata` from now on. Over
-    /// Waggle it is on the topics of `waggle`, which may be of other digests too. What a fork changes on the wire, and what a rotation of the
-    /// subnets joined does. Channels that stay — same kind, same digest — are not left.
+    /// Puts the node on `topics` and no others over gossip, and on those of `waggle` over
+    /// Waggle; both may be of other digests than `fork_digest`, the one in force. It answers
+    /// `MetaData` requests with `metadata` from now on. A topic it is on already is not left
+    /// and joined again: its mesh is kept.
     pub async fn rejoin(
         &self,
         fork_digest: ForkDigest,
-        topics: Vec<GossipKind>,
+        topics: Vec<GossipTopic>,
         waggle: Vec<GossipTopic>,
         metadata: MetaData,
     ) -> Result<(), CommandError> {
@@ -350,8 +350,7 @@ pub async fn spawn(
             .listen_on(address.clone())
             .map_err(|e| BuildError::Listen(format!("{address}: {e}")))?;
     }
-    for kind in config.topics.iter().copied() {
-        let topic = GossipTopic::new(kind, config.fork_digest);
+    for topic in &config.topics {
         swarm
             .behaviour_mut()
             .gossipsub
@@ -383,7 +382,6 @@ pub async fn spawn(
         events: event_tx,
         control_events: control_tx,
         pending: HashMap::new(),
-        fork_digest: config.fork_digest,
         topics: config.topics,
         metadata: config.metadata,
         waggle,
@@ -447,9 +445,8 @@ struct Service {
     control_events: mpsc::UnboundedSender<BeaconEvent>,
     pending:
         HashMap<(Protocol, OutboundRequestId), oneshot::Sender<Result<Response, RequestError>>>,
-    fork_digest: ForkDigest,
-    /// The channels joined, on `fork_digest`.
-    topics: Vec<GossipKind>,
+    /// The gossip topics joined.
+    topics: Vec<GossipTopic>,
     metadata: MetaData,
     waggle: Waggle,
     counters: Arc<NetworkCounters>,
@@ -534,11 +531,11 @@ impl Service {
             Command::Respond { channel, response } => self.respond(channel, response),
             Command::Report { id, source, accept } => self.report(&id, &source, accept),
             Command::Publish {
-                kind,
+                topic,
                 payload,
                 reply,
             } => {
-                let _ = reply.send(self.publish(kind, &payload));
+                let _ = reply.send(self.publish(topic, &payload));
             }
             Command::Waggle {
                 topic,
@@ -554,40 +551,31 @@ impl Service {
                 waggle,
                 metadata,
             } => {
-                self.rejoin(fork_digest, topics, metadata);
+                self.rejoin(topics, metadata);
                 let peers: Vec<PeerId> = self.swarm.connected_peers().copied().collect();
                 self.waggle.rejoin(waggle, fork_digest, peers.into_iter());
             }
         }
     }
 
-    fn rejoin(&mut self, fork_digest: ForkDigest, topics: Vec<GossipKind>, metadata: MetaData) {
-        let moved = fork_digest != self.fork_digest;
+    fn rejoin(&mut self, topics: Vec<GossipTopic>, metadata: MetaData) {
         let gossipsub = &mut self.swarm.behaviour_mut().gossipsub;
-        for kind in &self.topics {
-            if moved || !topics.contains(kind) {
-                let topic = GossipTopic::new(*kind, self.fork_digest);
-                gossipsub.unsubscribe(&IdentTopic::new(topic.to_string()));
-            }
+        for topic in topics.iter().filter(|topic| !self.topics.contains(topic)) {
+            // Refused only by the topic filter, which allows every topic of this network
+            // (`gossip::limits`).
+            let _ = gossipsub.subscribe(&IdentTopic::new(topic.to_string()));
         }
-        for kind in &topics {
-            if moved || !self.topics.contains(kind) {
-                let topic = GossipTopic::new(*kind, fork_digest);
-                // Refused only by the topic filter, which allows every topic of this network
-                // (`gossip::limits`).
-                let _ = gossipsub.subscribe(&IdentTopic::new(topic.to_string()));
-            }
+        for topic in self.topics.iter().filter(|topic| !topics.contains(topic)) {
+            gossipsub.unsubscribe(&IdentTopic::new(topic.to_string()));
         }
-        self.fork_digest = fork_digest;
         self.topics = topics;
         self.metadata = metadata;
     }
 
-    fn publish(&mut self, kind: GossipKind, payload: &[u8]) -> Result<(), PublishError> {
+    fn publish(&mut self, topic: GossipTopic, payload: &[u8]) -> Result<(), PublishError> {
         if payload.len() > MAX_PAYLOAD_SIZE {
             return Err(PublishError::PayloadTooLarge);
         }
-        let topic = GossipTopic::new(kind, self.fork_digest);
         self.swarm
             .behaviour_mut()
             .gossipsub
@@ -765,9 +753,8 @@ impl Service {
         id: &MessageId,
         message: &gossipsub::Message,
     ) -> bool {
-        let topic = GossipTopic::parse(message.topic.as_str())
-            .filter(|topic| topic.fork_digest == self.fork_digest);
-        let Some(topic) = topic else {
+        // Gossipsub hands out only what came on a topic the node is on.
+        let Some(topic) = GossipTopic::parse(message.topic.as_str()) else {
             self.counters.gossip_invalid.fetch_add(1, Ordering::Relaxed);
             return false;
         };
@@ -776,7 +763,7 @@ impl Service {
             return false;
         };
         let event = BeaconEvent::Gossip {
-            kind: topic.kind,
+            topic,
             source,
             id: id.clone(),
             payload,

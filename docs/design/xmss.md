@@ -196,13 +196,26 @@ discover which leaves another signer used.
 ### 7. The wire follows the clock
 
 `Wire::at(epoch)` says what the node is on at an epoch: the fork digest, the gossip
-channels, `MetaData`. The peer task asks it every second and, when the answer is not what
-it is on, moves there (`BeaconHandle::rejoin`): the channels of the old digest are left
-and the new ones joined, `MetaData`'s number goes up, the record's `eth2`, `nfd`,
-`attnets` are signed again and `syncnets` removed where the fork has no sync committee,
-and `Status` and discovery go by the new digest. A node no longer has to be restarted
-across a fork. Gossip moves at the fork's first slot: the specification's two epochs of both
-forks' channels are not kept there. They are kept for the aggregates on Waggle (decision 8).
+channels, `MetaData` (`verity_node::beacon::wire`). The peer task asks it at the start of
+every slot and, when the answer is not what it is on, moves there
+(`BeaconHandle::rejoin`). A node does not have to be restarted across a fork.
+
+- **Around a change of digest the node is on the topics of both**, over gossip as over
+  Waggle (decision 8), as Altair's "Transitioning the gossip" asks: those of the next digest
+  from an epoch ahead, each with the channels of its own fork, and those of the former one
+  for two epochs after. What a peer publishes at the first moment is heard, whoever's clock
+  is ahead. A validating node is then on 142 topics, below the 512 a peer may be on
+  (`gossip::limits`).
+- **A message goes out on the topic of its own slot's digest**, proposer preferences on that
+  of the slot they are announced in. A block or a payload that comes on another's topic is
+  ignored before it is looked at: taken, it would make a duplicate of the copy on the right
+  one. Everything else is judged by its content and not by its topic.
+- **`Status` names the digest in force by the clock**, and a peer may name that of two slots
+  earlier or later. Nobody is sent away for a clock that differs. A record found by
+  discovery may name the former digest for the same two epochs, since it gets around slowly.
+- At the change the record's `eth2`, `nfd` and `attnets` are signed again, and `syncnets`
+  removed where the fork has no sync committee. `MetaData`'s number goes up when what it
+  says has changed, which it does not with the digest alone.
 
 A follower joins `compute_subscribed_subnets` — two of 64 by its record's identifier,
 one of sixteen from this fork on, moving every 256 epochs. A validating node joins all
@@ -464,7 +477,7 @@ Verity follower without keys or engine, peered with both.
   slot 128. Silver ended the subscription to the topic in force when the next one came, and
   the node made it again within a second; at the change it moved to the new one. No other
   stream was opened over this, and neither Silver node had a message of Verity's to drop.
-- **Gossip still moves all at once, and what comes meanwhile is lost.** In that run Silver
+- **Gossip moved all at once then, and what came meanwhile was lost** (#120). In that run Silver
   published the payload of slot 64 on gossip 0.2 s after the slot had begun, before the
   validating node was on the new topics. Its own block on top of 64 left the payload out,
   Silver's did not, and the node could not follow Silver's until its next sync from the
