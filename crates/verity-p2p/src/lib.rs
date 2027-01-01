@@ -113,6 +113,7 @@ pub use config::{
 pub use error::{BuildError, CommandError, PublishError, RequestError};
 pub use gossip::message_id::{MESSAGE_ID_LEN, compute_message_id, message_id_with_domain};
 pub use gossip::topic::{GossipKind, GossipTopic};
+pub use reqresp::codec::reader_name as reqresp_reader;
 pub use reqresp::messages::{
     BlocksByRangeRequest, BlocksByRootRequest, ErrorCode, Protocol, Request, RequestedBlockRoots,
     Response, Status,

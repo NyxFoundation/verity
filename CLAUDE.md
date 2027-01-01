@@ -27,8 +27,9 @@ Owner-ratified ground rules for the first Rust code. Do not re-open these withou
     - **Never set `SSLKEYLOGFILE` in production**: libp2p's TLS then writes the secrets of every QUIC connection to that file. The binary warns at startup when it is set.
   - Snappy: `snap`, except for reading req/resp messages on x86-64 Linux with PCLMULQDQ, where
     [`snappy-asm`](https://github.com/NyxFoundation/snappy-asm)'s proved receive step is used
-    (`docs/design/snappy-receive.md`). `read_in_rust` in `reqresp/codec.rs` is the reader everywhere
-    else, and a test compares the two: change both or neither. Gossip and all writing stay with `snap`.
+    (`docs/design/snappy-receive.md`). `read_in_rust` in `reqresp/codec.rs` is the reader on any
+    other CPU, and a test compares the two: change both or neither. Gossip and all writing stay with `snap`.
+    This branch builds for no other target, because of `verity-consensus-sys` (WOOF), not of `snappy-asm`.
   - Storage: **RocksDB** behind a backend trait with an in-memory sibling implementation (ethlambda's `StorageBackend` split). Decided 2026-08-10 — see **Storage** below.
   - **leanSig pins Plonky3 to nothing — `Cargo.lock` is load-bearing here.** leanSig's manifest declares `p3-* = { git = ".../Plonky3.git" }` with neither rev nor branch, so a fresh resolve floats to Plonky3's default-branch HEAD. That HEAD (v0.6.0) moved to `num-bigint` 0.5 while leanSig's code is written against 0.4, so leanSig stops compiling with no change on our side. The pin that holds it is `3f67d136c71bec40f180c85d0bb2b654acddef22` (v0.5.1) — the rev ethlambda locks against the same leanSig rev.
     - The pin was re-established when `verity-crypto` landed (2026-08-27), with `cargo update p3-field --precise 3f67d136c71bec40f180c85d0bb2b654acddef22`. It had been pruned from the lockfile when the day-one canary crate was retired and nothing depended on leanSig any more.
