@@ -10,6 +10,7 @@ use verity_p2p::identity::Keypair;
 use verity_types::beacon::ForkDigest;
 
 use super::*;
+use crate::beacon::chain::BlocksQuery;
 use crate::beacon::chain::scripted::{self, block, envelope};
 use crate::beacon::config::NetworkSpec;
 use crate::beacon::peer_tests::spec;
@@ -41,6 +42,9 @@ async fn network() -> (BeaconHandle, BeaconEvents, verity_p2p::Multiaddr) {
 
 /// What a peer hears of a proposal, in order, each with how far into the slot it came.
 struct Heard {
+    /// Whether the proposer's chain, which a peer's request is answered from, had the payload
+    /// while it waited, and whether it was given it in the end.
+    held: (bool, bool),
     messages: Vec<(GossipKind, Duration)>,
 }
 
@@ -71,15 +75,18 @@ impl Heard {
                 ..spec()
             },
         );
-        let proposal = block(SLOT.0, [0; 32], 0xa1, 0xa0);
+        let parent = block(SLOT.0 - 1, [0; 32], 0xa0, 0);
+        let parent_root = verity_chain::beacon::helpers::root(&parent.message);
+        let (chain, _taken) = scripted::spawn(parent);
+        let proposal = block(SLOT.0, parent_root, 0xa1, 0xa0);
         let block_root = verity_chain::beacon::helpers::root(&proposal.message);
         let topic = GossipTopic::new(GossipKind::BeaconBlock, DIGEST);
         let published = proposer.publish(topic, proposal.to_ssz()).await;
         published.expect("the peer is on the topic");
-        let (chain, _) = scripted::spawn(proposal);
+        chain.import_block(proposal).await.expect("it links");
         let reveal = Reveal {
             clock: clock.clone(),
-            chain,
+            chain: chain.clone(),
             network: proposer.clone(),
             fork_digests: ForkDigests::of([(0, DIGEST)]),
             kzg,
@@ -91,19 +98,31 @@ impl Heard {
         };
         tokio::spawn(reveal.run());
 
-        let mut messages = Vec::new();
+        let held = async || {
+            let query = BlocksQuery::Roots(vec![block_root]);
+            !chain.envelopes(query).await.expect("an answer").is_empty()
+        };
+        let (mut early, mut messages) = (false, Vec::new());
         while messages.len() < 2 + blobs {
             match timeout(STAGE, events.recv()).await.expect("a message") {
                 Some(BeaconEvent::Gossip { topic, payload, .. }) if payload != HELLO => {
                     let (slot, into_ms) = clock.position();
                     assert_eq!(slot, SLOT);
                     messages.push((topic.kind, Duration::from_millis(into_ms)));
+                    if topic.kind == GossipKind::BeaconBlock {
+                        sleep(Duration::from_millis(200)).await;
+                        early = held().await;
+                    }
                 }
                 Some(_) => {}
                 None => panic!("the peer stopped"),
             }
         }
-        Self { messages }
+        sleep(Duration::from_millis(200)).await;
+        Self {
+            held: (early, held().await),
+            messages,
+        }
     }
 
     fn when(&self, kind: GossipKind) -> Duration {
@@ -116,12 +135,20 @@ impl Heard {
 async fn assert_peers_have_time_to_import_a_block(into_s: u64) {
     let heard = Heard::of_a_proposal(into_s, 0).await;
     let waited = heard.when(GossipKind::ExecutionPayload) - heard.when(GossipKind::BeaconBlock);
-    assert!(waited >= Duration::from_secs(1), "{waited:?}");
+    assert!(waited >= Duration::from_millis(1700), "{waited:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn should_give_peers_time_to_import_the_block_before_the_payload() {
     assert_peers_have_time_to_import_a_block(1).await;
+}
+
+/// A peer that asks by root would otherwise have it, and pass it on, before the others have
+/// the block.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_not_give_the_payload_to_its_own_chain_before_it_is_revealed() {
+    let heard = Heard::of_a_proposal(1, 0).await;
+    assert_eq!(heard.held, (false, true), "while it waited, and after");
 }
 
 #[tokio::test(flavor = "multi_thread")]
