@@ -57,6 +57,40 @@ refuse, and on memory:
 `should_read_the_same_with_the_proved_reader_and_the_rust_one` runs both on whole, cut, changed and padded
 messages and compares what they accept, the data and the position.
 
+## Measured with running nodes
+
+2027-01-01, a Ryzen 9 PRO 8945HS that other work shared, every client and Verity on one machine. The same
+source with the Rust reader and with the proved one, taking turns. Each network had transactions and
+blobs.
+
+**Ranges of 64 slots**, asked of a Verity node over TCP by a client that is this crate's beacon service and
+nothing else. Medians of ten processes with 20 requests each:
+
+| Network, request | Bytes | Time: Rust | Time: proved | CPU: Rust | CPU: proved |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `orb-devnet-1`, 59 blocks | 32,276,662 | 76.5 ms | 73.3 ms | 52.5 ms | 50.5 ms |
+| `orb-devnet-1`, 51 envelopes | 11,683,244 | 26.0 ms | 25.0 ms | 13.0 ms | 12.0 ms |
+| `orb-devnet-1`, 228 columns | 1,287,136 | 7.4 ms | 7.0 ms | 2.5 ms | 2.0 ms |
+| `pq-devnet-5`, 33 blocks | 6,577,815 | 12.7 ms | 12.4 ms | 10.8 ms | 10.5 ms |
+| `pq-devnet-5`, 33 envelopes | 6,463,401 | 13.6 ms | 12.7 ms | 8.0 ms | 7.5 ms |
+
+The proved reader was faster in 7 or 8 of the 10 pairs of every row. The client's peak memory was 50.1 MB instead of 52.9,
+and 19.4 to 20.0 MB instead of 21.5 to 21.7.
+
+**A node that joins late**, from a saved checkpoint to the head, over Lighthouse's and Silver's ranges:
+
+| Network | Runs of each | Blocks | Per block: Rust | Per block: proved | Peak memory: Rust | Peak memory: proved |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| `orb-devnet-1` | 6 | 75 to 88 | 135 ms | 136 ms | 546 MB | 548 MB |
+| `orb-devnet-1` | 6 | 144 to 190 | 141 ms | 139 ms | 630 MB | 642 MB |
+| `pq-devnet-5` | 8 | 106 to 121 | 78 ms | 79 ms | 606 MB | 608 MB |
+
+There is no difference here beyond the spread of the runs (127 to 214 and 133 to 242 ms a block in the second row).
+The requests for 64 slots take about 0.11 s in the first table, and importing their blocks about 8 s. The
+larger ratios in the document of the crate are for the reader alone, without a network.
+
+Every node ended on the head root of the client it synced from, and both clients got the same bytes.
+
 ## Moving the pin
 
 `rev` in the root `Cargo.toml` names one commit of `snappy-asm`. `Cargo.lock` may change in that package
