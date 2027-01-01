@@ -7449,11 +7449,14 @@ dependencies = [
  "libssz-derive",
  "libssz-merkle",
  "libssz-types",
+ "rand 0.10.2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "snap",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "verity-types",
 ]
 

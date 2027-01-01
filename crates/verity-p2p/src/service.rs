@@ -21,7 +21,7 @@ use futures::StreamExt;
 use libp2p::core::ConnectedPoint;
 use libp2p::gossipsub::{self, IdentTopic};
 use libp2p::request_response::{self, OutboundRequestId};
-use libp2p::swarm::{ConnectionError, DialError, ListenError, SwarmEvent};
+use libp2p::swarm::{ConnectionError, ConnectionId, DialError, ListenError, SwarmEvent};
 use libp2p::{Multiaddr, PeerId, Swarm, SwarmBuilder};
 use tokio::sync::{mpsc, oneshot};
 
@@ -458,6 +458,20 @@ pub async fn spawn(
     }
 }
 
+/// Logs a connection to a peer that has one already. The caller is told of the first alone.
+pub(crate) fn log_another_connection(peer: &PeerId, connection: ConnectionId, connections: u32) {
+    tracing::info!(%peer, %connection, connections, "another connection to a connected peer");
+}
+
+/// Logs that one of a peer's connections closed and others stay. Gossip to and from the
+/// peer can stop then, and nothing else says so (issue #98).
+pub(crate) fn log_connection_lost(peer: &PeerId, connection: ConnectionId, connections: u32) {
+    tracing::warn!(
+        %peer, %connection, connections,
+        "one of several connections to a peer closed; gossip with it can stop"
+    );
+}
+
 pub(crate) fn event_channels<E>(
     capacity: usize,
 ) -> (mpsc::Sender<E>, mpsc::UnboundedSender<E>, NetworkEvents<E>) {
@@ -694,6 +708,18 @@ impl Service {
                     reason: DisconnectReason::of(cause.as_ref()),
                 });
             }
+            SwarmEvent::ConnectionEstablished {
+                peer_id,
+                connection_id,
+                num_established,
+                ..
+            } => log_another_connection(&peer_id, connection_id, num_established.get()),
+            SwarmEvent::ConnectionClosed {
+                peer_id,
+                connection_id,
+                num_established,
+                ..
+            } => log_connection_lost(&peer_id, connection_id, num_established),
             SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
                 self.emit(NetworkEvent::ConnectionFailed {
                     peer: peer_id,
