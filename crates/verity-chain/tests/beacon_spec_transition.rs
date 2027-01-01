@@ -89,6 +89,7 @@ fn should_match_the_spec_when_an_attestation_is_processed() {
             Slot(parent_slot),
             &mut Vec::new(),
         )
+        .map(|_| ())
     });
 }
 
