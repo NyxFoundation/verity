@@ -134,7 +134,9 @@ the gossip it validated, and finds its peers by discovery.*
    root, and so is the peer whose block builds on a payload that is missing. The next
    block, this node's own included, then has its parent's payload. An envelope that overtakes its block on gossip is held (a
    handful at most) and applied when the block arrives. Its verdict waits for that up to half
-   a second: what gossipsub is told to ignore it cannot pass on later (decision 22).
+   a second: what gossipsub is told to ignore it cannot pass on later (decision 22). It is
+   then judged once more, with the columns asked of the peer that forwarded it: another
+   envelope, a forged one even, may have been held in its place.
 10. **Fork choice is the specification's, less proposer re-orgs.** Stage 2 had only the
     part needed to follow. A validator's votes and proposals depend on the rest, so stage 3
     added it: store time (`on_tick`, at slot granularity), block timeliness and the
@@ -400,10 +402,12 @@ the gossip it validated, and finds its peers by discovery.*
     | 100 ms and more | 35 of 35 | 35 of 35 | 35 of 35 | 9 of 9 |
 
     The block's size is what the wait is for. On an Izar devnet of 2,048 validators, whose
-    blocks grow to 1.5 MB, Lighthouse took up to 0.4 s to import one, and an envelope 200 ms
-    behind its block was not passed on. With 50 Mbit/s and 40 ms on the links, such a block
-    was at the second hop after 1.3 s; 500 ms were then too little in 4 of 5 proposals, and
-    1 s and 2 s were enough in all 9.
+    blocks grew to 2.3 MB, Lighthouse took up to 0.4 s to import one, and an envelope 200 ms
+    behind a block of 1.6 MB was not passed on. With each Lighthouse node sending 50 Mbit/s
+    at 40 ms, blocks of 2.3 MB were behind the second one after 1.3 s, and at 25 Mbit/s one
+    of 1.9 MB after 1.8 s. At 50 Mbit/s, 500 ms were too little in 4 of 5 proposals, and 1 s
+    and 2 s were enough in all 9. One second has nothing to spare: the payload came at the
+    same moment as the block. The payloads were all but empty here.
 
     So the payload is revealed **two seconds after the block**, or when half the time is gone
     that the block left until `PAYLOAD_DUE_BPS`, whichever is sooner (`duties/reveal.rs`).
@@ -416,6 +420,21 @@ the gossip it validated, and finds its peers by discovery.*
       it reached the followers 38 to 130 ms after it was sent (medians), ahead of them 5 to 18.
     - The cells are computed during the wait, and the wait is a task of its own: the
       attestation of a late proposer is not held up.
+    - **What the wait costs a large payload** (2027-01-02, this branch on a Gloas devnet of the
+      `orb-devnet-1` images: Verity, one Lighthouse node, a second one behind it, each sending
+      50 Mbit/s at 40 ms, 6 to 12 blobs in most blocks, blocks out at 1.0 to 1.6 s). When the
+      payload was there, in seconds into the slot, where 6 is the end:
+
+      | Payload | At the two Lighthouse nodes | At a Verity node behind either | PTC "present" |
+      |---|---|---|---|
+      | 0.8 to 1.1 MB, 5 of them | 3.6 to 4.2 | 4.1 to 4.6 | 23 of 23 |
+      | 2.2 to 2.3 MB, 3 | 4.0 to 4.7 | 5.1 to 5.7 | 13 of 13 |
+      | 4.0 to 4.9 MB, 6 | 4.3 to 7.1, late at the first in 1 of 6 and at the second in 2 | 6.5 to 9.1, all late | 19 of 21 |
+
+      The next block built on each of them. Sent after half a second instead, the six of 4.1
+      to 4.8 MB were at the Verity nodes after 4.6 to 7.2 s, and 3 of 6 in time. So at this
+      speed payloads up to some 2 MB have the time, and larger ones would be better off with a
+      shorter wait. A wait that depends on the sizes would serve both and is not done.
     - Columns that come before the block have the same fate at Lighthouse, by its source;
       this was not measured. They are sent after the envelope, so the wait covers them.
 

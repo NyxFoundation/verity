@@ -21,8 +21,8 @@ use super::super::config::ForkDigests;
 /// How long after its block the payload is revealed, when the slot leaves the time.
 ///
 /// A node that has the envelope before it has imported the block may keep it to itself:
-/// Lighthouse does. Two hops of 50 Mbit/s and a block of 1.5 MB take 1.3 s, and an import
-/// up to 0.4 s (`docs/design/gloas-interop.md`, decision 22).
+/// Lighthouse does. Behind two nodes that send 50 Mbit/s a block of 2.3 MB was there after
+/// 1.3 s, and an import took up to 0.4 s (`docs/design/gloas-interop.md`, decision 22).
 const AFTER_BLOCK: Duration = Duration::from_secs(2);
 
 /// A self-built payload whose block has just been published, and what revealing it takes.
