@@ -370,7 +370,6 @@ the gossip it validated, and finds its peers by discovery.*
       range from it — 63 of those slots below the first node's finalized block, held
       nowhere but its database. That devnet carried no blobs: columns are written and
       served by the same path but only the storage tests have exercised it.
-
 ## What the wire needs that is easy to get wrong
 
 - **Fork digest** (Fulu, EIP-7892): `compute_fork_data_root(version, genesis_validators_root)`
@@ -531,8 +530,8 @@ is not the hash of its header`.
 
 Running against Lighthouse (needs docker and [Kurtosis](https://docs.kurtosis.com/)):
 
-1. Start a devnet with ethereum-package: two `lighthouse` (`ethpandaops/lighthouse:unstable`) +
-   `geth` (`ethpandaops/geth:master`) participants, `gloas_fork_epoch: 0`, mainnet preset.
+1. Start a devnet with ethereum-package: two `lighthouse` (`ethpandaops/lighthouse:unstable`)
+   + `geth` (`ethpandaops/geth:master`) participants, `gloas_fork_epoch: 0`, mainnet preset.
 2. Copy `config.yaml` out of the enclave's genesis artifact; note a node's Beacon API port,
    its published TCP libp2p port, and its peer id (`/eth/v1/node/identity`).
 3. Wait for the first finalized epoch, then:
