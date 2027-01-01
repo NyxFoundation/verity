@@ -1,6 +1,6 @@
 ---
 title: Gloas Interop
-last_updated: 2026-12-22
+last_updated: 2026-12-31
 tags:
   - gloas
   - networking
@@ -292,7 +292,7 @@ the gossip it validated, and finds its peers by discovery.*
     the table. While the node has fewer than sixteen peers it walks toward a random
     identifier every ten seconds and dials every record on its fork digest that names an
     IPv4 address and TCP port. Records are *not* chosen by the subnets or custody they
-    advertise. `--disable-discovery` turns it off. `discv5` 0.9 is used because it is the
+    advertise. `--disable-discovery` turns it off. `discv5` 0.12 is used because it is the
     line built on the `enr` and RustCrypto versions already in the tree.
 20. **Blocks and envelopes are served from what the chain task holds.** A peer that
     missed a block on gossip asks for it by root, and one that is behind asks by range;

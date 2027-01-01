@@ -122,7 +122,7 @@ libssz-types = "0.3.0"
 # lean network actually uses: QUIC for transport, gossipsub for broadcast, request-response for
 # the ReqResp protocols. `macros` is the `NetworkBehaviour` derive; `identify` and `ping` are the
 # baseline peer-management protocols.
-libp2p = { version = "0.56", default-features = false, features = [
+libp2p = { version = "0.57", default-features = false, features = [
     "quic",
     # The beacon network's other transport: beacon nodes listen on TCP (noise + yamux) as
     # well as QUIC, and a containerized devnet usually publishes only the TCP port.
@@ -139,32 +139,33 @@ libp2p = { version = "0.56", default-features = false, features = [
 ] }
 # Raw streams on the swarm, for Waggle (`verity_p2p::beacon::waggle`): the protocol has no
 # behaviour upstream yet, and it needs nothing of one beyond opening and accepting streams.
-# From the rust-libp2p repository; 0.4.0-alpha is the release on libp2p-swarm 0.47, which
-# libp2p 0.56 brings — a later one would duplicate the swarm.
-libp2p-stream = "=0.4.0-alpha"
+# From the rust-libp2p repository; 0.5.0-alpha is the release on libp2p-swarm 0.48, which
+# libp2p 0.57 brings — another one would duplicate the swarm.
+libp2p-stream = "=0.5.0-alpha"
 
 # Decodes the ENR records lean-quickstart hands every node in `nodes.yaml`. The lean node runs
 # no discovery — the peer set is known at configuration time — so for it this is a reader for
 # a static bootnode list, not a discovery dependency: RLP decoding, the secp256k1 signature check, and
 # the `ip` / `quic` fields, nothing else. `k256` is the identity scheme (`v4`) every lean
-# client signs its record with; `k256`, `alloy-rlp` and `sha3` were already in the lockfile
-# through leanSig, so this adds no new source tree.
-enr = { version = "0.13", default-features = false, features = ["k256"] }
+# client signs its record with, and 0.14 is the line on the RustCrypto generation libp2p
+# brings, so the node identity and the record are signed by one `k256`. `ed25519` is here only
+# because `CombinedKey`, the key type discv5 takes, exists with both schemes or not at all.
+enr = { version = "0.14", default-features = false, features = [
+    "k256",
+    "ed25519",
+] }
 
 # Node discovery for the Gloas node (`verity_node::beacon::discovery`): sigp's discv5, the
 # implementation Lighthouse runs. The lean network needs none — its peer set is fixed at
-# configuration time — so this serves `verity beacon` alone. 0.9 is the line built on the
-# `enr` 0.13 above and on the RustCrypto generation libp2p already brings; the later lines
-# move to the next generation of both, which would put a second copy of each in the tree.
-discv5 = "0.9.1"
+# configuration time — so this serves `verity beacon` alone. 0.12 is the line built on the
+# `enr` 0.14 above and on the RustCrypto generation libp2p brings; an earlier one would put a
+# second copy of both in the tree, and `curve25519-dalek` 4 with it. Move the three together.
+discv5 = "0.12.0"
 
 # The async runtime for the I/O Edge. The feature set is what the node actually uses — `rt`
 # and `rt-multi-thread` to spawn the swarm, chain, verification and duty tasks, `sync` for the
 # channels between them, `macros` for `select!`, `time` for request timeouts and the slot
 # clock's sleeps, and `signal` for the binary's one shutdown trigger.
-# `async-trait` is required to implement `libp2p::request_response::Codec`, whose trait
-# definition uses `#[async_trait]` — this is upstream's shape, not a choice made here.
-async-trait = "0.1"
 tokio = { version = "1", default-features = false, features = [
     "rt",
     "rt-multi-thread",
@@ -194,19 +195,17 @@ snap = "1.1"
 # so nothing here parses JSON. rustls rather than native-TLS is the choice ethlambda and ream
 # both made, and it reuses the rustls already in the tree behind `libp2p-quic`.
 #
-# `rustls-no-provider` rather than reqwest's `rustls`, and the difference is a C toolchain.
-# reqwest's `rustls` feature expands to `__rustls-aws-lc-rs`, which pulls `aws-lc-sys` — a C
-# library needing cmake and a C compiler on every build host — and leaves the tree with two
-# crypto providers, because libp2p-quic already brought `ring`. Selecting no provider here and
-# installing `ring` as the process default (see `verity-node`'s checkpoint module) keeps one
-# provider and adds no C dependency, which is the same reasoning that trims rocksdb's codecs
-# below.
+# `rustls-no-provider` rather than reqwest's `rustls`, so that the provider is chosen here and
+# not by feature unification. Since 0.57 libp2p's QUIC runs on `aws-lc-rs` and names it
+# explicitly (its post-quantum key exchange, X25519MLKEM768, is what it is there for), so both
+# providers are in the tree and rustls refuses to pick a process default by itself. The HTTP
+# client keeps `ring`, installed by `verity-node`'s checkpoint module.
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls-no-provider",
 ] }
 
 # Named directly only to install the process-wide crypto provider `rustls-no-provider` leaves
-# unset. Already in the tree behind libp2p-quic, with the same feature.
+# unset. Already in the tree behind libp2p-quic; `ring` is this workspace's choice (above).
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 # Score-weighted peer selection (`docs/design/sync.md`, Decision 3). Nothing consensus-critical
@@ -258,9 +257,9 @@ hex = "0.4"
 # schema rather than any consensus value.
 sha2 = "0.10"
 # Keccak-256, for one thing: the execution block hash a Gloas payload must carry
-# (`verity_chain::beacon::block_hash`). Already in the tree behind leanSig and `enr`.
+# (`verity_chain::beacon::block_hash`). Already in the tree behind leanSig.
 sha3 = "0.10"
-# The Engine API's JWT (HS256): both already in the tree behind libp2p.
+# The Engine API's JWT (HS256). `hmac` 0.12 is the line on the `sha2` 0.10 above.
 hmac = "0.12"
 base64 = "0.22"
 

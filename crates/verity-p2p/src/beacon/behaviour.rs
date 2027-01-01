@@ -7,7 +7,9 @@ use libp2p::{gossipsub, identify, identity};
 use super::SEEN_TTL;
 use super::codec::Codec;
 use super::messages::Protocol;
+use super::topic::TOPIC_PREFIX;
 use crate::config::{MAX_PAYLOAD_SIZE, RESP_TIMEOUT, max_compressed_len};
+use crate::gossip::limits::{Gossipsub, anonymous_behaviour};
 use crate::gossip::message_id::compute_message_id;
 
 /// Identify protocol-version string, as the beacon clients send it.
@@ -20,7 +22,7 @@ pub struct Behaviour {
     /// Peer identification. Its one consumed event is the peer's agent string.
     pub identify: identify::Behaviour,
     /// Gossip, with the application's validation gating every forward.
-    pub gossipsub: gossipsub::Behaviour,
+    pub gossipsub: Gossipsub,
     /// The status handshake.
     pub status: request_response::Behaviour<Codec>,
     /// Parting reasons.
@@ -95,8 +97,9 @@ fn build_reqresp(
 /// `validate_messages` is what ties relaying to validation: a received message is held
 /// until the application reports a verdict, and forwarded only on an accepting one
 /// (`super`, "Relay follows validation").
-fn build_gossipsub() -> Result<gossipsub::Behaviour, &'static str> {
-    let config = gossipsub::ConfigBuilder::default()
+fn build_gossipsub() -> Result<Gossipsub, &'static str> {
+    let mut config = gossipsub::ConfigBuilder::default();
+    config
         .mesh_n(8)
         .mesh_n_low(6)
         .mesh_n_high(12)
@@ -109,9 +112,6 @@ fn build_gossipsub() -> Result<gossipsub::Behaviour, &'static str> {
         .validation_mode(gossipsub::ValidationMode::Anonymous)
         .validate_messages()
         .message_id_fn(|message| compute_message_id(message.topic.as_str(), &message.data))
-        .max_transmit_size(max_compressed_len(MAX_PAYLOAD_SIZE))
-        .max_messages_per_rpc(Some(500))
-        .build()
-        .map_err(|_| "invalid gossipsub configuration")?;
-    gossipsub::Behaviour::new(gossipsub::MessageAuthenticity::Anonymous, config)
+        .max_transmit_size(max_compressed_len(MAX_PAYLOAD_SIZE));
+    anonymous_behaviour(&mut config, TOPIC_PREFIX)
 }

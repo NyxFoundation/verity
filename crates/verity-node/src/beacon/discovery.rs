@@ -14,8 +14,8 @@
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 
-use discv5::enr::{CombinedKey, EnrPublicKey as _, NodeId};
 use discv5::{ConfigBuilder, Discv5, ListenConfig};
+use enr::{CombinedKey, EnrPublicKey as _, NodeId};
 use verity_p2p::{Multiaddr, PeerId, identity};
 use verity_types::beacon::ForkDigest;
 

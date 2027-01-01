@@ -27,7 +27,6 @@ default = []
 test-utils = []
 
 [dependencies]
-async-trait.workspace = true
 futures.workspace = true
 libp2p.workspace = true
 libp2p-stream.workspace = true
