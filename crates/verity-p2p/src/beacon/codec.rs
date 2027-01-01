@@ -11,6 +11,8 @@
 //!
 //! Two protocols depart from "one request, one response": `MetaData`'s request is empty,
 //! and `Goodbye` has no response at all.
+//!
+//! As in the lean codec, a request that cannot be read is an `Ok` holding the error.
 
 use std::io;
 
@@ -22,11 +24,11 @@ use super::MAX_REQUEST_BLOCKS;
 use super::messages::{
     Chunk, MAX_COLUMN_BLOCKS, MAX_COLUMNS, MAX_REQUEST_ROOTS, Protocol, Request, Response,
 };
-use crate::config::{MAX_BLOCKS_RESPONSE_SIZE, MAX_ERROR_MESSAGE_SIZE, MAX_PAYLOAD_SIZE};
-use crate::reqresp::codec::{
-    decode_ssz, encode_chunk_payload, read_chunk_payload, read_chunk_payload_with_total,
-    read_error_chunk,
+use crate::config::{
+    FrameLimit, MAX_BLOCKS_RESPONSE_SIZE, MAX_ERROR_MESSAGE_SIZE, MAX_PAYLOAD_SIZE,
 };
+use crate::reqresp::codec::{decode_ssz, encode_chunk_payload, read_error_chunk};
+use crate::reqresp::lookahead::Lookahead;
 use crate::reqresp::messages::{ErrorCode, RESPONSE_CODE_SUCCESS};
 
 /// SSZ length of a `Status`.
@@ -63,35 +65,27 @@ const fn max_chunks(protocol: Protocol) -> u64 {
     }
 }
 
+/// consensus-specs' limit for the frames of a payload.
+const FRAMES: FrameLimit = FrameLimit::ConsensusSpecs;
+
 /// The stream codec shared by the per-protocol behaviours.
 #[derive(Debug, Clone, Default)]
 pub struct Codec;
 
 impl request_response::Codec for Codec {
     type Protocol = Protocol;
-    type Request = Request;
+    type Request = io::Result<Request>;
     type Response = Response;
 
-    async fn read_request<T>(&mut self, protocol: &Protocol, io: &mut T) -> io::Result<Request>
+    async fn read_request<T>(
+        &mut self,
+        protocol: &Protocol,
+        io: &mut T,
+    ) -> io::Result<io::Result<Request>>
     where
         T: AsyncRead + Unpin + Send,
     {
-        if matches!(protocol, Protocol::MetaData | Protocol::MetaDataV4) {
-            return Ok(Request::MetaData);
-        }
-        let payload = read_chunk_payload(io, max_request_len(*protocol)).await?;
-        match protocol {
-            Protocol::Status => Ok(Request::Status(decode_ssz(&payload)?)),
-            Protocol::Goodbye => Ok(Request::Goodbye(decode_ssz(&payload)?)),
-            Protocol::Ping => Ok(Request::Ping(decode_ssz(&payload)?)),
-            Protocol::MetaData | Protocol::MetaDataV4 => Ok(Request::MetaData),
-            Protocol::BlocksByRange => Ok(Request::BlocksByRange(decode_ssz(&payload)?)),
-            Protocol::BlocksByRoot => Ok(Request::BlocksByRoot(decode_ssz(&payload)?)),
-            Protocol::EnvelopesByRange => Ok(Request::EnvelopesByRange(decode_ssz(&payload)?)),
-            Protocol::EnvelopesByRoot => Ok(Request::EnvelopesByRoot(decode_ssz(&payload)?)),
-            Protocol::ColumnsByRange => Ok(Request::ColumnsByRange(decode_ssz(&payload)?)),
-            Protocol::ColumnsByRoot => Ok(Request::ColumnsByRoot(decode_ssz(&payload)?)),
-        }
+        Ok(read_request(*protocol, io).await)
     }
 
     async fn read_response<T>(&mut self, protocol: &Protocol, io: &mut T) -> io::Result<Response>
@@ -134,11 +128,12 @@ impl request_response::Codec for Codec {
         &mut self,
         protocol: &Protocol,
         io: &mut T,
-        request: Request,
+        request: io::Result<Request>,
     ) -> io::Result<()>
     where
         T: AsyncWrite + Unpin + Send,
     {
+        let request = request?;
         // A `MetaData` request is the same empty request in either version.
         let either_metadata = matches!(request, Request::MetaData)
             && matches!(protocol, Protocol::MetaData | Protocol::MetaDataV4);
@@ -172,17 +167,44 @@ impl request_response::Codec for Codec {
     }
 }
 
+async fn read_request<T>(protocol: Protocol, io: &mut T) -> io::Result<Request>
+where
+    T: AsyncRead + Unpin + Send,
+{
+    let mut io = Lookahead::new(io);
+    if matches!(protocol, Protocol::MetaData | Protocol::MetaDataV4) {
+        io.expect_end().await?;
+        return Ok(Request::MetaData);
+    }
+    let payload = io.read_request(max_request_len(protocol), FRAMES).await?;
+    match protocol {
+        Protocol::Status => Ok(Request::Status(decode_ssz(&payload)?)),
+        Protocol::Goodbye => Ok(Request::Goodbye(decode_ssz(&payload)?)),
+        Protocol::Ping => Ok(Request::Ping(decode_ssz(&payload)?)),
+        Protocol::MetaData | Protocol::MetaDataV4 => Ok(Request::MetaData),
+        Protocol::BlocksByRange => Ok(Request::BlocksByRange(decode_ssz(&payload)?)),
+        Protocol::BlocksByRoot => Ok(Request::BlocksByRoot(decode_ssz(&payload)?)),
+        Protocol::EnvelopesByRange => Ok(Request::EnvelopesByRange(decode_ssz(&payload)?)),
+        Protocol::EnvelopesByRoot => Ok(Request::EnvelopesByRoot(decode_ssz(&payload)?)),
+        Protocol::ColumnsByRange => Ok(Request::ColumnsByRange(decode_ssz(&payload)?)),
+        Protocol::ColumnsByRoot => Ok(Request::ColumnsByRoot(decode_ssz(&payload)?)),
+    }
+}
+
 /// Reads the single chunk of a one-chunk response. The inner `Err` is the peer's error
 /// response, which is a legal answer rather than a stream failure.
 async fn read_single<T>(io: &mut T, max: usize) -> io::Result<Result<Vec<u8>, Response>>
 where
     T: AsyncRead + Unpin + Send,
 {
+    let mut io = Lookahead::new(io);
     let mut code = [0u8; 1];
     io.read_exact(&mut code).await?;
     match ErrorCode::from_byte(code[0]) {
-        None => Ok(Ok(read_chunk_payload(io, max).await?)),
-        Some(code) => Ok(Err(lean_error(read_error_chunk(io, code).await?))),
+        None => Ok(Ok(io.read_payload(max, max, FRAMES).await?)),
+        Some(code) => Ok(Err(lean_error(
+            read_error_chunk(&mut io, code, FRAMES).await?,
+        ))),
     }
 }
 
@@ -192,6 +214,7 @@ async fn read_chunks<T>(io: &mut T, max_chunks: u64) -> io::Result<Response>
 where
     T: AsyncRead + Unpin + Send,
 {
+    let mut io = Lookahead::new(io);
     let mut chunks: Vec<Chunk> = Vec::new();
     let mut total = 0usize;
     loop {
@@ -210,15 +233,17 @@ where
                 let mut fork_digest = [0u8; 4];
                 io.read_exact(&mut fork_digest).await?;
                 let remaining = MAX_BLOCKS_RESPONSE_SIZE.saturating_sub(total);
-                let payload =
-                    read_chunk_payload_with_total(io, MAX_PAYLOAD_SIZE, remaining).await?;
+                let payload = io.read_payload(MAX_PAYLOAD_SIZE, remaining, FRAMES).await?;
+                if payload.is_empty() {
+                    io.skip_identifier().await?;
+                }
                 total += payload.len();
                 chunks.push(Chunk {
                     fork_digest,
                     payload,
                 });
             }
-            Some(code) => return Ok(lean_error(read_error_chunk(io, code).await?)),
+            Some(code) => return Ok(lean_error(read_error_chunk(&mut io, code, FRAMES).await?)),
         }
     }
 }
@@ -308,6 +333,7 @@ fn encode_response(protocol: Protocol, response: &Response) -> io::Result<Vec<u8
 mod tests {
     use futures::executor::block_on;
     use futures::io::Cursor;
+    use libssz_types::SszList;
     use request_response::Codec as _;
     use verity_types::Slot;
 
@@ -321,7 +347,7 @@ mod tests {
         block_on(async {
             let mut wire = Cursor::new(Vec::new());
             Codec
-                .write_request(&protocol, &mut wire, request)
+                .write_request(&protocol, &mut wire, Ok(request))
                 .await
                 .expect("write");
             wire.into_inner()
@@ -334,6 +360,7 @@ mod tests {
             Codec
                 .read_request(&protocol, &mut Cursor::new(wire))
                 .await
+                .expect("a request or why not")
                 .expect("read")
         })
     }
@@ -459,5 +486,175 @@ mod tests {
     #[test]
     fn should_refuse_a_response_that_belongs_to_another_protocol() {
         assert!(encode_response(Protocol::Ping, &Response::Status(Status::default())).is_err());
+    }
+
+    /// The ten bytes that open a framed section.
+    const IDENTIFIER: &[u8] = b"\xff\x06\x00\x00sNaPpY";
+
+    fn read_request(protocol: Protocol, wire: &[u8]) -> io::Result<Request> {
+        block_on(Codec.read_request(&protocol, &mut Cursor::new(wire)))
+            .expect("a request or why not")
+    }
+
+    fn read_response(protocol: Protocol, wire: &[u8]) -> io::Result<Response> {
+        block_on(Codec.read_response(&protocol, &mut Cursor::new(wire)))
+    }
+
+    #[test]
+    fn should_read_a_request_without_roots_in_both_forms_in_use() {
+        // Lighthouse and Prysm write the length alone, leanSpec and this node the
+        // identifier after it.
+        for wire in [&[0][..], &[&[0], IDENTIFIER].concat()] {
+            for (protocol, expected) in [
+                (
+                    Protocol::BlocksByRoot,
+                    Request::BlocksByRoot(SszList::default()),
+                ),
+                (
+                    Protocol::EnvelopesByRoot,
+                    Request::EnvelopesByRoot(SszList::default()),
+                ),
+                (
+                    Protocol::ColumnsByRoot,
+                    Request::ColumnsByRoot(SszList::default()),
+                ),
+            ] {
+                assert_eq!(read_request(protocol, wire).expect("read"), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn should_write_the_identifier_when_a_message_is_empty() {
+        // Prysm takes the length alone for a failed read when it arrives with the end of
+        // the stream, which over QUIC it does.
+        assert_eq!(
+            request_wire(
+                Protocol::BlocksByRoot,
+                Request::BlocksByRoot(SszList::default())
+            ),
+            [&[0], IDENTIFIER].concat()
+        );
+    }
+
+    #[test]
+    fn should_keep_the_error_code_when_the_error_has_no_text() {
+        let expected = Response::Error {
+            code: ErrorCode::ResourceUnavailable,
+            message: String::new(),
+        };
+        for protocol in [Protocol::Status, Protocol::Ping, Protocol::BlocksByRange] {
+            for wire in [&[3, 0][..], &[&[3, 0], IDENTIFIER].concat()] {
+                assert_eq!(read_response(protocol, wire).expect("read"), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn should_find_the_next_chunk_when_one_is_empty() {
+        let digest = [0x25, 0x4f, 0xa0, 0xbf];
+        let empty = [&[0][..], &digest, &[0]].concat();
+        let full = [
+            &[0][..],
+            &digest,
+            &encode_chunk_payload(b"block").expect("encode"),
+        ]
+        .concat();
+        let chunk = |payload: &[u8]| Chunk {
+            fork_digest: digest,
+            payload: payload.to_vec(),
+        };
+        let chunks = Response::Chunks(vec![chunk(b""), chunk(b"block"), chunk(b"")]);
+        for form in [&[][..], IDENTIFIER] {
+            let wire = [&empty[..], form, &full, &empty, form].concat();
+            assert_eq!(
+                read_response(Protocol::BlocksByRange, &wire).expect("read"),
+                chunks
+            );
+        }
+    }
+
+    #[test]
+    fn should_tell_response_code_255_from_an_identifier_after_an_empty_chunk() {
+        let digest = [0x25, 0x4f, 0xa0, 0xbf];
+        let empty = [&[0][..], &digest, &[0]].concat();
+        // Six bytes of text make the error start as the identifier does: ff 06.
+        for text in ["", "denied", "no"] {
+            let error = [
+                &[0xff][..],
+                &encode_chunk_payload(text.as_bytes()).expect("encode"),
+            ];
+            for form in [&[][..], IDENTIFIER] {
+                let wire = [&empty[..], form, &error.concat()].concat();
+                assert_eq!(
+                    read_response(Protocol::BlocksByRange, &wire).expect("read"),
+                    Response::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: text.to_string(),
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn should_refuse_a_chunk_stream_that_ends_inside_an_identifier() {
+        let empty = [0, 0x25, 0x4f, 0xa0, 0xbf, 0];
+        for cut in 1..IDENTIFIER.len() {
+            let wire = [&empty[..], &IDENTIFIER[..cut]].concat();
+            assert!(
+                read_response(Protocol::BlocksByRange, &wire).is_err(),
+                "{cut} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn should_refuse_a_request_when_bytes_follow_it() {
+        let ping = request_wire(Protocol::Ping, Request::Ping(7));
+        assert_eq!(
+            read_request(Protocol::Ping, &ping).expect("read"),
+            Request::Ping(7)
+        );
+        for (protocol, wire) in [
+            (Protocol::Ping, [&ping[..], b"x"].concat()),
+            (Protocol::Ping, [&ping[..], &ping].concat()),
+            // A frame that is skipped is a remaining byte too.
+            (Protocol::Ping, [&ping[..], &[0xfe, 0, 0, 0]].concat()),
+            (Protocol::MetaData, vec![0]),
+            (Protocol::MetaDataV4, IDENTIFIER.to_vec()),
+            (Protocol::BlocksByRoot, vec![0, 0]),
+            (Protocol::BlocksByRoot, vec![0, 0xff, 0x06]),
+            (Protocol::BlocksByRoot, [&[0], IDENTIFIER, &[0]].concat()),
+            (
+                Protocol::BlocksByRoot,
+                [&[0], IDENTIFIER, IDENTIFIER].concat(),
+            ),
+        ] {
+            let error = read_request(protocol, &wire).expect_err("bytes after the request");
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{protocol:?} {wire:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_hold_the_frames_to_max_compressed_len() {
+        // `max_compressed_len(8)` is 41. The ping takes 26 of it, and a frame that is
+        // skipped has a header of 4.
+        let ping = request_wire(Protocol::Ping, Request::Ping(7));
+        let with_skipped = |len: usize| {
+            let skipped = [&[0xfe, len as u8, 0, 0][..], &vec![0; len]].concat();
+            [&ping[..11], &skipped, &ping[11..]].concat()
+        };
+        let most = 41 - (ping.len() - 1) - 4;
+        assert_eq!(
+            read_request(Protocol::Ping, &with_skipped(most)).expect("at the limit"),
+            Request::Ping(7)
+        );
+        let error = read_request(Protocol::Ping, &with_skipped(most + 1)).expect_err("over it");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

@@ -23,6 +23,7 @@
 //!   the columns are the chain's to give.
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -42,6 +43,7 @@ use super::topic::{GossipKind, GossipTopic};
 use super::waggle::{ObjectPieces, Waggle};
 use crate::config::MAX_PAYLOAD_SIZE;
 use crate::error::{BuildError, CommandError, PublishError, RequestError};
+use crate::reqresp::messages::{ErrorCode, MALFORMED_REQUEST};
 use crate::service::{
     ConnectFailure, Direction, DisconnectReason, NetworkCounters, NetworkEvents, NetworkTask,
     event_channels, log_another_connection, log_connection_lost,
@@ -501,7 +503,7 @@ impl Service {
                 request,
                 reply,
             } => {
-                let protocol = request.protocol();
+                let (protocol, request) = (request.protocol(), Ok(request));
                 let behaviour = self.swarm.behaviour_mut();
                 let id = match protocol {
                     Protocol::Status => behaviour.status.send_request(&peer, request),
@@ -789,7 +791,7 @@ impl Service {
     fn handle_reqresp(
         &mut self,
         protocol: Protocol,
-        event: request_response::Event<Request, Response>,
+        event: request_response::Event<io::Result<Request>, Response>,
     ) {
         match event {
             request_response::Event::Message {
@@ -799,7 +801,16 @@ impl Service {
                         request, channel, ..
                     },
                 ..
-            } => self.handle_inbound(peer, request, channel),
+            } => match request {
+                Ok(request) => self.handle_inbound(peer, request, channel),
+                Err(_) => self.respond(
+                    channel,
+                    Response::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: MALFORMED_REQUEST.to_string(),
+                    },
+                ),
+            },
             request_response::Event::Message {
                 message:
                     request_response::Message::Response {

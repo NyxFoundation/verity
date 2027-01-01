@@ -16,8 +16,6 @@ use std::io::{self, Read, Write};
 
 use futures::{AsyncRead, AsyncReadExt};
 
-use crate::config::max_framed_compressed_len;
-
 /// Frame-type byte for the stream identifier ("sNaPpY").
 const FRAME_STREAM_IDENTIFIER: u8 = 0xff;
 /// Frame-type byte for a compressed data frame.
@@ -57,15 +55,16 @@ pub fn decompress_block(compressed: &[u8], max: usize) -> io::Result<Vec<u8>> {
 }
 
 /// The complete stream-identifier frame every framed section begins with.
-const STREAM_IDENTIFIER_FRAME: [u8; 10] =
+pub(crate) const STREAM_IDENTIFIER_FRAME: [u8; 10] =
     [0xff, 0x06, 0x00, 0x00, b's', b'N', b'a', b'P', b'p', b'Y'];
 
 /// Compresses a req/resp payload in the framed format, stream identifier included.
 ///
-/// An empty payload still carries the identifier — leanSpec's `frame_compress(b"")` is
-/// the ten identifier bytes, and a reader consumes them to find the next chunk's first
-/// byte. `snap`'s encoder writes its header lazily on the first data byte, so the empty
-/// case is spelled out.
+/// An empty payload still carries the identifier. leanSpec's `frame_compress(b"")` is the
+/// ten identifier bytes, and its reader takes nothing less. On a beacon network Lighthouse,
+/// Prysm and Lodestar read it, while Prysm fails on the length alone when that arrives
+/// together with the end of the stream, as it does over QUIC. `snap`'s encoder writes its
+/// header lazily on the first data byte, so the empty case is spelled out.
 pub fn compress_framed(payload: &[u8]) -> io::Result<Vec<u8>> {
     if payload.is_empty() {
         return Ok(STREAM_IDENTIFIER_FRAME.to_vec());
@@ -82,14 +81,17 @@ pub fn compress_framed(payload: &[u8]) -> io::Result<Vec<u8>> {
 /// the last consumed frame.
 ///
 /// Refuses reserved unskippable frames, a malformed stream identifier, a frame sequence
-/// whose decompressed size oversteps the declared length, and a compressed byte count
-/// beyond [`max_framed_compressed_len`] of the declared length. CRC verification happens
-/// in the final decode pass over the collected frames.
-pub async fn read_framed<T>(io: &mut T, uncompressed_len: usize) -> io::Result<Vec<u8>>
+/// whose decompressed size oversteps the declared length, and frames of more than
+/// `max_compressed` bytes together (`FrameLimit`). CRC verification happens in the final
+/// decode pass over the collected frames.
+pub async fn read_framed<T>(
+    io: &mut T,
+    uncompressed_len: usize,
+    max_compressed: usize,
+) -> io::Result<Vec<u8>>
 where
     T: AsyncRead + Unpin + Send,
 {
-    let max_compressed = max_framed_compressed_len(uncompressed_len);
     let mut collected: Vec<u8> = Vec::new();
     let mut decompressed_total = 0usize;
     // Every framed section begins with the stream identifier — even a zero-length one,
@@ -188,9 +190,43 @@ mod tests {
     use futures::executor::block_on;
     use futures::io::Cursor;
 
-    use crate::config::max_framed_compressed_len;
+    use crate::config::{FrameLimit, MAX_PAYLOAD_SIZE, max_framed_compressed_len};
 
     use super::*;
+
+    async fn read_lean(io: &mut Cursor<Vec<u8>>, len: usize) -> io::Result<Vec<u8>> {
+        read_framed(io, len, FrameLimit::LeanSpec.max_compressed(len)).await
+    }
+
+    /// Bytes no compressor makes shorter.
+    fn incompressible(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .take(len)
+        .collect()
+    }
+
+    #[test]
+    fn should_fit_both_limits_when_the_payload_does_not_compress() {
+        // What a writer adds is ten bytes once and eight per 64 KiB, so the limit is
+        // closest for the shortest payloads and after each new frame.
+        let frames = (1..=3).flat_map(|n| [n * 65536 - 1, n * 65536, n * 65536 + 1]);
+        for len in (1..=512).chain(frames).chain([MAX_PAYLOAD_SIZE]) {
+            let payload = incompressible(len);
+            let wire = compress_framed(&payload).expect("compress");
+            assert_eq!(wire.len(), 10 + 8 * len.div_ceil(65536) + len);
+            for limit in [FrameLimit::ConsensusSpecs, FrameLimit::LeanSpec] {
+                let max = limit.max_compressed(len);
+                let read = block_on(read_framed(&mut Cursor::new(&wire), len, max));
+                assert!(read.expect("within the limit") == payload, "{len} bytes");
+            }
+        }
+    }
 
     #[test]
     fn should_round_trip_when_block_compressed() {
@@ -211,7 +247,7 @@ mod tests {
         let payload = b"status and blocks".repeat(9000);
         let compressed = compress_framed(&payload).expect("compress");
         let restored =
-            block_on(read_framed(&mut Cursor::new(compressed), payload.len())).expect("read");
+            block_on(read_lean(&mut Cursor::new(compressed), payload.len())).expect("read");
         assert_eq!(restored, payload);
     }
 
@@ -221,7 +257,7 @@ mod tests {
         let mut wire = compress_framed(&payload).expect("compress");
         wire.extend_from_slice(b"NEXT");
         let mut cursor = Cursor::new(wire);
-        let restored = block_on(read_framed(&mut cursor, payload.len())).expect("read");
+        let restored = block_on(read_lean(&mut cursor, payload.len())).expect("read");
         assert_eq!(restored, payload);
         let mut rest = Vec::new();
         block_on(cursor.read_to_end(&mut rest)).expect("rest");
@@ -236,7 +272,7 @@ mod tests {
         let mut wire = compressed;
         wire.extend_from_slice(b"XX");
         let mut cursor = Cursor::new(wire);
-        let restored = block_on(read_framed(&mut cursor, 0)).expect("read");
+        let restored = block_on(read_lean(&mut cursor, 0)).expect("read");
         assert!(restored.is_empty());
         let mut rest = Vec::new();
         block_on(cursor.read_to_end(&mut rest)).expect("rest");
@@ -250,7 +286,7 @@ mod tests {
         let wire = hex_bytes(
             "ff060000734e6150705980140000505050505050505050505050505050505050505001050000503daa6178",
         );
-        let restored = block_on(read_framed(&mut Cursor::new(wire), 1)).expect("read");
+        let restored = block_on(read_lean(&mut Cursor::new(wire), 1)).expect("read");
         assert_eq!(restored, b"x");
     }
 
@@ -262,7 +298,7 @@ mod tests {
         wire.push(0x80);
         wire.extend_from_slice(&(padding as u32).to_le_bytes()[..3]);
         wire.extend(std::iter::repeat_n(0x50, padding));
-        let err = block_on(read_framed(&mut Cursor::new(wire), 1)).expect_err("over bound");
+        let err = block_on(read_lean(&mut Cursor::new(wire), 1)).expect_err("over bound");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -279,14 +315,14 @@ mod tests {
         let mut wire = vec![0xff, 0x06, 0x00, 0x00];
         wire.extend_from_slice(b"sNaPpY");
         wire.extend_from_slice(&[0x02, 0x01, 0x00, 0x00, 0xaa]);
-        let err = block_on(read_framed(&mut Cursor::new(wire), 1)).expect_err("reserved");
+        let err = block_on(read_lean(&mut Cursor::new(wire), 1)).expect_err("reserved");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
     fn should_reject_frames_when_they_decompress_past_declared_length() {
         let compressed = compress_framed(&[1u8; 100]).expect("compress");
-        let err = block_on(read_framed(&mut Cursor::new(compressed), 50)).expect_err("overrun");
+        let err = block_on(read_lean(&mut Cursor::new(compressed), 50)).expect_err("overrun");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -297,7 +333,7 @@ mod tests {
         // Flip a CRC bit in the first data frame (after the 10-byte stream identifier
         // and the 4-byte frame header).
         wire[14] ^= 0xff;
-        assert!(block_on(read_framed(&mut Cursor::new(wire), payload.len())).is_err());
+        assert!(block_on(read_lean(&mut Cursor::new(wire), payload.len())).is_err());
     }
 }
 

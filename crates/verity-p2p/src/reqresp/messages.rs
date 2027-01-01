@@ -112,6 +112,9 @@ pub enum Response {
     },
 }
 
+/// The text of this node's answer to a request it could not read.
+pub(crate) const MALFORMED_REQUEST: &str = "malformed request";
+
 /// Non-success response codes.
 ///
 /// `RESOURCE_UNAVAILABLE` deserves its asymmetry: it is the *legal* answer for history
