@@ -482,6 +482,12 @@ Verity follower without keys or engine, peered with both.
   validating node was on the new topics. Its own block on top of 64 left the payload out,
   Silver's did not, and the node could not follow Silver's until its next sync from the
   finalized block, at slot 75.
+- **On both gossip topics around the change** (2027-01-01, three runs, the digest changing at
+  slots 64 and 128). A node that does this and one that moved all at once ran beside two
+  Silver nodes in the same network, with 48 validators each. The first block of the new digest
+  came by gossip six times of six, against one of six: the other node had it 6.5 to 30 s into
+  the slot, by sync, and attested to the block before once. Neither had a message twice, and
+  neither lost a peer.
 - **For six and a half hours on a network set up the same way** (2027-01-01, before that
   fix, slots 6 to 1,947, both changes in it). No connection was lost, and every epoch was
   finalized in turn. 618 of 624 blocks Verity proposed were canonical: all 543 from epoch 7
