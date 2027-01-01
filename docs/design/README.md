@@ -1,6 +1,6 @@
 ---
 title: Design Documents
-last_updated: 2026-12-20
+last_updated: 2027-01-01
 tags:
   - design
   - index
@@ -27,6 +27,7 @@ elaborates one axis of it.
 | [Gloas Interop](gloas-interop.md) | How Verity joins a Gloas beacon network in stages — wire-level interop, then following the chain to finality as a non-validating node — what each stage deliberately does not do, and how it is checked against Lighthouse |
 | [Heze](heze.md) | What the Heze fork adds to the Gloas node at consensus-specs v1.7.0 (EIP-8015, EIP-8365, EIP-8483), why one type serves both forks, and how the vectors are run for each |
 | [leanXMSS on the beacon chain](xmss.md) | What the fork after Heze adds (EIP-8530, EIP-8390, EIP-8205, EIP-8531), why none of it is a `pq` module, how a proposer proves the votes it heard, how keys and leaves are handled, and what a devnet beside Silver showed |
+| [Receiving Req/Resp Messages](snappy-receive.md) | Where the proved Snappy receive step is used, what is proved and what is not, when the Rust reader is used instead, and how to move the pin |
 | [Verification Tooling](model-check.md) | Which verification technique applies to which zone, classified by assurance strength |
 
 Each document states its own status and the upstream revision it was read at. Where two
