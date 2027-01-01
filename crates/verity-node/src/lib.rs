@@ -91,7 +91,7 @@ pub use error::ConfigError;
 
 // Re-exported so the binary can name addresses and identities without a second dependency on
 // the networking crate; the libp2p version is pinned once, in the workspace manifest.
-pub use verity_p2p::{Multiaddr, identity};
+pub use verity_p2p::{Multiaddr, identity, reqresp_reader};
 // Re-exported for the same reason: the binary defaults its topic segment to the fork's digest
 // and does not otherwise depend on the types crate.
 pub use verity_types::config::GOSSIP_DIGEST;

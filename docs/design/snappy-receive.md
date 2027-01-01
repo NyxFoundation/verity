@@ -1,6 +1,6 @@
 ---
 title: Receiving Req/Resp Messages
-last_updated: 2027-01-01
+last_updated: 2027-01-02
 tags:
   - design
   - networking
@@ -12,8 +12,13 @@ tags:
 
 A req/resp message is a length and the Snappy frames that carry that many bytes. On x86-64 Linux with
 PCLMULQDQ it is read by [`snappy-asm`](https://github.com/NyxFoundation/snappy-asm), whose receive step
-is assembly proved against a Lean specification. Everywhere else it is read by the Rust reader that was
-there before.
+is assembly proved against a Lean specification. On a CPU without PCLMULQDQ it is read by the Rust reader
+that was there before.
+
+**This branch builds for x86-64 Linux GNU only**, with or without this reader: `verity-p2p` and
+`verity-chain` depend on `verity-consensus-sys`, the WOOF assembly, whose `build.rs` refuses any other
+target. The `cfg` around `snappy-asm` therefore decides nothing here yet. It is the same as on a branch
+without WOOF, where other targets build and read in Rust.
 
 ## Where it sits
 
@@ -24,7 +29,10 @@ error chunks of the lean and the beacon codec go through it.
 | --- | --- |
 | Length 0 | `reqresp::lookahead`, before this function |
 | Any other, on a CPU with PCLMULQDQ | `read_proved` |
-| Any other, on another CPU or target | `read_in_rust` |
+| Any other, on another CPU | `read_in_rust` |
+
+The node says at startup which of the two it has: `req/resp reader: proved` or `req/resp reader: rust`. A
+virtual machine can hide PCLMULQDQ from a CPU that has it.
 
 `FrameLimit` reaches both readers. The step itself allows `n + n/6 + 1024` bytes of frames for a length
 of `n`. `snappy-asm` compares the lower limit of consensus-specs, `32 + n + n/6`, in Rust after each frame
@@ -51,8 +59,29 @@ refuse, and on memory:
   message has arrived.
 - A frame header reserves no memory. The Rust reader allocates what the header claims, up to the limit
   for the whole message, before a byte of the frame arrives.
+- **A peer that stops inside a message can make the node hold more than before, most of all when its data
+  compresses well.** The Rust reader keeps the frames as they arrived. The proved one keeps what it has
+  decompressed, with room for up to as much again, and room for the largest frame so far. That is at most
+  the declared length and 76,490 bytes. The table has the heap allocated for one stream that stops, for the
+  largest request and the largest chunk of a response, with everything arriving in packets of 1,400 bytes.
 - Errors can have another text, and a wrong checksum is `InvalidData` instead of the `Other` of `snap`.
   Nothing in Verity looks at either.
+
+| Message, where it stops | Sent | Held: Rust | Held: proved |
+| --- | ---: | ---: | ---: |
+| 136,192 bytes of zeros, one byte before the end | 6.4 KB | 6.4 KB | 134 KB |
+| 136,192 bytes that do not compress, one byte before the end | 136 KB | 136 KB | 197 KB |
+| 136,192 bytes, the first frame zeros and the rest not, inside the second frame | 52 KB | 69 KB | 197 KB |
+| The same with a skipped frame of 76,490 bytes after the first, inside the one behind it | 120 KB | 145 KB | 208 KB |
+| 136,192 bytes announced, then skipped frames up to the limit | 154 KB | 310 KB | 0 |
+| 136,192 bytes announced, then the header of a skipped frame that claims the limit | 17 B | 159 KB | refused |
+| 10 MiB of zeros, one byte before the end | 0.49 MB | 0.80 MB | 10.5 MB |
+| 10 MiB that do not compress, one byte before the end | 10.5 MB | 16.8 MB | 10.6 MB |
+
+**The most a stream can make the node allocate did not grow.** For the proved reader it is the formula
+above, 213 KB for the largest request and 10.6 MB for a response of 10 MiB. The Rust reader doubles its
+buffer as frames arrive and allocates what a header claims, which came to 310 KB and 16.8 MB. A stream
+that stops is dropped after 10 seconds, as before.
 
 `should_read_the_same_with_the_proved_reader_and_the_rust_one` runs both on whole, cut, changed and padded
 messages and compares what they accept, the data and the position.
@@ -90,6 +119,24 @@ The requests for 64 slots take about 0.11 s in the first table, and importing th
 larger ratios in the document of the crate are for the reader alone, without a network.
 
 Every node ended on the head root of the client it synced from, and both clients got the same bytes.
+
+**Two validators at once**, 2027-01-02: the commit before this reader (`eaf3aca`) and the one after it
+(`8ba7aad`) on one `orb-devnet-1` network beside two Lighthouse nodes, 640 validators and a geth each, for
+490 slots with transactions and blobs. The machine was busy with other work all the time (median 77% of its
+CPU), so the times are late for both; each row compares the same slots.
+
+| Seconds after the start of the slot, median (90% of slots within) | Rust | Proved |
+| --- | ---: | ---: |
+| Another client's or own block imported | 0.76 (3.1) | 0.75 (3.2) |
+| Attestations sent | 4.63 (10.4) | 4.66 (9.7) |
+| Payload votes sent | 9.23 (11.1) | 9.21 (11.0) |
+| Own block proposed | 0.98 (2.2) | 1.06 (2.1) |
+| Own blocks proposed, and canonical | 23, 22 | 23, 22 |
+
+The block the first node lost was proposed 4.5 s into its slot. The second lost the one of slot 233: it had
+missed the payload of slot 232, left it out, and then could not follow until it was started again at slot
+370. That is the range sync of #120, the same code in both commits and fixed since (#121, #122). The times
+leave out the slots from there to 400.
 
 ## Moving the pin
 

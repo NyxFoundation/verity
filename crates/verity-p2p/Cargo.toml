@@ -43,6 +43,7 @@ verity-consensus-sys.workspace = true
 verity-types.workspace = true
 
 # The proved reader is assembly for this target. Everywhere else req/resp is read in Rust.
+# (`verity-consensus-sys` above refuses every other target already.)
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))'.dependencies]
 snappy-asm.workspace = true
 
