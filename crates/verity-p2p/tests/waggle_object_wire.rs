@@ -8,7 +8,9 @@ use libp2p::{Multiaddr, PeerId, Stream, StreamProtocol, SwarmBuilder, noise, tcp
 use libp2p_stream::Control;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use verity_p2p::beacon::{BeaconConfig, BeaconEvent, BeaconEvents, GossipKind, ObjectPieces};
+use verity_p2p::beacon::{
+    BeaconConfig, BeaconEvent, BeaconEvents, GossipKind, GossipTopic, ObjectPieces,
+};
 use verity_p2p::identity;
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -192,8 +194,8 @@ async fn raw_peer(address: Multiaddr) -> (Control, Stream, JoinHandle<()>) {
 
 async fn next_message(events: &mut BeaconEvents) -> ObjectPieces {
     loop {
-        if let BeaconEvent::Waggle { kind, message, .. } = events.recv().await.unwrap() {
-            assert_eq!(kind, GossipKind::AggregateAndProof);
+        if let BeaconEvent::Waggle { topic, message, .. } = events.recv().await.unwrap() {
+            assert_eq!(topic.kind, GossipKind::AggregateAndProof);
             return message;
         }
     }
@@ -240,7 +242,10 @@ async fn should_validate_entire_object_frames_when_a_raw_tcp_peer_sends_hostile_
         vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
         [0x25, 0x4f, 0xa0, 0xbf],
     );
-    config.waggle = vec![GossipKind::AggregateAndProof];
+    config.waggle = vec![GossipTopic::new(
+        GossipKind::AggregateAndProof,
+        config.fork_digest,
+    )];
     let (node, mut events, node_task) = verity_p2p::beacon::spawn(config).await.unwrap();
     let address = timeout(DEADLINE, async {
         loop {

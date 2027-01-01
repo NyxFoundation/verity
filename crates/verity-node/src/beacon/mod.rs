@@ -69,8 +69,8 @@ use verity_crypto::kzg::Kzg;
 use verity_db::{BeaconRepository, ColumnFamily, RocksBackend};
 use verity_p2p::beacon::{
     BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, Chunk, GOODBYE_CLIENT_SHUTDOWN,
-    GOODBYE_IRRELEVANT_NETWORK, GossipKind, MAX_REQUEST_BLOCKS, MessageId, MetaData, Request,
-    Response, Status, StatusChannel, VERDICT_WINDOW,
+    GOODBYE_IRRELEVANT_NETWORK, GossipKind, GossipTopic, MAX_REQUEST_BLOCKS, MessageId, MetaData,
+    Request, Response, Status, StatusChannel, VERDICT_WINDOW,
 };
 use verity_p2p::gossip::limits::MAX_PUBLISH_MESSAGES;
 use verity_p2p::multiaddr::Protocol;
@@ -495,6 +495,7 @@ impl BeaconNode {
             chain.clone(),
             handle.clone(),
             Clock::new(anchor.genesis_time, config.spec.clone()),
+            config.spec.fork_digests(anchor.genesis_validators_root),
         );
         let counters = Arc::new(BeaconCounters::default());
         let syncing = Arc::new(Mutex::new(()));
@@ -630,6 +631,11 @@ impl BeaconNode {
 /// inside a slot, so that a fork's first slot is heard.
 const REJOIN_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How many epochs before a change of digest the Waggle topics of the next are joined.
+const JOIN_AHEAD: Epoch = 1;
+/// How many epochs after it those of the former are left.
+const STAY_AFTER: Epoch = 2;
+
 /// What decides the fork and the subnets a node is on at an epoch.
 struct Wire {
     spec: NetworkSpec,
@@ -649,8 +655,8 @@ struct Wire {
 struct Joined {
     fork_digest: ForkDigest,
     topics: Vec<GossipKind>,
-    /// The channels joined over Waggle instead.
-    waggle: Vec<GossipKind>,
+    /// The topics joined over Waggle instead, those of a digest to come or gone included.
+    waggle: Vec<GossipTopic>,
     metadata: MetaData,
 }
 
@@ -679,11 +685,6 @@ impl Wire {
         let mut topics = GossipKind::ALL.to_vec();
         // [Modified in PQ:EIP8529] Aggregates are on a Waggle topic of the same name, and
         // the gossipsub one is neither joined nor published on.
-        let waggle = if pq {
-            vec![GossipKind::AggregateAndProof]
-        } else {
-            Vec::new()
-        };
         if pq {
             topics.retain(|kind| {
                 !matches!(
@@ -719,9 +720,25 @@ impl Wire {
         Joined {
             fork_digest: self.spec.fork_digest(self.genesis_validators_root, epoch),
             topics,
-            waggle,
+            waggle: self.waggle_topics(epoch),
             metadata,
         }
+    }
+
+    /// The Waggle topics to be on at `epoch`: that of the digest in force, the next one's
+    /// from [`JOIN_AHEAD`] before it is, and a former one's for [`STAY_AFTER`] after it was
+    /// (`specs/altair/p2p-interface.md`, "Transitioning the gossip", which EIP-8529 refers
+    /// to). Oldest first.
+    fn waggle_topics(&self, epoch: Epoch) -> Vec<GossipTopic> {
+        let mut topics = Vec::new();
+        for epoch in epoch.saturating_sub(STAY_AFTER)..=epoch.saturating_add(JOIN_AHEAD) {
+            let digest = self.spec.fork_digest(self.genesis_validators_root, epoch);
+            let topic = GossipTopic::new(GossipKind::AggregateAndProof, digest);
+            if self.spec.is_pq(epoch) && !topics.contains(&topic) {
+                topics.push(topic);
+            }
+        }
+        topics
     }
 
     /// `fields` as a record made at `epoch` on `joined` has them: the fork, the next
@@ -869,11 +886,15 @@ impl PeerTask {
             }
             // Aggregates are the one thing on Waggle.
             BeaconEvent::Waggle {
-                source, message, ..
-            } => self.woof.message(source, message),
+                topic,
+                source,
+                message,
+            } => self.woof.message(topic.fork_digest, source, message),
             BeaconEvent::WaggleSubscription {
-                peer, subscribed, ..
-            } => self.woof.subscription(peer, subscribed),
+                topic,
+                peer,
+                subscribed,
+            } => self.woof.subscription(topic.fork_digest, peer, subscribed),
         }
     }
 
@@ -915,11 +936,14 @@ impl PeerTask {
     async fn rejoin(&mut self) {
         let epoch = epoch_of(self.clock.position().0);
         let next = self.wire.at(epoch, self.joined.metadata.seq_number);
-        if next.fork_digest == self.joined.fork_digest && next.topics == self.joined.topics {
+        let moved =
+            next.fork_digest != self.joined.fork_digest || next.topics != self.joined.topics;
+        if !moved && next.waggle == self.joined.waggle {
             return;
         }
-        // What a peer was told changed, so the number that says so moves.
-        let next = self.wire.at(epoch, self.joined.metadata.seq_number + 1);
+        // What a peer was told changed with a move, so the number that says so moves too.
+        let seq_number = self.joined.metadata.seq_number + u64::from(moved);
+        let next = self.wire.at(epoch, seq_number);
         if self
             .handle
             .rejoin(
@@ -931,6 +955,15 @@ impl PeerTask {
             .await
             .is_err()
         {
+            return;
+        }
+        tracing::info!(
+            epoch,
+            topics = ?next.waggle.iter().map(GossipTopic::to_string).collect::<Vec<_>>(),
+            "on these waggle topics"
+        );
+        if !moved {
+            self.joined = next;
             return;
         }
         self.record = self.wire.record_fields(&next, epoch, self.record);
@@ -1525,6 +1558,34 @@ mod tests {
         assert_eq!(after.syncnets, None);
         assert_eq!(after.attnets, [0xff, 0xff, 0, 0, 0, 0, 0, 0]);
         assert_eq!(after.fork_digest, pq.fork_digest);
+    }
+
+    #[test]
+    fn should_be_on_the_next_waggle_topic_an_epoch_ahead_and_on_the_former_two_epochs_more() {
+        let mut wire = wire(true);
+        wire.spec.blob_schedule = vec![verity_types::beacon::BlobParameters {
+            epoch: 20,
+            max_blobs_per_block: 15,
+        }];
+        let topic = |epoch| {
+            let digest = wire.at(epoch, 1).fork_digest;
+            GossipTopic::new(GossipKind::AggregateAndProof, digest)
+        };
+        // Before this fork there is no such topic, and its first one is joined ahead of it.
+        let (pq, blobs) = (topic(5), topic(20));
+        assert_ne!(pq, blobs);
+        for (epoch, expected) in [
+            (3, vec![]),
+            (4, vec![pq]),
+            (5, vec![pq]),
+            (18, vec![pq]),
+            (19, vec![pq, blobs]),
+            (20, vec![pq, blobs]),
+            (21, vec![pq, blobs]),
+            (22, vec![blobs]),
+        ] {
+            assert_eq!(wire.at(epoch, 1).waggle, expected, "epoch {epoch}");
+        }
     }
 
     #[test]

@@ -34,15 +34,16 @@ use tokio::sync::mpsc;
 use verity_chain::beacon::gossip::SEEN;
 use verity_chain::beacon::woof;
 use verity_p2p::PeerId;
-use verity_p2p::beacon::{BeaconHandle, GossipKind, ObjectPieces};
+use verity_p2p::beacon::{BeaconHandle, GossipKind, GossipTopic, ObjectPieces};
 use verity_types::Slot;
 use verity_types::beacon::woof::{MAX_PROOF_CHUNK_SIZE, TOTAL_PROOF_CHUNKS};
 use verity_types::beacon::{
-    AggregateId, AggregatePiece, ProofChunk, ProofChunkMetadata, SignedAggregateAndProof,
-    SignedAggregateHeader,
+    AggregateId, AggregatePiece, ForkDigest, ProofChunk, ProofChunkMetadata,
+    SignedAggregateAndProof, SignedAggregateHeader,
 };
 
 use super::chain::{ChainHandle, Clock, Gossip};
+use super::config::ForkDigests;
 
 /// `PUSH_PEERS`.
 const PUSH_PEERS: usize = 2;
@@ -62,8 +63,8 @@ const MAX_TRACKED: usize = 1024;
 /// Every chunk.
 const ALL: u64 = u64::MAX;
 
-/// A message for one peer.
-type Outgoing = (PeerId, ObjectPieces);
+/// A message for one peer, and the digest of the topic it goes on.
+type Outgoing = (PeerId, ObjectPieces, ForkDigest);
 
 /// What is known of one peer about one aggregate.
 #[derive(Default)]
@@ -82,6 +83,8 @@ struct View {
 
 /// One tracked aggregate.
 struct Aggregate {
+    /// The digest of the topic it is disseminated on: that of its slot's epoch.
+    digest: ForkDigest,
     /// Held exactly when a chunk is.
     header: Option<SignedAggregateHeader>,
     chunks: Vec<Option<ProofChunk>>,
@@ -94,8 +97,9 @@ struct Aggregate {
 }
 
 impl Aggregate {
-    fn new() -> Self {
+    fn new(digest: ForkDigest) -> Self {
         Self {
+            digest,
             header: None,
             chunks: vec![None; TOTAL_PROOF_CHUNKS],
             peers: HashMap::new(),
@@ -127,7 +131,7 @@ impl Aggregate {
         view.has |= 1 << index;
         view.header = true;
         view.told = Some(have);
-        Some((peer, message(id, have, 0, Some(&piece))))
+        Some((peer, message(id, have, 0, Some(&piece)), self.digest))
     }
 }
 
@@ -152,24 +156,29 @@ fn message(
     }
 }
 
-/// The aggregates tracked and the peers on the topic.
+/// The aggregates tracked and the peers on their topics.
 #[derive(Default)]
 struct Tracker {
     aggregates: HashMap<AggregateId, Aggregate>,
-    /// The peers subscribed to the topic, in the order they subscribed.
-    peers: Vec<PeerId>,
+    /// The peers subscribed to the topic of each digest, in the order they subscribed.
+    peers: HashMap<ForkDigest, Vec<PeerId>>,
+    digests: ForkDigests,
 }
 
 impl Tracker {
-    fn subscription(&mut self, peer: PeerId, subscribed: bool) {
-        self.peers.retain(|known| *known != peer);
+    fn subscription(&mut self, digest: ForkDigest, peer: PeerId, subscribed: bool) {
+        let peers = self.peers.entry(digest).or_default();
+        peers.retain(|known| *known != peer);
         if subscribed {
-            self.peers.push(peer);
-        } else {
-            // A peer that comes back starts over: it may hold nothing it held.
-            for aggregate in self.aggregates.values_mut() {
-                aggregate.peers.remove(&peer);
-            }
+            return peers.push(peer);
+        }
+        if peers.is_empty() {
+            self.peers.remove(&digest);
+        }
+        // A peer that comes back starts over: it may hold nothing it held.
+        let on_it = |aggregate: &&mut Aggregate| aggregate.digest == digest;
+        for aggregate in self.aggregates.values_mut().filter(on_it) {
+            aggregate.peers.remove(&peer);
         }
     }
 
@@ -191,8 +200,15 @@ impl Tracker {
         if rival || self.aggregates.len() >= MAX_TRACKED {
             return false;
         }
-        self.aggregates.insert(*id, Aggregate::new());
+        let digest = self.digests.at(id.slot);
+        self.aggregates.insert(*id, Aggregate::new(digest));
         true
+    }
+
+    /// How many peers are subscribed to the topic of `signed`.
+    fn reached(&self, signed: &SignedAggregateAndProof) -> usize {
+        let digest = self.digests.at(signed.message.aggregate.data.slot);
+        subscribers(&self.peers, digest).len()
     }
 
     fn holds_header(&self, id: &AggregateId) -> bool {
@@ -253,7 +269,8 @@ impl Tracker {
                 }
             }
         }
-        let subscribed = self.peers.contains(&peer);
+        let peers = subscribers(&self.peers, aggregate.digest);
+        let subscribed = peers.contains(&peer);
         if let Some(metadata) = metadata {
             let view = aggregate.peers.entry(peer).or_default();
             view.has |= metadata.have;
@@ -265,7 +282,7 @@ impl Tracker {
                 }
             }
         }
-        Self::request(id, aggregate, &self.peers, now, &mut out);
+        Self::request(id, aggregate, peers, now, &mut out);
         (out, complete)
     }
 
@@ -317,7 +334,7 @@ impl Tracker {
                 in_flight |= 1 << index;
                 view.asked = u8::try_from(index).ok().map(|index| (index, now));
                 view.told = Some(have);
-                out.push((*peer, message(id, have, 1 << index, None)));
+                out.push((*peer, message(id, have, 1 << index, None), aggregate.digest));
             }
         }
     }
@@ -334,21 +351,22 @@ impl Tracker {
             let have = aggregate.have();
             let mut announced = 0;
             let start = aggregate.cursor;
-            for offset in 0..self.peers.len() {
+            let peers = subscribers(&self.peers, aggregate.digest);
+            for offset in 0..peers.len() {
                 if have == 0 || announced == ANNOUNCE_PEERS {
                     break;
                 }
-                let position = (start + offset) % self.peers.len();
-                let peer = self.peers[position];
+                let position = (start + offset) % peers.len();
+                let peer = peers[position];
                 let view = aggregate.peers.entry(peer).or_default();
                 if view.told != Some(have) && view.has != ALL {
                     view.told = Some(have);
                     announced += 1;
                     aggregate.cursor = position + 1;
-                    out.push((peer, message(id, have, 0, None)));
+                    out.push((peer, message(id, have, 0, None), aggregate.digest));
                 }
             }
-            Self::request(id, aggregate, &self.peers, now, &mut out);
+            Self::request(id, aggregate, peers, now, &mut out);
         }
         out
     }
@@ -366,14 +384,17 @@ impl Tracker {
             }
         };
         let id = woof::id(&header.message);
-        let aggregate = self.aggregates.entry(id).or_insert_with(Aggregate::new);
+        let digest = self.digests.at(id.slot);
+        let aggregate = self.aggregates.entry(id);
+        let aggregate = aggregate.or_insert_with(|| Aggregate::new(digest));
         aggregate.header = Some(header);
         aggregate.chunks = chunks.into_iter().map(Some).collect();
         aggregate.closed = true;
+        let peers = subscribers(&self.peers, digest);
         let mut out = Vec::new();
         for index in 0..TOTAL_PROOF_CHUNKS {
-            for push in 0..PUSH_PEERS.min(self.peers.len()) {
-                let peer = self.peers[(index * PUSH_PEERS + push) % self.peers.len()];
+            for push in 0..PUSH_PEERS.min(peers.len()) {
+                let peer = peers[(index * PUSH_PEERS + push) % peers.len()];
                 out.extend(aggregate.piece(&id, peer, index));
             }
         }
@@ -381,9 +402,13 @@ impl Tracker {
     }
 }
 
+fn subscribers(peers: &HashMap<ForkDigest, Vec<PeerId>>, digest: ForkDigest) -> &[PeerId] {
+    peers.get(&digest).map_or(&[], Vec::as_slice)
+}
+
 enum Input {
-    Message(PeerId, ObjectPieces),
-    Subscription(PeerId, bool),
+    Message(ForkDigest, PeerId, ObjectPieces),
+    Subscription(ForkDigest, PeerId, bool),
     Broadcast(Box<SignedAggregateAndProof>),
 }
 
@@ -392,14 +417,14 @@ enum Input {
 pub struct WoofHandle(mpsc::UnboundedSender<Input>);
 
 impl WoofHandle {
-    /// What a peer said on the aggregates' Waggle topic.
-    pub fn message(&self, source: PeerId, message: ObjectPieces) {
-        let _ = self.0.send(Input::Message(source, message));
+    /// What a peer said on the aggregates' Waggle topic of `digest`.
+    pub fn message(&self, digest: ForkDigest, source: PeerId, message: ObjectPieces) {
+        let _ = self.0.send(Input::Message(digest, source, message));
     }
 
-    /// A peer subscribed to the topic, or left it.
-    pub fn subscription(&self, peer: PeerId, subscribed: bool) {
-        let _ = self.0.send(Input::Subscription(peer, subscribed));
+    /// A peer subscribed to the topic of `digest`, or one of the two left it.
+    pub fn subscription(&self, digest: ForkDigest, peer: PeerId, subscribed: bool) {
+        let _ = self.0.send(Input::Subscription(digest, peer, subscribed));
     }
 
     /// Broadcasts one of this node's own aggregates, already through its validation.
@@ -409,10 +434,18 @@ impl WoofHandle {
 }
 
 /// Starts the task. It stops when the last handle to it is dropped.
-pub fn spawn(chain: ChainHandle, network: BeaconHandle, clock: Clock) -> WoofHandle {
+pub fn spawn(
+    chain: ChainHandle,
+    network: BeaconHandle,
+    clock: Clock,
+    digests: ForkDigests,
+) -> WoofHandle {
     let (inputs, mut inbox) = mpsc::unbounded_channel();
     let mut task = Task {
-        tracker: Tracker::default(),
+        tracker: Tracker {
+            digests,
+            ..Tracker::default()
+        },
         chain,
         network,
         clock,
@@ -423,17 +456,22 @@ pub fn spawn(chain: ChainHandle, network: BeaconHandle, clock: Clock) -> WoofHan
         loop {
             tokio::select! {
                 input = inbox.recv() => match input {
-                    Some(Input::Message(peer, message)) => task.on_message(peer, message).await,
-                    Some(Input::Subscription(peer, subscribed)) => {
-                        tracing::debug!(%peer, subscribed, "peer on the aggregates' waggle topic");
-                        task.tracker.subscription(peer, subscribed);
+                    Some(Input::Message(digest, peer, message)) => {
+                        task.on_message(digest, peer, message).await;
+                    }
+                    Some(Input::Subscription(digest, peer, subscribed)) => {
+                        tracing::debug!(
+                            %peer, digest = %hex::encode(digest), subscribed,
+                            "peer on the aggregates' waggle topic"
+                        );
+                        task.tracker.subscription(digest, peer, subscribed);
                     }
                     Some(Input::Broadcast(signed)) => {
                         let out = task.tracker.broadcast(&signed);
                         tracing::debug!(
                             slot = signed.message.aggregate.data.slot.0,
                             aggregator = signed.message.aggregator_index.0,
-                            peers = task.tracker.peers.len(),
+                            peers = task.tracker.reached(&signed),
                             messages = out.len(),
                             "aggregate pushed"
                         );
@@ -460,18 +498,16 @@ struct Task {
 
 impl Task {
     async fn send(&self, out: Vec<Outgoing>) {
-        for (peer, message) in out {
-            let _ = self
-                .network
-                .waggle(GossipKind::AggregateAndProof, peer, message)
-                .await;
+        for (peer, message, digest) in out {
+            let topic = GossipTopic::new(GossipKind::AggregateAndProof, digest);
+            let _ = self.network.waggle(topic, peer, message).await;
         }
     }
 
     /// The EIP's "Validation", in its order: the message is well-formed, its aggregate
-    /// is one to track, a header it brings that the node lacks is an aggregator's, and
+    /// is one to track and of the topic's digest, a header it brings that the node lacks is an aggregator's, and
     /// then the chunk and the metadata ([`Tracker::on_message`]).
-    async fn on_message(&mut self, peer: PeerId, message: ObjectPieces) {
+    async fn on_message(&mut self, digest: ForkDigest, peer: PeerId, message: ObjectPieces) {
         let Ok(id) = AggregateId::from_ssz_bytes(&message.object_id) else {
             return;
         };
@@ -486,7 +522,9 @@ impl Task {
         let (Ok(metadata), Ok(piece)) = (metadata.transpose(), piece.transpose()) else {
             return tracing::debug!(%peer, "malformed waggle message");
         };
-        if !self.tracker.track(&id, self.clock.position().0) {
+        if self.tracker.digests.at(id.slot) != digest
+            || !self.tracker.track(&id, self.clock.position().0)
+        {
             return;
         }
         let mut header = None;

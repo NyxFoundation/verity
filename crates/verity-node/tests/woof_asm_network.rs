@@ -9,7 +9,7 @@ use tokio::time::timeout;
 use verity_chain::beacon::validator::{AttesterDuty, single_vote};
 use verity_chain::beacon::woof;
 use verity_p2p::beacon::{
-    BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, GossipKind, ObjectPieces,
+    BeaconConfig, BeaconEvent, BeaconEvents, BeaconHandle, GossipKind, GossipTopic, ObjectPieces,
 };
 use verity_p2p::{Multiaddr, PeerId, identity};
 use verity_types::beacon::{
@@ -17,6 +17,10 @@ use verity_types::beacon::{
     ProofChunkMetadata, SignedAggregateAndProof, SignedAggregateHeader, XmssSignature,
 };
 use verity_types::{Slot, ValidatorIndex};
+
+/// The aggregates' topic on a digest of no meaning.
+const TOPIC: GossipTopic =
+    GossipTopic::new(GossipKind::AggregateAndProof, [0x25, 0x4f, 0xa0, 0xbf]);
 
 async fn next<T>(events: &mut BeaconEvents, select: impl Fn(BeaconEvent) -> Option<T>) -> T {
     timeout(Duration::from_secs(30), async {
@@ -35,9 +39,9 @@ async fn service() -> (BeaconHandle, BeaconEvents, Multiaddr) {
     let mut config = BeaconConfig::new(
         identity::Keypair::generate_secp256k1(),
         vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
-        [0x25, 0x4f, 0xa0, 0xbf],
+        TOPIC.fork_digest,
     );
-    config.waggle = vec![GossipKind::AggregateAndProof];
+    config.waggle = vec![TOPIC];
     let (handle, mut events, _task) = verity_p2p::beacon::spawn(config).await.unwrap();
     let address = next(&mut events, |event| match event {
         BeaconEvent::NewListenAddr(address) => Some(address),
@@ -119,11 +123,7 @@ async fn transfer(
     let mut received_header: Option<SignedAggregateHeader> = None;
     for chunk in chunks {
         sender
-            .waggle(
-                GossipKind::AggregateAndProof,
-                receiver.local_peer_id(),
-                message(&header, chunk),
-            )
+            .waggle(TOPIC, receiver.local_peer_id(), message(&header, chunk))
             .await
             .unwrap();
         let arrived = next(events, |event| match event {

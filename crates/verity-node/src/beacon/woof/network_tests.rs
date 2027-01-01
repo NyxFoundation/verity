@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 use verity_chain::beacon::validator::{AttesterDuty, single_vote};
 use verity_p2p::Multiaddr;
-use verity_p2p::beacon::{BeaconConfig, BeaconEvent, BeaconHandle, GossipKind};
+use verity_p2p::beacon::{BeaconConfig, BeaconEvent, BeaconHandle, GossipKind, GossipTopic};
 use verity_p2p::identity::Keypair;
 use verity_types::beacon::{
     AggregateAndProof, AttestationData, AttestationProof, SignedAggregateAndProof, XmssSignature,
@@ -17,7 +17,7 @@ use verity_types::{Slot, ValidatorIndex};
 
 use super::super::EVENT_BUFFER;
 use super::super::chain::{ChainHandle, Clock, Gossip};
-use super::super::config::NetworkSpec;
+use super::super::config::{ForkDigests, NetworkSpec};
 use super::WoofHandle;
 
 const FORK_DIGEST: [u8; 4] = [0x25, 0x4f, 0xa0, 0xbf];
@@ -63,14 +63,15 @@ async fn node(listen: &str) -> Node {
         vec![listen.parse().expect("multiaddr")],
         FORK_DIGEST,
     );
-    config.waggle = vec![GossipKind::AggregateAndProof];
+    config.waggle = vec![GossipTopic::new(GossipKind::AggregateAndProof, FORK_DIGEST)];
     config.event_buffer = EVENT_BUFFER;
     let (network, mut events, _task) = verity_p2p::beacon::spawn(config).await.expect("a node");
     let Some(BeaconEvent::NewListenAddr(address)) = events.recv().await else {
         panic!("the first event is the listen address");
     };
     let (chain, accepted) = ChainHandle::accepting();
-    let woof = super::spawn(chain, network.clone(), clock());
+    let digests = ForkDigests::of([(0, FORK_DIGEST)]);
+    let woof = super::spawn(chain, network.clone(), clock(), digests);
     let (subscribed, subscribers) = mpsc::unbounded_channel();
     // The peer task's part (`Peers::on_event`).
     let task = woof.clone();
@@ -78,14 +79,16 @@ async fn node(listen: &str) -> Node {
         while let Some(event) = events.recv().await {
             match event {
                 BeaconEvent::Waggle {
-                    source, message, ..
-                } => task.message(source, message),
+                    topic,
+                    source,
+                    message,
+                } => task.message(topic.fork_digest, source, message),
                 BeaconEvent::WaggleSubscription {
+                    topic,
                     peer,
                     subscribed: on,
-                    ..
                 } => {
-                    task.subscription(peer, on);
+                    task.subscription(topic.fork_digest, peer, on);
                     if on {
                         let _ = subscribed.send(());
                     }

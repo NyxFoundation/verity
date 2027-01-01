@@ -377,7 +377,7 @@ impl NetworkSpec {
 /// The fork digests of one network, each from the epoch it starts at, in order. A
 /// response chunk is typed by the digest of its own slot's epoch, which is not the
 /// node's current one for a block from before a fork.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForkDigests(Vec<(Epoch, ForkDigest)>);
 
 impl ForkDigests {

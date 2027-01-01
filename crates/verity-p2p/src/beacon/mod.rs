@@ -107,8 +107,9 @@ pub struct BeaconConfig {
     /// The gossip channels to join: [`GossipKind::ALL`], and whichever subnets the node
     /// serves.
     pub topics: Vec<GossipKind>,
-    /// The channels to join over Waggle instead of gossipsub (`waggle`).
-    pub waggle: Vec<GossipKind>,
+    /// The topics to join over Waggle, whose channels are not on gossipsub (`waggle`). They
+    /// may be of other digests than `fork_digest`.
+    pub waggle: Vec<GossipTopic>,
     /// What the node answers a `MetaData` request with.
     pub metadata: MetaData,
     /// Capacity of the command channel into the network task.
