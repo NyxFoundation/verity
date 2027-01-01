@@ -361,6 +361,7 @@ async fn main() -> ExitCode {
         Some(Command::Beacon(beacon)) => {
             init_logging(beacon.verbose);
             warn_about_key_logging();
+            log_reqresp_reader();
             run_beacon(*beacon).await
         }
         Some(Command::DepositData(deposit)) => {
@@ -370,6 +371,7 @@ async fn main() -> ExitCode {
         None => {
             init_logging(args.verbose);
             warn_about_key_logging();
+            log_reqresp_reader();
             run(args).await
         }
     };
@@ -597,6 +599,12 @@ fn warn_about_key_logging() {
              file; unset it outside debugging"
         );
     }
+}
+
+/// Names the reader of req/resp messages: the proved one needs a CPU feature, and without it
+/// the node reads with the Rust one and works just the same (`docs/design/snappy-receive.md`).
+fn log_reqresp_reader() {
+    tracing::info!("req/resp reader: {}", verity_node::reqresp_reader());
 }
 
 #[cfg(test)]
