@@ -5,7 +5,9 @@
 use libssz::SszEncode;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
-use verity_types::beacon::{BlobParameters, Epoch, SignedExecutionPayloadEnvelope};
+use verity_types::beacon::{
+    BlobParameters, DataColumnSidecar, Epoch, SignedExecutionPayloadEnvelope,
+};
 
 use super::chain::scripted::{self, Taken, block, envelope};
 use super::*;
@@ -89,7 +91,19 @@ struct Reports {
     waggle: mpsc::UnboundedReceiver<GossipTopic>,
 }
 
-/// A peer on the topics of every digest, which serves `payloads` by root and no range.
+/// The sidecar the scripted chain waits for, of `root`'s block.
+fn column(root: Bytes32) -> DataColumnSidecar {
+    DataColumnSidecar {
+        index: scripted::COLUMN,
+        column: Default::default(),
+        kzg_proofs: Default::default(),
+        slot: ELSEWHERE,
+        beacon_block_root: root,
+    }
+}
+
+/// A peer on the topics of every digest, which serves `payloads` and any block's column by
+/// root, and no range.
 async fn peer(payloads: Vec<SignedExecutionPayloadEnvelope>) -> (BeaconHandle, Reports) {
     let on = |kind| [0, 1, 3].map(|epoch| GossipTopic::new(kind, digest(epoch)));
     let mut config = config(GossipKind::ALL.into_iter().flat_map(on).collect());
@@ -113,6 +127,13 @@ async fn peer(payloads: Vec<SignedExecutionPayloadEnvelope>) -> (BeaconHandle, R
                             .map(|held| Chunk {
                                 fork_digest: digest(1),
                                 payload: held.to_ssz(),
+                            })
+                            .collect(),
+                        Request::ColumnsByRoot(wanted) => wanted
+                            .iter()
+                            .map(|wanted| Chunk {
+                                fork_digest: digest(1),
+                                payload: column(wanted.block_root).to_ssz(),
                             })
                             .collect(),
                         _ => Vec::new(),
@@ -424,27 +445,133 @@ async fn should_fetch_the_payload_a_block_builds_on_and_then_take_the_block() {
     );
 }
 
+/// A block whose payload carries a blob when `blobs`, its payload, and a forgery of that.
+struct Proposal {
+    block: SignedBeaconBlock,
+    payload: SignedExecutionPayloadEnvelope,
+    forged: SignedExecutionPayloadEnvelope,
+}
+
+impl Proposal {
+    fn on(anchor: &SignedBeaconBlock, blobs: bool) -> Self {
+        let mut block = block(ELSEWHERE.0, root(anchor), 0xa1, 0xa0);
+        if blobs {
+            let bid = &mut block.message.body.signed_execution_payload_bid.message;
+            bid.blob_kzg_commitments = vec![[0xc0; 48]].into();
+        }
+        let payload = payload(root(&block));
+        let forged = SignedExecutionPayloadEnvelope {
+            signature: [0xff; 96],
+            ..payload.clone()
+        };
+        Self {
+            block,
+            payload,
+            forged,
+        }
+    }
+}
+
+/// The payload of `root`'s block, for the slot the relay tests are about.
+fn payload(root: Bytes32) -> SignedExecutionPayloadEnvelope {
+    let mut payload = envelope(root, 0xa1);
+    payload.message.payload.slot_number = ELSEWHERE.0;
+    payload
+}
+
+impl Scene {
+    /// Starts the node some four seconds before the slot of the relay tests, and waits for it.
+    async fn to_relay(anchor: SignedBeaconBlock) -> Self {
+        let scene = Self::before(ELSEWHERE, anchor, Vec::new()).await;
+        scene.at(ELSEWHERE, 20).await;
+        scene
+    }
+
+    async fn gossip_payload(&self, payload: &SignedExecutionPayloadEnvelope) {
+        self.gossip(GossipKind::ExecutionPayload, 0, payload.to_ssz())
+            .await;
+    }
+
+    /// Asserts that the node passes on `messages` messages in all, and no more.
+    async fn assert_relayed(&self, messages: u64) {
+        let relayed = || self.counters.gossip_relayed.load(Ordering::Relaxed);
+        let enough = async {
+            while relayed() < messages {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let _ = timeout(Duration::from_secs(2), enough).await;
+        // Time for the verdict on anything else that was sent.
+        sleep(Duration::from_millis(1200)).await;
+        assert_eq!(relayed(), messages, "messages passed on");
+    }
+}
+
 /// Gossipsub forwards nothing it was told to ignore, so the verdict has to wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn should_pass_on_a_payload_that_overtook_its_block() {
     let anchor = block(9, [0; 32], 0xa0, 0);
-    let first = block(ELSEWHERE.0, root(&anchor), 0xa1, 0xa0);
-    let mut payload = envelope(root(&first), 0xa1);
-    payload.message.payload.slot_number = ELSEWHERE.0;
-    let mut scene = Scene::before(ELSEWHERE, anchor, Vec::new()).await;
-    scene.at(ELSEWHERE, 20).await;
-    scene
-        .gossip(GossipKind::ExecutionPayload, 0, payload.to_ssz())
-        .await;
+    let proposal = Proposal::on(&anchor, false);
+    let scene = Scene::to_relay(anchor).await;
+    scene.gossip_payload(&proposal.payload).await;
     sleep(Duration::from_millis(150)).await;
-    scene.gossip_block(&first).await;
-    assert_eq!(scene.take().await, Taken::Block(root(&first)));
-    assert_eq!(scene.take().await, Taken::Payload(root(&first)));
-    let relayed = async {
-        while scene.counters.gossip_relayed.load(Ordering::Relaxed) < 2 {
-            sleep(Duration::from_millis(10)).await;
-        }
-    };
-    let both = timeout(Duration::from_secs(2), relayed).await;
-    assert!(both.is_ok(), "the block alone was passed on");
+    scene.gossip_block(&proposal.block).await;
+    scene.assert_relayed(2).await;
+}
+
+/// Gossip brings no column here: the peer that forwarded the payload is asked for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_pass_on_a_payload_with_blobs_that_overtook_its_block() {
+    let anchor = block(9, [0; 32], 0xa0, 0);
+    let proposal = Proposal::on(&anchor, true);
+    let scene = Scene::to_relay(anchor).await;
+    scene.gossip_payload(&proposal.payload).await;
+    sleep(Duration::from_millis(150)).await;
+    scene.gossip_block(&proposal.block).await;
+    scene.assert_relayed(2).await;
+}
+
+/// The payload that waits for its column is applied first, and the forgery then looks like a
+/// second copy of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_not_pass_on_a_forged_payload_that_came_while_its_column_was_missing() {
+    let anchor = block(9, [0; 32], 0xa0, 0);
+    let proposal = Proposal::on(&anchor, true);
+    let mut scene = Scene::to_relay(anchor).await;
+    scene.gossip_block(&proposal.block).await;
+    assert_eq!(scene.take().await, Taken::Block(root(&proposal.block)));
+    scene.gossip_payload(&proposal.payload).await;
+    sleep(Duration::from_millis(100)).await;
+    scene.gossip_payload(&proposal.forged).await;
+    scene.assert_relayed(2).await;
+}
+
+/// The chain task keeps one early payload for a block, and the forgery has the place.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_pass_on_an_early_payload_that_a_forged_one_was_ahead_of() {
+    let anchor = block(9, [0; 32], 0xa0, 0);
+    let proposal = Proposal::on(&anchor, false);
+    let scene = Scene::to_relay(anchor).await;
+    scene.gossip_payload(&proposal.forged).await;
+    sleep(Duration::from_millis(50)).await;
+    scene.gossip_payload(&proposal.payload).await;
+    sleep(Duration::from_millis(150)).await;
+    scene.gossip_block(&proposal.block).await;
+    scene.assert_relayed(2).await;
+}
+
+/// The chain task keeps a handful of early payloads, and forgeries push this one out.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_pass_on_an_early_payload_that_forged_ones_pushed_out() {
+    let anchor = block(9, [0; 32], 0xa0, 0);
+    let proposal = Proposal::on(&anchor, false);
+    let scene = Scene::to_relay(anchor).await;
+    scene.gossip_payload(&proposal.payload).await;
+    sleep(Duration::from_millis(50)).await;
+    for nobody in 1..=8 {
+        scene.gossip_payload(&payload([nobody; 32])).await;
+    }
+    sleep(Duration::from_millis(100)).await;
+    scene.gossip_block(&proposal.block).await;
+    scene.assert_relayed(2).await;
 }

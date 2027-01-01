@@ -1230,8 +1230,9 @@ impl Conversation {
 
     /// A gossip payload envelope. One that arrives ahead of its block, or of its block's
     /// data columns, is kept by the chain task and applied when they are here; columns
-    /// that gossip does not bring are asked of the peer that forwarded the envelope. One
-    /// that is lost is fetched by root ([`Self::recover_payload`]).
+    /// that gossip does not bring are asked of the peer that forwarded the envelope. It is
+    /// offered once more after that, as the chain task may have kept another in its place.
+    /// One that is lost is fetched by root ([`Self::recover_payload`]).
     async fn on_gossip_envelope(
         &self,
         source: PeerId,
@@ -1244,7 +1245,8 @@ impl Conversation {
             matches!(result, Err(reason) if reason == UNKNOWN_BLOCK || reason == DATA_UNAVAILABLE);
         if early && self.applied(&envelope).await {
             result = Ok(());
-        } else if result == Err(DATA_UNAVAILABLE) {
+        } else if early {
+            let offered = envelope.clone();
             let imported = range::import_with_columns(
                 &self.handle,
                 &self.chain,
@@ -1254,7 +1256,8 @@ impl Conversation {
             )
             .await;
             result = match imported {
-                Err(reason) if reason == SEEN => Ok(()),
+                // Seen: one for this block was verified, which need not be this one.
+                Err(reason) if reason == SEEN && self.applied(&offered).await => Ok(()),
                 other => other,
             };
         }
