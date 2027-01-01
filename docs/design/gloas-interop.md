@@ -133,7 +133,8 @@ the gossip it validated, and finds its peers by discovery.*
    the PTC votes, 9 s into the slot, the peer that forwarded the block is asked for it by
    root, and so is the peer whose block builds on a payload that is missing. The next
    block, this node's own included, then has its parent's payload. An envelope that overtakes its block on gossip is held (a
-   handful at most) and applied when the block arrives.
+   handful at most) and applied when the block arrives. Its verdict waits for that up to half
+   a second: what gossipsub is told to ignore it cannot pass on later (decision 22).
 10. **Fork choice is the specification's, less proposer re-orgs.** Stage 2 had only the
     part needed to follow. A validator's votes and proposals depend on the rest, so stage 3
     added it: store time (`on_tick`, at slot granularity), block timeliness and the

@@ -423,3 +423,28 @@ async fn should_fetch_the_payload_a_block_builds_on_and_then_take_the_block() {
         "by root, and no range sync first"
     );
 }
+
+/// Gossipsub forwards nothing it was told to ignore, so the verdict has to wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_pass_on_a_payload_that_overtook_its_block() {
+    let anchor = block(9, [0; 32], 0xa0, 0);
+    let first = block(ELSEWHERE.0, root(&anchor), 0xa1, 0xa0);
+    let mut payload = envelope(root(&first), 0xa1);
+    payload.message.payload.slot_number = ELSEWHERE.0;
+    let mut scene = Scene::before(ELSEWHERE, anchor, Vec::new()).await;
+    scene.at(ELSEWHERE, 20).await;
+    scene
+        .gossip(GossipKind::ExecutionPayload, 0, payload.to_ssz())
+        .await;
+    sleep(Duration::from_millis(150)).await;
+    scene.gossip_block(&first).await;
+    assert_eq!(scene.take().await, Taken::Block(root(&first)));
+    assert_eq!(scene.take().await, Taken::Payload(root(&first)));
+    let relayed = async {
+        while scene.counters.gossip_relayed.load(Ordering::Relaxed) < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let both = timeout(Duration::from_secs(2), relayed).await;
+    assert!(both.is_ok(), "the block alone was passed on");
+}

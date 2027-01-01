@@ -64,7 +64,7 @@ use libssz::{SszDecode, SszEncode};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use verity_chain::beacon::fork_choice::{
-    PARENT_PAYLOAD_UNVERIFIED, PAYLOAD_ATTESTATION_DUE_BPS, UNKNOWN_PARENT,
+    PARENT_PAYLOAD_UNVERIFIED, PAYLOAD_ATTESTATION_DUE_BPS, UNKNOWN_BLOCK, UNKNOWN_PARENT,
 };
 use verity_chain::beacon::gossip::SEEN;
 use verity_chain::beacon::{Invalid, Store, das};
@@ -156,9 +156,11 @@ const REDIAL_AFTER: Duration = Duration::from_secs(60);
 /// task then has no room for is dropped at its own queue.
 const EVENT_BUFFER: usize = chain::QUEUE + MAX_PUBLISH_MESSAGES;
 
-/// How long a payload waits for its columns to arrive by gossip before the peer that
-/// forwarded it is asked for them: they are published alongside it.
-const COLUMN_GRACE: Duration = Duration::from_millis(500);
+/// How long a payload from gossip waits for its block, and for its columns before the peer
+/// that forwarded it is asked for them: they are published alongside it.
+const PAYLOAD_GRACE: Duration = Duration::from_millis(500);
+/// How often a payload that waits is looked at.
+const PAYLOAD_POLL: Duration = Duration::from_millis(20);
 
 /// How many slots from a change of fork digest a peer may still be on, or already be on, the
 /// digest of the other side: clocks differ, and a `Status` takes its time.
@@ -1237,8 +1239,12 @@ impl Conversation {
     ) -> Result<(), Invalid> {
         let block_root = envelope.message.beacon_block_root;
         let mut result = self.chain.offer_envelope(envelope.clone()).await;
-        if result == Err(DATA_UNAVAILABLE) {
-            tokio::time::sleep(COLUMN_GRACE).await;
+        // The verdict waits with it: what gossipsub is told to ignore it cannot pass on later.
+        let early =
+            matches!(result, Err(reason) if reason == UNKNOWN_BLOCK || reason == DATA_UNAVAILABLE);
+        if early && self.applied(&envelope).await {
+            result = Ok(());
+        } else if result == Err(DATA_UNAVAILABLE) {
             let imported = range::import_with_columns(
                 &self.handle,
                 &self.chain,
@@ -1266,6 +1272,26 @@ impl Conversation {
             }
         }
         result
+    }
+
+    /// Whether the chain task applies this payload, which it keeps, within
+    /// [`PAYLOAD_GRACE`]. Another one for the same block does not count.
+    async fn applied(
+        &self,
+        envelope: &verity_types::beacon::SignedExecutionPayloadEnvelope,
+    ) -> bool {
+        let root = envelope.message.beacon_block_root;
+        let applied = async {
+            loop {
+                let query = BlocksQuery::Roots(vec![root]);
+                let held = self.chain.envelopes(query).await.unwrap_or_default();
+                if held.iter().any(|held| **held == *envelope) {
+                    return;
+                }
+                tokio::time::sleep(PAYLOAD_POLL).await;
+            }
+        };
+        tokio::time::timeout(PAYLOAD_GRACE, applied).await.is_ok()
     }
 
     /// Opens the handshake with a peer this node dialed.
