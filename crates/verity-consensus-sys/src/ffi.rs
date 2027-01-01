@@ -1,6 +1,9 @@
 //! The only unsafe code in the WOOF integration.
 
-use super::{PROOF_CHUNKS, ProofChunksError, TopicEncodingError, TopicSubscriptionError};
+use super::{
+    ObjectPiecesError, ObjectPiecesRef, PROOF_CHUNKS, ProofChunksError, TopicEncodingError,
+    TopicSubscriptionError,
+};
 
 #[repr(C)]
 struct Context {
@@ -18,6 +21,7 @@ const OUTPUT_BYTES: usize = size_of::<[Span; PROOF_CHUNKS]>();
 const _: () = assert!(size_of::<Context>() == 256 && align_of::<Context>() == 8);
 const _: () = assert!(size_of::<Span>() == 16 && align_of::<Span>() == 8);
 const _: () = assert!(OUTPUT_BYTES == 1024);
+const _: () = assert!(size_of::<[u64; 106]>() == 848 && size_of::<[Span; 3]>() == 48);
 const SUBSCRIPTION_SCRATCH_WORDS: usize = 102;
 const _: () = assert!(size_of::<[u64; SUBSCRIPTION_SCRATCH_WORDS]>() == 816);
 
@@ -25,6 +29,8 @@ unsafe extern "C" {
     fn nyx_woof_v1_compute_proof_chunks(context: *mut Context) -> u64;
     fn nyx_woof_v1_decode_topic_subscription(context: *mut Context) -> u64;
     fn nyx_woof_v1_encode_topic_subscription(context: *mut Context) -> u64;
+    fn nyx_woof_v1_encode_object_pieces(context: *mut Context) -> u64;
+    fn nyx_woof_v1_decode_object_pieces(context: *mut Context) -> u64;
 }
 
 pub(super) fn encode_subscription(
@@ -139,9 +145,196 @@ fn validate_result(context: &Context, status: u64, length: usize) -> Result<(), 
     }
 }
 
+pub(super) fn encode_objects(
+    value: ObjectPiecesRef<'_>,
+    output: &mut [u8],
+) -> Result<(), ObjectPiecesError> {
+    let mut context = Context { words: [0; 32] };
+    context.words[0] = 1;
+    for (index, bytes) in [Some(value.object_id), value.metadata, value.pieces]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(bytes) = bytes {
+            context.words[10 + 2 * index] = bytes.as_ptr() as u64;
+            context.words[11 + 2 * index] = bytes.len() as u64;
+        }
+    }
+    let mask = u64::from(value.metadata.is_some()) | (u64::from(value.pieces.is_some()) << 1);
+    context.words[16] = mask;
+    context.words[17] = output.as_mut_ptr() as u64;
+    context.words[18] = output.len() as u64;
+    // SAFETY: Borrowed read-only inputs may overlap, as the proof permits. They
+    // remain live and disjoint from the writable output/context and return cell.
+    // Reserved words are zero; absent optional pointers are ignored. The proved
+    // leaf validates all sizes and ranges before access and retains no pointers.
+    let status = unsafe { nyx_woof_v1_encode_object_pieces(&mut context) };
+    if context.words[10] != status || (status != 0 && context.words[11..13] != [0, 0]) {
+        return Err(ObjectPiecesError::InvalidOutput);
+    }
+    match status {
+        0 if context.words[11..13] == [output.len() as u64, mask] => Ok(()),
+        1 => Err(ObjectPiecesError::MessageTooLarge),
+        2 | 4 | 5 => Err(ObjectPiecesError::AbiRejected),
+        _ => Err(ObjectPiecesError::InvalidOutput),
+    }
+}
+
+pub(super) fn decode_objects(bytes: &[u8]) -> Result<([Span; 3], u64), ObjectPiecesError> {
+    let mut scratch = [0_u64; 106];
+    let mut spans = [Span::default(); 3];
+    let mut context = Context { words: [0; 32] };
+    context.words[0] = 1;
+    context.words[2] = scratch.as_mut_ptr() as u64;
+    context.words[3] = size_of_val(&scratch) as u64;
+    context.words[10] = bytes.as_ptr() as u64;
+    context.words[11] = bytes.len() as u64;
+    context.words[12] = spans.as_mut_ptr() as u64;
+    context.words[13] = size_of_val(&spans) as u64;
+    // SAFETY: Input remains readable; context, 848-byte scratch and 48-byte
+    // descriptor output are disjoint aligned writable allocations. The leaf
+    // only writes the declared regions and context words 10..12, preserves
+    // rejected output and caller registers, and retains no pointer.
+    let status = unsafe { nyx_woof_v1_decode_object_pieces(&mut context) };
+    validate_objects_result(&context, status, &spans, bytes.len())?;
+    Ok((spans, context.words[11]))
+}
+
+fn validate_objects_result(
+    context: &Context,
+    status: u64,
+    spans: &[Span; 3],
+    length: usize,
+) -> Result<(), ObjectPiecesError> {
+    if context.words[10] != status
+        || (status != 0
+            && (context.words[11..13] != [0, 0]
+                || spans
+                    .iter()
+                    .any(|span| span.offset != 0 || span.length != 0)))
+    {
+        return Err(ObjectPiecesError::InvalidOutput);
+    }
+    match status {
+        0 if context.words[11] <= 3 && context.words[12] == length as u64 => {
+            for (index, span) in spans[1..].iter().enumerate() {
+                if context.words[11] & (1 << index) == 0
+                    && (span.offset != u64::MAX || span.length != 0)
+                {
+                    return Err(ObjectPiecesError::InvalidOutput);
+                }
+            }
+            Ok(())
+        }
+        1 => Err(ObjectPiecesError::MessageTooLarge),
+        2 | 4 | 5 => Err(ObjectPiecesError::AbiRejected),
+        6 => Err(ObjectPiecesError::Malformed),
+        7 => Err(ObjectPiecesError::MissingObject),
+        8 => Err(ObjectPiecesError::ResourceLimit),
+        _ => Err(ObjectPiecesError::InvalidOutput),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn should_preserve_object_encoding_output_when_capacity_is_insufficient() {
+        let value = ObjectPiecesRef {
+            object_id: b"ok",
+            metadata: Some(b""),
+            pieces: None,
+        };
+        let mut output = [0xa5; 5];
+        assert_eq!(
+            encode_objects(value, &mut output),
+            Err(ObjectPiecesError::AbiRejected)
+        );
+        assert_eq!(output, [0xa5; 5]);
+    }
+
+    #[test]
+    fn should_preserve_object_descriptors_when_parsing_rejects_the_body() {
+        for (body, expected) in [
+            (vec![18_u8, 0, 0x80], 6),
+            (vec![26, 0], 7),
+            (vec![0x13; 101], 8),
+        ] {
+            let mut scratch = [0_u64; 106];
+            let mut output = [0xa5_u64; 6];
+            let mut context = Context { words: [0; 32] };
+            context.words[0] = 1;
+            context.words[2] = scratch.as_mut_ptr() as u64;
+            context.words[3] = 848;
+            context.words[10] = body.as_ptr() as u64;
+            context.words[11] = body.len() as u64;
+            context.words[12] = output.as_mut_ptr() as u64;
+            context.words[13] = 48;
+            // SAFETY: All buffers are valid, aligned and disjoint for their
+            // advertised extents; malformed input must preserve the output.
+            let status = unsafe { nyx_woof_v1_decode_object_pieces(&mut context) };
+            assert_eq!(status, expected);
+            assert_eq!(context.words[10..13], [expected, 0, 0]);
+            assert_eq!(output, [0xa5; 6]);
+        }
+    }
+
+    #[test]
+    fn should_reject_object_abi_guards_before_accessing_null_data_pointers() {
+        for (version, length, capacity, expected) in
+            [(0, 0, 0, 2), (1, 1 << 31, 0, 1), (1, 0, 1, 5)]
+        {
+            let mut encoder = Context { words: [0; 32] };
+            encoder.words[0] = version;
+            encoder.words[11] = length;
+            encoder.words[18] = capacity;
+            // SAFETY: These guards return before all data accesses; the context
+            // itself is a valid aligned writable allocation.
+            let status = unsafe { nyx_woof_v1_encode_object_pieces(&mut encoder) };
+            assert_eq!(status, expected);
+            assert_eq!(encoder.words[10..13], [expected, 0, 0]);
+            let mut decoder = Context { words: [0; 32] };
+            decoder.words[0] = version;
+            decoder.words[11] = length;
+            decoder.words[13] = capacity;
+            // SAFETY: Same pre-data-access rejection guarantee as above.
+            let status = unsafe { nyx_woof_v1_decode_object_pieces(&mut decoder) };
+            assert_eq!(status, expected);
+            assert_eq!(decoder.words[10..13], [expected, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn should_reject_inconsistent_object_metadata_when_the_abi_is_not_met() {
+        let absent = Span {
+            offset: u64::MAX,
+            length: 0,
+        };
+        let spans = [
+            Span {
+                offset: 2,
+                length: 0,
+            },
+            absent,
+            absent,
+        ];
+        for (status, saved, mask, consumed) in
+            [(0, 1, 0, 2), (0, 0, 4, 2), (0, 0, 0, 1), (9, 9, 0, 0)]
+        {
+            let mut context = Context { words: [0; 32] };
+            context.words[10..13].copy_from_slice(&[saved, mask, consumed]);
+            assert_eq!(
+                validate_objects_result(&context, status, &spans, 2),
+                Err(ObjectPiecesError::InvalidOutput)
+            );
+        }
+        let mut context = Context { words: [0; 32] };
+        context.words[12] = 2;
+        assert_eq!(
+            validate_objects_result(&context, 0, &[Span::default(); 3], 2),
+            Err(ObjectPiecesError::InvalidOutput)
+        );
+    }
 
     #[test]
     fn should_preserve_output_when_the_encoder_rejects_insufficient_capacity() {

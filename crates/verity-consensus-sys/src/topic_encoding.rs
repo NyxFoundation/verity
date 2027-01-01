@@ -33,7 +33,7 @@ pub fn topic_subscription_encoded_len(length: usize) -> Result<usize, TopicEncod
     if length > 2_147_483_641 {
         return Err(TopicEncodingError::MessageTooLarge);
     }
-    let prefix = (usize::BITS - length.leading_zeros()).max(1).div_ceil(7) as usize;
+    let prefix = super::varint_encoded_len(length);
     Ok(1 + prefix + length)
 }
 

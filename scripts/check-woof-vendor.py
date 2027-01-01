@@ -18,6 +18,11 @@ PATHS = {
         "asm/x86-64/generated/nyx_woof_v1_decode_topic_subscription.s",
     "nyx_woof_v1_encode_topic_subscription.s":
         "asm/x86-64/generated/nyx_woof_v1_encode_topic_subscription.s",
+    "nyx_woof_v1_decode_object_pieces.s":
+        "asm/x86-64/generated/nyx_woof_v1_decode_object_pieces.s",
+    "nyx_woof_v1_encode_object_pieces.s":
+        "asm/x86-64/generated/nyx_woof_v1_encode_object_pieces.s",
+    "SHA256SUMS": "asm/x86-64/generated/SHA256SUMS",
     "nyx_woof.h": "include/nyx_woof.h",
 }
 
@@ -41,6 +46,22 @@ def check_ancestor(commit: str) -> None:
     print(f"verified {commit} is an ancestor of p2p-asm master")
 
 
+def check_assembly_manifest(vendor: Path) -> None:
+    expected = {name for name in PATHS if name.endswith(".s")}
+    actual = {path.name for path in vendor.glob("*.s")}
+    recorded = {}
+    for line in (vendor / "SHA256SUMS").read_text().splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  asm/x86-64/generated/(nyx_woof_v1_[a-z_]+\.s)", line)
+        if not match or match[2] in recorded:
+            raise ValueError("invalid or duplicate assembly checksum entry")
+        recorded[match[2]] = match[1]
+    if actual != expected or set(recorded) != expected:
+        raise ValueError("assembly files and checksum manifest differ")
+    for name, digest in recorded.items():
+        if hashlib.sha256((vendor / name).read_bytes()).hexdigest() != digest:
+            raise ValueError("assembly checksum mismatch")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -56,6 +77,7 @@ def main() -> None:
     if args.ancestry:
         check_ancestor(commit)
         return
+    check_assembly_manifest(VENDOR)
     assert set(manifest["artifacts"]) == set(PATHS)
     for name, path in PATHS.items():
         artifact = manifest["artifacts"][name]
