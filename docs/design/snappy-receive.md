@@ -26,6 +26,9 @@ error chunks of the lean and the beacon codec go through it.
 | Any other, on a CPU with PCLMULQDQ | `read_proved` |
 | Any other, on another CPU or target | `read_in_rust` |
 
+The node says at startup which of the two it has: `req/resp reader: proved` or `req/resp reader: rust`. A
+virtual machine can hide PCLMULQDQ from a CPU that has it.
+
 `FrameLimit` reaches both readers. The step itself allows `n + n/6 + 1024` bytes of frames for a length
 of `n`. `snappy-asm` compares the lower limit of consensus-specs, `32 + n + n/6`, in Rust after each frame
 header.
@@ -51,8 +54,24 @@ refuse, and on memory:
   message has arrived.
 - A frame header reserves no memory. The Rust reader allocates what the header claims, up to the limit
   for the whole message, before a byte of the frame arrives.
+- **A peer that stops inside a message can make the node hold more than before.** The Rust reader keeps
+  the frames as they arrived. The proved one keeps what it has decompressed, with room for up to as much
+  again, and the frame that is still arriving. That is at most the declared length and 76,490 bytes. The
+  table has the heap of one stream that stops, for the largest request and the largest chunk of a response.
 - Errors can have another text, and a wrong checksum is `InvalidData` instead of the `Other` of `snap`.
   Nothing in Verity looks at either.
+
+| Message, where it stops | Sent | Held: Rust | Held: proved |
+| --- | ---: | ---: | ---: |
+| 136,192 bytes of zeros, one byte before the end | 6.4 KB | 6.4 KB | 131 KB |
+| 136,192 bytes that do not compress, one byte before the end | 136 KB | 136 KB | 136 KB |
+| The same, inside the second frame, where the proved reader holds most | 98 KB | 131 KB | 197 KB |
+| 136,192 bytes, the first frame zeros and the rest not, inside the second frame | 36 KB | 69 KB | 197 KB |
+| 10 MiB of zeros, one byte before the end | 0.49 MB | 0.80 MB | 10.5 MB |
+| 10 MiB that do not compress, one byte before the end | 10.5 MB | 16.8 MB | 10.6 MB |
+
+So the most that one request can hold grew from 136 KB to 197 KB, and for a response of 10 MiB it fell
+from 16.8 MB to 10.6 MB. A stream that stops is dropped after 10 seconds, as before.
 
 `should_read_the_same_with_the_proved_reader_and_the_rust_one` runs both on whole, cut, changed and padded
 messages and compares what they accept, the data and the position.
