@@ -237,13 +237,15 @@ impl World {
                 let envelope: SignedExecutionPayloadEnvelope = required(case, payload);
                 // The store the case describes, not a message heard: the handler alone.
                 let timely = world.timely(&envelope.message.beacon_block_root);
-                let _ = world.store.on_execution_payload_envelope(
-                    &world.config,
-                    &world.bls,
-                    &Engine(verdict),
-                    &envelope,
-                    timely,
-                );
+                let _ = world
+                    .store
+                    .verify_execution_payload_envelope(&world.config, &world.bls, envelope)
+                    .and_then(|envelope| {
+                        let engine = Engine(verdict);
+                        world
+                            .store
+                            .on_execution_payload_envelope(&engine, &envelope, timely)
+                    });
             }
         }
         world
@@ -271,15 +273,17 @@ impl World {
         } else if name.starts_with("execution_payload_envelope_") {
             let envelope: SignedExecutionPayloadEnvelope = required(case, name);
             let timely = self.timely(&envelope.message.beacon_block_root);
-            gossip::on_execution_payload_envelope(
-                &self.config,
-                &self.bls,
-                &Engine(PayloadVerdict::Valid),
-                &mut self.store,
+            let (config, bls) = (&self.config, &self.bls);
+            let envelope = gossip::on_execution_payload_envelope(
+                config,
+                bls,
+                &self.store,
                 &mut self.seen,
-                &envelope,
-                timely,
-            )
+                envelope,
+            )?;
+            let engine = Engine(PayloadVerdict::Valid);
+            self.store
+                .on_execution_payload_envelope(&engine, &envelope, timely)
         } else if name.starts_with("payload_attestation_message_") {
             let message: PayloadAttestationMessage = required(case, name);
             let (slot, member) = (message.data.slot, message.validator_index.0);

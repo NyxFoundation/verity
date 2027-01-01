@@ -255,35 +255,13 @@ pub async fn fetch_payload(
     };
     let mut result = chain.import_envelope(envelope.clone()).await;
     if result == Err(DATA_UNAVAILABLE) {
-        result = import_with_columns(handle, chain, peer, fork_digests, envelope).await;
+        fetch_columns(handle, chain, peer, fork_digests, block_root).await;
+        // Seen, when the last column brought it in.
+        result = chain.import_envelope(envelope).await;
     }
     let held = result.is_ok() || result == Err(SEEN);
     tracing::info!(%peer, block_root = %hex::encode(block_root), held, "missed payload fetched");
     held
-}
-
-/// Imports `envelope`, whose block's columns are not all here, once `peer` was asked for
-/// the missing ones.
-///
-/// # Errors
-///
-/// [`DATA_UNAVAILABLE`] while columns are still missing, or the [`Invalid`] the store
-/// rejected the envelope with — [`SEEN`] when the last column brought it in already.
-pub async fn import_with_columns(
-    handle: &BeaconHandle,
-    chain: &ChainHandle,
-    peer: PeerId,
-    fork_digests: &ForkDigests,
-    envelope: SeenEnvelope,
-) -> Result<(), Invalid> {
-    let block_root = envelope.envelope.message.beacon_block_root;
-    let missing = chain.missing_columns(block_root).await.unwrap_or_default();
-    if !missing.is_empty() {
-        let asked = missing.len();
-        let kept = fetch_columns(handle, chain, peer, fork_digests, block_root, missing).await;
-        tracing::debug!(block_root = %hex::encode(block_root), asked, kept, %peer, "columns fetched by root");
-    }
-    chain.import_envelope(envelope).await
 }
 
 /// The sidecars a column request brought. A refusal or a failure is no sidecar: columns
@@ -303,17 +281,20 @@ async fn columns(
     }
 }
 
-/// Fetches `columns` of `block_root`'s block from `peer` and hands them to the chain
-/// task, which verifies them and applies the envelope that was waiting for them. Returns
-/// how many were kept.
-async fn fetch_columns(
+/// Asks `peer` for the custody columns of `block_root`'s block that are not here, and hands
+/// them to the chain task, which verifies them and imports the payload that waits for them.
+pub async fn fetch_columns(
     handle: &BeaconHandle,
     chain: &ChainHandle,
     peer: PeerId,
     fork_digests: &ForkDigests,
     block_root: Bytes32,
-    missing: Vec<u64>,
-) -> u64 {
+) {
+    let missing = chain.missing_columns(block_root).await.unwrap_or_default();
+    if missing.is_empty() {
+        return;
+    }
+    let asked = missing.len();
     let identifier = ColumnsByRootIdentifier {
         block_root,
         columns: missing.try_into().unwrap_or_default(),
@@ -325,7 +306,7 @@ async fn fetch_columns(
             kept += 1;
         }
     }
-    kept
+    tracing::debug!(block_root = %hex::encode(block_root), asked, kept, %peer, "columns fetched by root");
 }
 
 /// One by-range request, its chunks decoded.

@@ -186,9 +186,12 @@ extending this. Facts that break interop silently when wrong:
 - **A blob devnet needs `supernode: true` on every Lighthouse participant.** With one
   supernode the Lighthouse nodes ban each other (`NotEnoughResponsesReturned`) and
   finality is lost, with or without Verity on the network.
-- **A payload from gossip waits for its data columns** (`DATA_UNAVAILABLE`): the chain
-  task holds the envelope until every custody column of its block is verified, and the
-  node asks the forwarding peer by root for the ones gossip did not bring. A payload
+- **The import of a payload waits for its data columns, its relay does not**
+  (`chain/payloads.rs`): an envelope is judged and passed on once its block is here, and
+  then held, verified, until every custody column of the block is verified; the node asks
+  the forwarding peer by root for the ones gossip did not bring. An envelope ahead of its
+  block is kept unjudged, so what is kept is bounded per peer (`chain/early.rs`): do not
+  keep one per block or a shared handful, a forgery then takes the real one's place. A payload
   fetched *by range* is imported with whatever columns the peer served — deliberate, and
   the one place availability is not enforced.
 - **Custody is fixed at startup**: eight columns for a follower, one per 32 ETH of the
@@ -234,8 +237,8 @@ extending this. Facts that break interop silently when wrong:
   (`Store::target_state`); every other attestation is read from its block's own state.
 - **A payload envelope's block hash is recomputed** (`verity_chain::beacon::block_hash`:
   RLP, Keccak-256, the ordered trie root) and its transaction, withdrawal and request
-  counts checked before its handler runs, engine or no engine
-  (`gossip::on_execution_payload_envelope`). The hash is verified against the
+  counts checked before it is passed on, engine or no engine
+  (`gossip::verify_execution_payload_envelope`). The hash is verified against the
   specification's computation and its vectors, **not yet against a live geth**: if a node
   refuses every payload with `the payload's block hash is not the hash of its header`,
   compare the header field list with geth's at the devnet's image first.

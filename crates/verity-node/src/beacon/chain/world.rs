@@ -156,6 +156,16 @@ fn payload(context: &ProposalContext, requests: &ExecutionRequests) -> Execution
     payload
 }
 
+/// An answer of the task that may still be waited for.
+pub struct Answer<T>(oneshot::Receiver<Result<T, Invalid>>);
+
+impl<T> Answer<T> {
+    /// What it was, when it was given.
+    pub fn now(&mut self) -> Option<Result<T, Invalid>> {
+        self.0.try_recv().ok()
+    }
+}
+
 /// A chain task that holds the anchor alone, and the proposal of [`SLOT`] with one blob.
 pub struct World {
     pub task: ChainTask,
@@ -202,20 +212,22 @@ impl World {
         self.task.clock.start_ms(SLOT) + ms
     }
 
-    /// Hands the task a command, and its answer back: `None` when it gave none yet.
-    pub fn ask<T>(
-        &mut self,
-        command: impl FnOnce(Reply<T>) -> Command,
-    ) -> Option<Result<T, Invalid>> {
-        let (reply, mut answer) = oneshot::channel();
+    /// Hands the task a command, and back where its answer comes, if not at once.
+    pub fn send<T>(&mut self, command: impl FnOnce(Reply<T>) -> Command) -> Answer<T> {
+        let (reply, answer) = oneshot::channel();
         self.task.handle(command(reply));
-        answer.try_recv().ok()
+        Answer(answer)
+    }
+
+    /// Hands the task a command that it answers at once.
+    pub fn ask<T>(&mut self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T, Invalid> {
+        self.send(command).now().expect("an answer")
     }
 
     pub fn import_block(&mut self) {
         let block = Box::new(self.block.clone());
         let root = self.ask(|reply| Command::Block(block, true, reply));
-        assert_eq!(root, Some(Ok(self.root)));
+        assert_eq!(root, Ok(self.root));
     }
 
     /// Hands in the sidecar of the column `index`, as one fetched by root.
@@ -223,7 +235,7 @@ impl World {
         let sidecar = self.sidecars[index as usize].clone();
         let gossip = Box::new(Gossip::Column(sidecar, None));
         let verdict = self.ask(|reply| Command::Gossip(gossip, reply));
-        assert_eq!(verdict, Some(Ok(())));
+        assert_eq!(verdict, Ok(()));
     }
 
     /// `(payload_present, blob_data_available)` of this node's PTC vote, once the engine
@@ -233,7 +245,6 @@ impl World {
         self.task.store.on_valid_execution_head(&head);
         let vote = self
             .ask(|reply| Command::PtcVote(SLOT, Arc::from([0]), reply))
-            .expect("an answer")
             .expect("the head is judged")
             .expect("the head is of the slot");
         assert_eq!(vote.members, [0]);

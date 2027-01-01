@@ -132,11 +132,13 @@ the gossip it validated, and finds its peers by discovery.*
    That one is the last resort. When gossip has not brought a block's payload by the time
    the PTC votes, 9 s into the slot, the peer that forwarded the block is asked for it by
    root, and so is the peer whose block builds on a payload that is missing. The next
-   block, this node's own included, then has its parent's payload. An envelope that overtakes its block on gossip is held (a
-   handful at most) and applied when the block arrives. Its verdict waits for that up to half
-   a second: what gossipsub is told to ignore it cannot pass on later (decision 22). It is
-   then judged once more, with the columns asked of the peer that forwarded it: another
-   envelope, a forged one even, may have been held in its place.
+   block, this node's own included, then has its parent's payload. An envelope that
+   overtakes its block on gossip is kept until the block arrives, and its verdict with it:
+   what gossipsub is told to ignore it cannot pass on later (decision 22). Every one kept
+   for the block is judged then, so a forged one cannot stand in the real one's place. What
+   is kept cannot be checked yet, so it is bounded (`chain/early.rs`): sixteen envelopes and
+   11 MiB a peer, 64 MiB in all, and nothing for a slot that is over. A peer over its share
+   loses its own; when all is full the peer with the most gives way.
 10. **Fork choice is the specification's, less proposer re-orgs.** Stage 2 had only the
     part needed to follow. A validator's votes and proposals depend on the rest, so stage 3
     added it: store time (`on_tick`, at slot granularity), block timeliness and the
@@ -229,12 +231,15 @@ the gossip it validated, and finds its peers by discovery.*
     message is for; blocks and PTC messages are validated by the fork-choice handlers
     themselves — a block is relayed once its whole transition held — with only their
     first-seen rules added (one block per proposer and slot, one PTC message per member
-    and slot). An envelope goes to its handler after the rules the handler does not hold:
+    and slot). An envelope is relayed once it was held to its block and bid, after the rules
+    the store does not hold:
     first seen from its builder, request, withdrawal and transaction counts within their
     limits, no empty transaction, and a block hash that is the hash of the header the
     payload describes (`block_hash.rs`: RLP, Keccak-256 and the ordered trie root, checked
     against the libraries the specification itself calls). None of that needs an engine,
-    so a node that only follows refuses such a payload too. Three simplifications, each
+    so a node that only follows refuses such a payload too. Nor does it need the payload's
+    data columns: the specification's rule names none, and the import waits for them, not
+    the relay (decision 18). Three simplifications, each
     deliberate:
     - **Accept or ignore, never reject.** `REJECT` differs from `IGNORE` only in scoring
       the sender down, and no peer scoring is configured. A peer that sends invalid gossip
@@ -275,10 +280,11 @@ the gossip it validated, and finds its peers by discovery.*
     `verity_crypto::kzg` checks each one (`verify_cell_kzg_proof_batch`, through
     `rust_eth_kzg`) against the commitments in its block's bid.
     - **In**: the node joins `data_column_sidecar_{subnet}` for its columns. A payload
-      envelope from gossip is imported only when every kept column of its block is here
-      and verified; until then it waits in the chain task, and half a second later the
-      columns still missing are asked of the peer that forwarded it
-      (`data_column_sidecars_by_root`). A range sync asks the peer for the node's columns
+      envelope from gossip is judged and passed on as soon as its block is here, and
+      imported only when every kept column of that block is here and verified. Until then it
+      waits in the chain task, verified (`chain/payloads.rs`), eight slots at most. Half a
+      second after it was passed on the columns still missing are asked of the peer that
+      forwarded it (`data_column_sidecars_by_root`). A range sync asks the peer for the node's columns
       over each batch that has a block with blobs (`data_column_sidecars_by_range`).
     - **Out**: both column protocols are served from what is held. A proposer that
       self-builds extends the engine's blobs into cells (`compute_cells`; the proofs come
@@ -292,7 +298,8 @@ the gossip it validated, and finds its peers by discovery.*
       `payload_present` is about the envelope alone: whether it was *seen* before
       `PAYLOAD_DUE_BPS`. An envelope carries the time it arrived through every wait
       (`chain::SeenEnvelope`), so one seen at 4 s whose last column comes at 7 s is voted
-      present. One fetched by root counts from when the answer came.
+      present, and so is one whose columns have not come by the vote, which then says
+      `blob_data_available = false`. One fetched by root counts from when the answer came.
     - **The exception, stated**: a payload fetched *by range* is imported with whatever
       columns the serving peer had. The chain it is fetched from has already built on that
       payload, and one peer need not keep this node's columns; choosing sync peers by the
