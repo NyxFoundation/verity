@@ -128,7 +128,11 @@ the gossip it validated, and finds its peers by discovery.*
    chain does not link to what the node holds is synced once more from the finalized
    block: one on another fork, and one that went on with a payload this node missed and
    then left out of its own next block. That payload is below the head, so the range from
-   the head does not bring it. An envelope that overtakes its block on gossip is held (a
+   the head does not bring it.
+   That one is the last resort. When gossip has not brought a block's payload by the time
+   the PTC votes, 9 s into the slot, the peer that forwarded the block is asked for it by
+   root, and so is the peer whose block builds on a payload that is missing. The next
+   block, this node's own included, then has its parent's payload. An envelope that overtakes its block on gossip is held (a
    handful at most) and applied when the block arrives.
 10. **Fork choice is the specification's, less proposer re-orgs.** Stage 2 had only the
     part needed to follow. A validator's votes and proposals depend on the rest, so stage 3
