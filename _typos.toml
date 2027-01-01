@@ -3,6 +3,7 @@
 
 [files]
 extend-exclude = [
+    "crates/verity-consensus-sys/vendor/**",
     "docs/book/",
     "Cargo.lock",
     # Vendored mdbook-mermaid assets (minified; regenerated on mdbook-mermaid bumps).

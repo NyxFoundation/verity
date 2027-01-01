@@ -344,8 +344,13 @@ impl Tracker {
     /// [`PUSH_PEERS`] subscribed peers, spread over all of them. The first chunk a peer
     /// gets brings the header.
     fn broadcast(&mut self, signed: &SignedAggregateAndProof) -> Vec<Outgoing> {
-        let Some((header, chunks)) = woof::split(signed) else {
-            return Vec::new();
+        let (header, chunks) = match woof::split(signed) {
+            Ok(Some(parts)) => parts,
+            Ok(None) => return Vec::new(),
+            Err(error) => {
+                tracing::error!(%error, "WOOF broadcast could not split its proof");
+                return Vec::new();
+            }
         };
         let id = woof::id(&header.message);
         let aggregate = self.aggregates.entry(id).or_insert_with(Aggregate::new);
@@ -554,7 +559,7 @@ mod tests {
             signature: [0; 96],
             xmss_signature: Some(XmssSignature::default()),
         };
-        let (header, chunks) = woof::split(&signed).unwrap();
+        let (header, chunks) = woof::split(&signed).unwrap().unwrap();
         (signed, woof::id(&header.message), header, chunks)
     }
 

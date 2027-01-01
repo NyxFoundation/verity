@@ -201,7 +201,8 @@ pub fn on_aggregate_and_proof(
             bls,
             state,
             committee_index,
-            &woof::header(message),
+            &woof::header(message)
+                .map_err(|_| Invalid("the proof chunks could not be computed"))?,
             signed.xmss_signature.as_ref(),
         )?;
         let proof = message

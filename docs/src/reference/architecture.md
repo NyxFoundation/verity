@@ -1,6 +1,6 @@
 ---
 title: Verity Architecture
-last_updated: 2026-09-11
+last_updated: 2026-12-30
 tags:
   - architecture
   - verification-boundary
@@ -16,8 +16,9 @@ tags:
 
 # Verity Architecture
 
-> Status: pre-implementation. This document captures the **architectural intent** derived
-> from the [Design Philosophy](../design-philosophy.md). No Lean or Rust source exists yet.
+> Status: architectural intent with a working Rust runtime. The first assembly unit,
+> WOOF proof chunk descriptors, is consumed through `verity-consensus-sys`; its proof
+> boundary is documented in [WOOF assembly integration](https://github.com/NyxFoundation/verity/blob/pq-devnet-5/docs/design/woof-asm.md).
 
 Verity is a *provable* consensus client: the verified Lean 4 **Verity Consensus** implementation wrapped in a Rust runtime.
 That two-language split makes Verity structurally different from single-language clients, so its
@@ -163,7 +164,11 @@ upstream Lean library name per Rust's `-sys` convention.
   external SSZ library behind an adapter in Runtime Shell; the contract (typed value ↔ bytes / root) is stable
   whether that implementation is the external Rust library or a Lean implementation reached over FFI.
   Foundational; depended on by every other crate.
-- `verity-consensus-sys` — raw FFI bindings to Verity Consensus, which is built and proven in
+- `verity-consensus-sys` — the unsafe boundary. Its current backend is the proven
+  `computeProofChunks` assembly from p2p-asm, assembled locally from vendored source
+  without Lean at Cargo build time. Only the FFI module permits `unsafe`; callers
+  receive checked borrowed slices or an explicit error. The planned Verity Consensus
+  backend is built and proven in
   [formal-leanSpec](https://github.com/NyxFoundation/formal-leanSpec) and consumed here as a static
   library: Verity Consensus is the compiled, exported subset of that repository's Lean model — the
   intended mechanism is a dedicated export target (`VerityConsensus`) holding the `@[export]`
