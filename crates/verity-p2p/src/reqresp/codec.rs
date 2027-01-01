@@ -16,7 +16,6 @@
 //! with `INVALID_REQUEST`. An `Err` of the codec would drop the stream without a word.
 
 use std::io;
-#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
 use std::sync::LazyLock;
 
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -157,16 +156,40 @@ pub(crate) async fn read_chunk_payload_with_total<T>(
 where
     T: AsyncRead + Unpin + Send,
 {
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
-    if let Some(cpu) = *PROVED {
-        return read_proved(cpu, io, max_chunk.min(remaining_total), frames).await;
+    match *READER {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+        Reader::Proved(cpu) => read_proved(cpu, io, max_chunk.min(remaining_total), frames).await,
+        Reader::Rust => read_in_rust(io, max_chunk, remaining_total, frames).await,
     }
-    read_in_rust(io, max_chunk, remaining_total, frames).await
 }
 
-/// The proved reader, on a CPU with the instructions it uses (SSE2 and PCLMULQDQ).
-#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
-static PROVED: LazyLock<Option<Clmul>> = LazyLock::new(Clmul::detect);
+/// What reads the length and the frames of a message on this machine.
+#[derive(Debug, Clone, Copy)]
+enum Reader {
+    /// The proved step, on a CPU with the instructions it uses (SSE2 and PCLMULQDQ).
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    Proved(Clmul),
+    Rust,
+}
+
+static READER: LazyLock<Reader> = LazyLock::new(|| {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    if let Some(cpu) = Clmul::detect() {
+        return Reader::Proved(cpu);
+    }
+    Reader::Rust
+});
+
+/// The reader of req/resp messages on this machine, for the log: `proved` or `rust`. A
+/// virtual machine that hides PCLMULQDQ gets `rust` without any other sign of it.
+#[must_use]
+pub fn reader_name() -> &'static str {
+    match *READER {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+        Reader::Proved(_) => "proved",
+        Reader::Rust => "rust",
+    }
+}
 
 /// Reads the length and the frames through the proved step of `snappy-asm`. It takes the
 /// same bytes off the stream as [`read_in_rust`] and accepts the same messages.
@@ -627,10 +650,69 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
+    #[test]
+    fn should_reject_a_block_above_the_payload_cap_with_room_left_in_the_response() {
+        let response = |size: usize| {
+            let mut wire = vec![RESPONSE_CODE_SUCCESS];
+            wire.extend(encode_chunk_payload(&vec![0; size]).expect("encode"));
+            read_response(Protocol::BlocksByRange, &wire)
+        };
+        let Response::Blocks(blocks) = response(MAX_PAYLOAD_SIZE).expect("at the cap") else {
+            panic!("blocks expected");
+        };
+        assert_eq!(blocks[0].len(), MAX_PAYLOAD_SIZE);
+        let error = response(MAX_PAYLOAD_SIZE + 1).expect_err("over the cap");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn should_hold_a_chunk_to_both_caps_with_either_reader() {
+        for (max_chunk, remaining) in [(80, 1000), (1000, 80)] {
+            for (size, accepted) in [(80, true), (81, false)] {
+                let wire = encode_chunk_payload(&vec![7; size]).expect("encode");
+                let (mut chosen, mut rust) = (Cursor::new(&wire), Cursor::new(&wire));
+                let outcomes = [
+                    block_on(read_chunk_payload_with_total(
+                        &mut chosen,
+                        max_chunk,
+                        remaining,
+                        FRAMES,
+                    )),
+                    block_on(read_in_rust(&mut rust, max_chunk, remaining, FRAMES)),
+                ];
+                assert!(outcomes.iter().all(|read| read.is_ok() == accepted));
+            }
+        }
+    }
+
+    /// The two readers refuse a wrong checksum with different kinds of error, which shows
+    /// the one a message really went through.
+    #[test]
+    fn should_read_with_the_reader_it_names() {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+        let proved = std::arch::is_x86_feature_detected!("pclmulqdq");
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
+        let proved = false;
+        let (name, kind) = if proved {
+            ("proved", io::ErrorKind::InvalidData)
+        } else {
+            ("rust", io::ErrorKind::Other)
+        };
+        assert_eq!(reader_name(), name);
+        let mut wire = encode_chunk_payload(b"block").expect("encode");
+        // The first byte of the checksum: behind the length, the identifier and a header.
+        wire[1 + 10 + 4] ^= 1;
+        let mut wire = Cursor::new(&wire);
+        let read = read_chunk_payload_with_total(&mut wire, 80, 80, FRAMES);
+        assert_eq!(block_on(read).expect_err("a wrong checksum").kind(), kind);
+    }
+
     /// What a reader makes of `wire`, and how many bytes it took when it accepts.
     #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
     fn outcomes(wire: &[u8], max: usize, frames: FrameLimit) -> [Option<(Vec<u8>, u64)>; 2] {
-        let cpu = PROVED.expect("the tests run on a CPU with PCLMULQDQ");
+        let Reader::Proved(cpu) = *READER else {
+            panic!("the tests run on a CPU with PCLMULQDQ");
+        };
         let (mut proved, mut rust) = (Cursor::new(wire), Cursor::new(wire));
         let accepted = [
             block_on(read_proved(cpu, &mut proved, max, frames)),
