@@ -704,8 +704,14 @@ pub fn on_bid(
         bid.fee_recipient == preferences.fee_recipient,
         "the bid's fee recipient is not the proposer's"
     );
+    // From `v1.7.5` the parent's payload must be one this node verified, not merely one
+    // it heard of. The earlier forks are held to `v1.7.0`.
     let parent_gas_limit = store
-        .gas_limit_of(bid.parent_block_root, &bid.parent_block_hash)
+        .gas_limit_of(
+            bid.parent_block_root,
+            &bid.parent_block_hash,
+            parent.is_izar(),
+        )
         .ok_or(Invalid("the bid's parent payload is unknown"))?;
     ensure!(
         is_gas_limit_target_compatible(

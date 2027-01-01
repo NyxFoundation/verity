@@ -396,12 +396,19 @@ impl Store {
     }
 
     /// The gas limit of the execution block `block_hash`, looked for among the payloads of
-    /// `root` and its ancestors: what a bid's gas limit is measured against.
+    /// `root` and its ancestors: what a bid's gas limit is measured against. With
+    /// `verified`, only among the payloads this node verified.
     #[must_use]
-    pub fn gas_limit_of(&self, mut root: Bytes32, block_hash: &Bytes32) -> Option<u64> {
+    pub fn gas_limit_of(
+        &self,
+        mut root: Bytes32,
+        block_hash: &Bytes32,
+        verified: bool,
+    ) -> Option<u64> {
         while let Some(entry) = self.blocks.get(&root) {
             if entry.block_hash == *block_hash {
-                return Some(entry.state.latest_execution_payload_bid.gas_limit);
+                return (!verified || entry.payload_verified())
+                    .then_some(entry.state.latest_execution_payload_bid.gas_limit);
             }
             root = entry.parent_root;
         }

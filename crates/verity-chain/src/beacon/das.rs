@@ -206,6 +206,12 @@ impl Columns {
             store.slot_of(&sidecar.beacon_block_root) == Some(sidecar.slot),
             "the sidecar's slot is not its block's"
         );
+        // From `v1.7.5`: nothing at or below the finalized slot is passed on. The earlier
+        // forks are held to `v1.7.0`.
+        ensure!(
+            !state.is_izar() || sidecar.slot > helpers::start_slot(store.finalized().epoch),
+            "the sidecar is not from a slot after the finalized one"
+        );
         // The post-state of a block holds that block's bid.
         let commitments = &state.latest_execution_payload_bid.blob_kzg_commitments;
         // `verify_data_column_sidecar`.
