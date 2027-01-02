@@ -539,7 +539,9 @@ the gossip it validated, and finds its peers by discovery.*
       is not there is held, and its state is reached on a thread of its own, one at a time, of
       a block on the head first. Any validator could stop the task for 4 s at 45,000
       validators otherwise, with each block it signed on a parent two epochs old. Of gossip 16
-      blocks are held, and one a validator. A block this node asked for always is.
+      blocks are held, and one a validator. A block this node asked for always is. When the
+      thread fails or cannot be begun, the blocks that wait for it are refused, and one that is
+      given again is tried again: the rest of the chain may come after it.
     - **What was reached once tells whose turn it is from then on**
       (`Store::remember_proposers`, by block and epoch), so a block of somebody else is refused
       without a state.
