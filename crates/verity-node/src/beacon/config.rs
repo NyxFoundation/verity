@@ -9,6 +9,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 use verity_chain::beacon::ChainConfig;
+use verity_chain::beacon::validator::ATTESTATION_SUBNET_COUNT;
 use verity_types::beacon::preset::{MAX_COMMITTEES_PER_SLOT_PQ, SLOTS_PER_EPOCH};
 use verity_types::beacon::{BlobParameters, Epoch, ForkDigest, Version, compute_fork_digest};
 use verity_types::{Bytes32, Slot};
@@ -220,6 +221,33 @@ impl NetworkSpec {
         if let Some(count) = &raw.x_max_committee_count_per_slot {
             chain.x_max_committee_count_per_slot = count.uint("X_MAX_COMMITTEE_COUNT_PER_SLOT")?;
         }
+        for (value, key, field) in [
+            (
+                &raw.attestation_subnet_count_pq,
+                "ATTESTATION_SUBNET_COUNT_PQ",
+                &mut chain.attestation_subnet_count_pq,
+            ),
+            (
+                &raw.subnets_per_node_pq,
+                "SUBNETS_PER_NODE_PQ",
+                &mut chain.subnets_per_node_pq,
+            ),
+        ] {
+            if let Some(value) = value {
+                *field = value.uint(key)?;
+            }
+        }
+        // `attnets` keeps its length in PQ, so a subnet above it cannot be announced.
+        if !(1..=ATTESTATION_SUBNET_COUNT).contains(&chain.attestation_subnet_count_pq) {
+            return Err(malformed(
+                "ATTESTATION_SUBNET_COUNT_PQ is not between 1 and ATTESTATION_SUBNET_COUNT",
+            ));
+        }
+        if !(1..=chain.attestation_subnet_count_pq).contains(&chain.subnets_per_node_pq) {
+            return Err(malformed(
+                "SUBNETS_PER_NODE_PQ is not between 1 and ATTESTATION_SUBNET_COUNT_PQ",
+            ));
+        }
         // An invalid explicit configuration is refused, not repaired: the list is shared
         // by every client and never sorted, clamped or filtered here.
         let cap = chain.x_max_committee_count_per_slot;
@@ -286,8 +314,8 @@ impl NetworkSpec {
         .filter(|(_, epoch)| *epoch != u64::MAX)
     }
 
-    /// Whether the fork `PQ_FORK_EPOCH` schedules is in force at `epoch`: sixteen
-    /// attestation subnets, and no sync committee.
+    /// Whether the fork `PQ_FORK_EPOCH` schedules is in force at `epoch`:
+    /// `ATTESTATION_SUBNET_COUNT_PQ` attestation subnets, and no sync committee.
     #[must_use]
     pub fn is_pq(&self, epoch: Epoch) -> bool {
         self.pq_fork_version.is_some() && epoch >= self.pq_fork_epoch
@@ -459,6 +487,10 @@ struct RawConfig {
     x_max_committee_count_per_slot: Option<Scalar>,
     #[serde(rename = "X_COMMITTEE_COUNTS")]
     x_committee_counts: Option<Vec<Scalar>>,
+    #[serde(rename = "ATTESTATION_SUBNET_COUNT_PQ")]
+    attestation_subnet_count_pq: Option<Scalar>,
+    #[serde(rename = "SUBNETS_PER_NODE_PQ")]
+    subnets_per_node_pq: Option<Scalar>,
     #[serde(rename = "ELECTRA_FORK_EPOCH")]
     electra_fork_epoch: Scalar,
     #[serde(rename = "MAX_BLOBS_PER_BLOCK_ELECTRA")]
@@ -627,6 +659,37 @@ BLOB_SCHEDULE:
         let spec = NetworkSpec::parse(&text).expect("a devnet config");
         assert_eq!(spec.chain.shard_committee_period, 64);
         assert_eq!(spec.chain.genesis_fork_version, [0x10, 0x00, 0x00, 0x38]);
+    }
+
+    #[test]
+    fn should_read_how_many_attestation_subnets_the_pq_fork_has() {
+        let read = |lines: &str| {
+            NetworkSpec::parse(&format!("{DEVNET}{lines}")).map(|spec| {
+                (
+                    spec.chain.attestation_subnets(true),
+                    spec.chain.subnets_per_node_pq,
+                )
+            })
+        };
+        assert_eq!(read("").expect("the specification's"), (16, 1));
+        let one = read("ATTESTATION_SUBNET_COUNT_PQ: 1\n");
+        assert_eq!(one.expect("as orb-devnet-0 had it"), (1, 1));
+        let all = read("ATTESTATION_SUBNET_COUNT_PQ: \"64\"\nSUBNETS_PER_NODE_PQ: 2\n");
+        assert_eq!(all.expect("as many as attnets has bits"), (64, 2));
+
+        for refused in [
+            "ATTESTATION_SUBNET_COUNT_PQ: 0\n",
+            "ATTESTATION_SUBNET_COUNT_PQ: 65\n",
+            "ATTESTATION_SUBNET_COUNT_PQ: many\n",
+            "SUBNETS_PER_NODE_PQ: 0\n",
+            "SUBNETS_PER_NODE_PQ: 17\n",
+        ] {
+            let Err(ConfigError::Malformed { reason, .. }) = read(refused) else {
+                panic!("accepted {refused}");
+            };
+            let key = refused.split(':').next().expect("a key");
+            assert!(reason.contains(key), "{reason}");
+        }
     }
 
     #[test]

@@ -7,6 +7,8 @@
 
 use verity_types::beacon::{BeaconState, BlobParameters, Epoch, Version};
 
+use super::validator::ATTESTATION_SUBNET_COUNT;
+
 /// Per-network configuration of the state transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainConfig {
@@ -29,6 +31,11 @@ pub struct ChainConfig {
     /// `X_COMMITTEE_COUNTS`: when not empty, the committees per slot of PQ, each entry
     /// held for eight epochs in turn.
     pub x_committee_counts: Vec<u64>,
+    /// `ATTESTATION_SUBNET_COUNT_PQ`: the attestation subnets of PQ, 1 to
+    /// [`ATTESTATION_SUBNET_COUNT`].
+    pub attestation_subnet_count_pq: u64,
+    /// `SUBNETS_PER_NODE_PQ`: how many of them a node stays on, no more than there are.
+    pub subnets_per_node_pq: u64,
     /// `SLOT_DURATION_MS`.
     pub slot_duration_ms: u64,
     /// `SHARD_COMMITTEE_PERIOD`.
@@ -69,6 +76,8 @@ impl Default for ChainConfig {
             pq_fork_epoch: u64::MAX,
             x_max_committee_count_per_slot: 16,
             x_committee_counts: Vec::new(),
+            attestation_subnet_count_pq: 16,
+            subnets_per_node_pq: 1,
             slot_duration_ms: 12_000,
             shard_committee_period: 256,
             min_validator_withdrawability_delay: 256,
@@ -87,6 +96,16 @@ impl Default for ChainConfig {
 }
 
 impl ChainConfig {
+    /// How many attestation subnets there are before PQ, or in it.
+    #[must_use]
+    pub const fn attestation_subnets(&self, pq: bool) -> u64 {
+        if pq {
+            self.attestation_subnet_count_pq
+        } else {
+            ATTESTATION_SUBNET_COUNT
+        }
+    }
+
     /// `compute_fork_version(epoch)` from Heze on: the version of the latest of Heze and
     /// PQ whose epoch has come. `None` before either, where the node knows one fork only
     /// and the state's own version is the answer.

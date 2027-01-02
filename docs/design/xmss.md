@@ -34,7 +34,7 @@ EIPs:
 
 | EIP  | What changes |
 | ---- | ------------ |
-| 8530 | leanXMSS replaces BLS for every validator and builder signature. An attestation carries no signature: a block's attestations are proved by one STARK (`body.proof`). The RANDAO reveal is the opening of a per-slot leaf of a VRF tree the validator committed to (`Validator.vrf_root`). Attestation committees shrink (`X_COMMITTEE_COUNTS`), each has an aggregation committee, and there are 16 attestation subnets. |
+| 8530 | leanXMSS replaces BLS for every validator and builder signature. An attestation carries no signature: a block's attestations are proved by one STARK (`body.proof`). The RANDAO reveal is the opening of a per-slot leaf of a VRF tree the validator committed to (`Validator.vrf_root`). Attestation committees shrink (`X_COMMITTEE_COUNTS`), each has an aggregation committee, and there are 16 attestation subnets (`ATTESTATION_SUBNET_COUNT_PQ`, a config value: `orb-devnet-0` had one). |
 | 8390 | The sync committee is removed: no sync aggregate in the body, no sync committees in the state, no sync topics, no `syncnets`. |
 | 8205 | Validators and builders preregister — bind a key and a VRF root to a deposit address before depositing. Three new execution request types (0x07–0x09) with the voluntary exit below. |
 | 8531 | A voluntary exit is an execution request, not a gossiped operation: `voluntary_exit` and `bls_to_execution_change` leave the body and the wire. |
@@ -224,7 +224,8 @@ every slot and, when the answer is not what it is on, moves there
   says has changed, which it does not with the digest alone.
 
 A follower joins `compute_subscribed_subnets` — two of 64 by its record's identifier,
-one of sixteen from this fork on, moving every 256 epochs. A validating node joins all
+`SUBNETS_PER_NODE_PQ` of `ATTESTATION_SUBNET_COUNT_PQ` from this fork on (one of sixteen
+unless the network's config says otherwise), moving every 256 epochs. A validating node joins all
 of its fork's: its attesters' subnets change with every slot and its aggregators must
 hear theirs.
 
