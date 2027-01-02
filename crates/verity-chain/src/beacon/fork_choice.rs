@@ -53,7 +53,7 @@ use super::block::{
 };
 use super::epoch::process_justification_and_finalization;
 use super::helpers::{self, Committees, PTC_SIZE, SLOTS_PER_EPOCH, at};
-use super::{Bls, ChainConfig, Invalid, apply_block, ensure, process_slots, xmss};
+use super::{Bls, ChainConfig, Invalid, apply_block, check_proposer, ensure, process_slots, xmss};
 
 /// `on_block`: the parent is not in the store. A node that sees this fetches the gap.
 pub const UNKNOWN_PARENT: Invalid = Invalid("the block's parent is unknown");
@@ -665,6 +665,7 @@ impl Store {
             "the block does not descend from the finalized checkpoint"
         );
 
+        check_proposer(config, bls, &parent.state, signed_block)?;
         // Read and not kept: a peer may send blocks for any slot, on any block held.
         let (parent_root, slot) = (block.parent_root, block.slot);
         let ready = self

@@ -251,11 +251,39 @@ pub fn state_transition(
     apply_block(config, bls, state, signed_block)
 }
 
-/// [`state_transition`] from a state that is at the block's slot already.
-fn apply_block(
+/// What the state a block's parent leaves says of who signed the block, before that state is
+/// taken to the block's slot: that work is not done for a block anybody may have made.
+///
+/// The slot's proposer must have signed it. Further ahead than the parent's lookahead reaches
+/// its proposer is not known yet, and any validator of the parent's state will do: one that
+/// came later could not be active yet, which takes a finalized epoch and so blocks. Across the
+/// upgrade to a fork nothing is checked here. The transition checks it all again.
+///
+/// # Errors
+///
+/// [`Invalid`] when the block is not the proposer's.
+pub(super) fn check_proposer(
     config: &ChainConfig,
     bls: &impl Bls,
-    state: &mut BeaconState,
+    parent: &BeaconState,
+    signed_block: &SignedBeaconBlock,
+) -> Result<(), Invalid> {
+    let block = &signed_block.message;
+    if config.upgrades_by(parent, helpers::epoch_at(block.slot)) {
+        return Ok(());
+    }
+    let expected = validator::proposer_at(parent, block.slot);
+    ensure!(
+        expected.is_none_or(|proposer| proposer == block.proposer_index.0),
+        "the block's proposer is not the slot's proposer"
+    );
+    verify_block_signature(bls, parent, signed_block)
+}
+
+/// `verify_block_signature`.
+fn verify_block_signature(
+    bls: &impl Bls,
+    state: &BeaconState,
     signed_block: &SignedBeaconBlock,
 ) -> Result<(), Invalid> {
     let block = &signed_block.message;
@@ -265,19 +293,29 @@ fn apply_block(
         helpers::DOMAIN_BEACON_PROPOSER,
         helpers::epoch_at(block.slot),
     );
-    let root = helpers::signing_root(block, domain);
     ensure!(
         xmss::verify(
             bls,
             state,
             &proposer.pubkey,
-            &root,
+            &helpers::signing_root(block, domain),
             &signed_block.signature,
             signed_block.xmss_signature.as_ref()
         ),
         "the proposer's block signature is invalid"
     );
+    Ok(())
+}
 
+/// [`state_transition`] from a state that is at the block's slot already.
+fn apply_block(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    state: &mut BeaconState,
+    signed_block: &SignedBeaconBlock,
+) -> Result<(), Invalid> {
+    verify_block_signature(bls, state, signed_block)?;
+    let block = &signed_block.message;
     block::process_block(config, bls, state, block)?;
     ensure!(
         block.state_root == state.hash_tree_root(&Sha2Hasher),

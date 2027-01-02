@@ -5,7 +5,7 @@
 //! per-network values a devnet may change. Defaults are `configs/mainnet.yaml` at
 //! `v1.7.0`.
 
-use verity_types::beacon::{BlobParameters, Epoch, Version};
+use verity_types::beacon::{BeaconState, BlobParameters, Epoch, Version};
 
 /// Per-network configuration of the state transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +99,14 @@ impl ChainConfig {
         } else {
             None
         }
+    }
+
+    /// Whether empty slots take `state` through the upgrade to a fork by `epoch`. Short of
+    /// one they change neither the signing domain nor anybody's key.
+    #[must_use]
+    pub fn upgrades_by(&self, state: &BeaconState, epoch: Epoch) -> bool {
+        self.scheduled_fork_version(epoch)
+            .is_some_and(|version| version != state.fork.current_version)
     }
 
     /// `get_blob_parameters(epoch).max_blobs_per_block`.
