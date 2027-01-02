@@ -118,16 +118,21 @@ impl Signing {
         }
     }
 
-    /// `compute_signing_root(object, get_domain(state, domain_type, epoch))`.
+    /// `get_domain(state, domain_type, epoch)`.
     #[must_use]
-    pub fn root(&self, domain_type: u8, epoch: Epoch, object: &impl HashTreeRoot) -> Bytes32 {
+    pub fn domain(&self, domain_type: u8, epoch: Epoch) -> Bytes32 {
         let version = if epoch < self.fork.epoch {
             self.fork.previous_version
         } else {
             self.fork.current_version
         };
-        let domain = helpers::compute_domain(domain_type, version, self.genesis_validators_root);
-        helpers::signing_root(object, domain)
+        helpers::compute_domain(domain_type, version, self.genesis_validators_root)
+    }
+
+    /// `compute_signing_root(object, get_domain(state, domain_type, epoch))`.
+    #[must_use]
+    pub fn root(&self, domain_type: u8, epoch: Epoch, object: &impl HashTreeRoot) -> Bytes32 {
+        helpers::signing_root(object, self.domain(domain_type, epoch))
     }
 
     /// The signing root of proposer preferences: under

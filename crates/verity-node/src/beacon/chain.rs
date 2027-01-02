@@ -1694,6 +1694,8 @@ mod payload_tests;
 pub(super) mod scripted;
 #[cfg(test)]
 mod world;
+#[cfg(test)]
+pub(super) use world::genesis;
 
 #[cfg(test)]
 mod tests {

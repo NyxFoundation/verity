@@ -41,13 +41,12 @@ use verity_chain::beacon::validator::{
     self, AGGREGATE_DUE_BPS, AggregateInputs, AttesterDuty, ProposalContext, SlotVotes,
 };
 use verity_chain::beacon::woof;
-use verity_crypto::kzg::Kzg;
 use verity_p2p::beacon::{BeaconHandle, GossipKind, GossipTopic};
 use verity_types::beacon::{
     AggregateAndProof, Attestation, AttestationProof, ContributionAndProof, Epoch,
     ExecutionAddress, PayloadAttestationMessage, SignedAggregateAndProof, SignedBeaconBlock,
-    SignedContributionAndProof, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
-    SingleAttestation, SyncAggregatorSelectionData, SyncCommitteeMessage,
+    SignedContributionAndProof, SignedProposerPreferences, SingleAttestation,
+    SyncAggregatorSelectionData, SyncCommitteeMessage,
 };
 use verity_types::{Bytes32, Slot, ValidatorIndex};
 
@@ -57,9 +56,11 @@ use super::engine::EngineClient;
 use super::signer::Signer;
 use super::woof::WoofHandle;
 
+mod owed;
 mod reveal;
 
-use reveal::Reveal;
+use owed::Payload;
+pub use reveal::Payloads;
 
 /// Gwei to wei: a bid's value is in the one, the engine's block value in the other.
 const WEI_PER_GWEI: u128 = 1_000_000_000;
@@ -117,8 +118,8 @@ pub struct Duties {
     pub graffiti: Bytes32,
     /// Held by the peer task for the length of a range sync.
     pub syncing: Arc<Mutex<()>>,
-    /// Extends a proposed payload's blobs into the cells of its data columns.
-    pub kzg: Arc<Kzg>,
+    /// The payloads of this node's own blocks.
+    pub payloads: Payloads,
     /// The gas limit this node's proposers steer toward. Setting it is also what announces
     /// proposer preferences, and so what admits builders' bids.
     pub target_gas_limit: Option<u64>,
@@ -164,10 +165,13 @@ impl Duties {
             // After the block, which is waited for: each of an epoch's announcements is
             // a signature, and a record synced to disk before it.
             self.announce(slot, validators).await;
+            self.payloads.look_after(&mut self.signer).await;
         }
         tokio::time::sleep(self.clock.until(slot, ATTESTATION_DUE_BPS)).await;
         let votes = if self.ready(slot) {
-            self.vote(slot, validators).await
+            let votes = self.vote(slot, validators).await;
+            self.payloads.look_after(&mut self.signer).await;
+            votes
         } else {
             None
         };
@@ -546,20 +550,6 @@ impl Duties {
             signature: signature.bls,
             message: block,
         };
-        let envelope =
-            validator::envelope(&signed.message, built.payload, built.execution_requests);
-        let signature = self
-            .signer
-            .sign(
-                proposer,
-                &signing.root(DOMAIN_BEACON_BUILDER, epoch, &envelope),
-            )
-            .ok_or("the payload envelope could not be signed")?;
-        let signed_envelope = SignedExecutionPayloadEnvelope {
-            xmss_signature: signature.xmss,
-            signature: signature.bls,
-            message: envelope,
-        };
 
         // The chain task runs the same transition on it that it runs on anyone's block: a
         // block this node would reject is not published.
@@ -568,6 +558,18 @@ impl Duties {
             .import_block(signed.clone())
             .await
             .map_err(|reason| format!("own block rejected: {reason}"))?;
+        // The payload and its columns are this node's to reveal unless a builder's bid was
+        // taken. From here on it owes them: once the block is out, nobody else has them.
+        if self_built {
+            let message = &signed.message;
+            self.payloads.owe(Payload {
+                proposer,
+                domain: signing.domain(DOMAIN_BEACON_BUILDER, epoch),
+                envelope: validator::envelope(message, built.payload, built.execution_requests),
+                blobs: built.blobs,
+                cell_proofs: built.cell_proofs,
+            });
+        }
         self.publish(GossipKind::BeaconBlock, "block", slot, signed.to_ssz())
             .await;
         tracing::info!(
@@ -580,25 +582,9 @@ impl Duties {
             self_built,
             "proposed"
         );
-        if !self_built {
-            // The payload and its columns are the builder's to reveal.
-            return Ok(());
+        if self_built {
+            self.payloads.reveal_after_block(&mut self.signer);
         }
-
-        // Its own task: the slot's next duties do not wait for it.
-        let reveal = Reveal {
-            clock: self.clock.clone(),
-            chain: self.chain.clone(),
-            network: self.network.clone(),
-            fork_digests: self.fork_digests.clone(),
-            kzg: Arc::clone(&self.kzg),
-            slot,
-            block_root: root,
-            envelope: signed_envelope,
-            blobs: built.blobs,
-            cell_proofs: built.cell_proofs,
-        };
-        tokio::spawn(reveal.run());
         Ok(())
     }
 
