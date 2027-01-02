@@ -86,7 +86,7 @@ pub use anchor::{Anchor, fetch_anchor};
 pub use chain::{ChainHandle, ChainView};
 pub use config::NetworkSpec;
 
-use chain::{BlocksQuery, Clock, ColumnsQuery, Gossip, SeenEnvelope};
+use chain::{BlocksQuery, Clock, ColumnsQuery, Gossip, PayloadProgress, SeenEnvelope};
 use discovery::Discovery;
 use duties::{Duties, Payloads};
 use engine::EngineClient;
@@ -1225,16 +1225,21 @@ impl Conversation {
         result
     }
 
-    /// Asks the peer that forwarded the block of `slot` for its payload, when gossip has not
-    /// brought it by the time the payload-timeliness committee votes: the next block may
-    /// build on it, and one of this node's own should.
+    /// Asks the peer that forwarded the block of `slot` for its payload, or for the columns
+    /// that wait for it, when gossip has not brought them by the time the payload-timeliness
+    /// committee votes: the next block may build on it, and one of this node's own should.
     async fn recover_payload(self, source: PeerId, slot: Slot, root: Bytes32) {
         tokio::time::sleep(self.clock.until(slot, PAYLOAD_ATTESTATION_DUE_BPS)).await;
-        let held = self.chain.envelopes(BlocksQuery::Roots(vec![root])).await;
-        if held.is_ok_and(|held| held.is_empty()) {
-            tracing::info!(slot = slot.0, %source, "no payload by gossip; asking the peer for it");
-            self.fetch_payload(source, root).await;
+        match self.chain.payload_progress(root).await {
+            Ok(PayloadProgress::Imported) | Err(_) => return,
+            Ok(PayloadProgress::Missing) => {
+                tracing::info!(slot = slot.0, %source, "no payload by gossip; asking the peer for it");
+            }
+            Ok(PayloadProgress::AwaitsColumns) => {
+                tracing::info!(slot = slot.0, %source, "the payload still waits for columns; asking the peer for them");
+            }
         }
+        self.fetch_payload(source, root).await;
     }
 
     async fn fetch_payload(&self, peer: PeerId, root: Bytes32) -> bool {

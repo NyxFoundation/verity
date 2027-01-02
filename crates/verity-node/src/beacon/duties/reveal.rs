@@ -17,7 +17,7 @@ use verity_types::beacon::{
     DataColumnSidecar, KzgProof, NUMBER_OF_COLUMNS, SignedExecutionPayloadEnvelope,
 };
 
-use super::super::chain::{BlocksQuery, ChainHandle, Clock, Gossip, SeenEnvelope};
+use super::super::chain::{BlocksQuery, ChainHandle, Clock, Gossip, PayloadProgress, SeenEnvelope};
 use super::super::config::ForkDigests;
 use super::super::signer::{Signature, Signer};
 use super::owed::{File, Payload};
@@ -166,15 +166,15 @@ impl Payloads {
 
     async fn standing(&self, payload: &Payload) -> Standing {
         let root = payload.block_root();
-        let query = || BlocksQuery::Roots(vec![root]);
         // A chain task too busy to answer is asked again the next time.
-        let (Ok(envelopes), Ok(blocks)) = (
-            self.chain.envelopes(query()).await,
-            self.chain.blocks(query()).await,
+        let (Ok(progress), Ok(blocks)) = (
+            self.chain.payload_progress(root).await,
+            self.chain.blocks(BlocksQuery::Roots(vec![root])).await,
         ) else {
             return Standing::Unknown;
         };
-        if !envelopes.is_empty() {
+        // One that waits for its columns is not out: nobody else may have them.
+        if progress == PayloadProgress::Imported {
             return Standing::Revealed;
         }
         let (now, _) = self.clock.position();

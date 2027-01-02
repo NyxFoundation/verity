@@ -34,7 +34,7 @@ use verity_types::beacon::{
 };
 use verity_types::{Bytes32, Slot};
 
-use super::chain::{ChainHandle, DATA_UNAVAILABLE, Gossip, SeenEnvelope};
+use super::chain::{ChainHandle, DATA_UNAVAILABLE, Gossip, PayloadProgress, SeenEnvelope};
 use super::config::ForkDigests;
 
 /// Slots asked for in one request. Half the protocol maximum: a batch is two requests
@@ -229,8 +229,9 @@ pub async fn sync(
     Ok(report)
 }
 
-/// Fetches the payload of `block_root`'s block from `peer` by root, with the columns it
-/// waits for, and imports it. Says whether the chain holds the payload then.
+/// Fetches from `peer` by root what is missing of the payload of `block_root`'s block — the
+/// envelope, unless it is here and waits for its columns, and those columns — and has it
+/// imported. Says whether the chain holds the payload then.
 pub async fn fetch_payload(
     handle: &BeaconHandle,
     chain: &ChainHandle,
@@ -238,28 +239,36 @@ pub async fn fetch_payload(
     fork_digests: &ForkDigests,
     block_root: Bytes32,
 ) -> bool {
-    let request = Request::EnvelopesByRoot(vec![block_root].try_into().unwrap_or_default());
-    let fetched: Result<Vec<SignedExecutionPayloadEnvelope>, _> =
-        fetch(handle, peer, fork_digests, request, "payload envelope").await;
-    let envelope = match fetched {
-        Ok(envelopes) => envelopes
-            .into_iter()
-            .find(|envelope| envelope.message.beacon_block_root == block_root),
-        Err(error) => {
-            tracing::debug!(%peer, %error, "no payload from the peer");
-            None
+    let progress = || chain.payload_progress(block_root);
+    if progress().await == Ok(PayloadProgress::Missing) {
+        let request = Request::EnvelopesByRoot(vec![block_root].try_into().unwrap_or_default());
+        let fetched: Result<Vec<SignedExecutionPayloadEnvelope>, _> =
+            fetch(handle, peer, fork_digests, request, "payload envelope").await;
+        let envelope = match fetched {
+            Ok(envelopes) => envelopes
+                .into_iter()
+                .find(|envelope| envelope.message.beacon_block_root == block_root),
+            Err(error) => {
+                tracing::debug!(%peer, %error, "no payload from the peer");
+                None
+            }
+        };
+        let Some(envelope) = envelope else {
+            return false;
+        };
+        let result = chain.import_envelope(SeenEnvelope::now(envelope)).await;
+        if let Err(reason) = result
+            && reason != DATA_UNAVAILABLE
+            && reason != SEEN
+        {
+            tracing::debug!(%peer, %reason, "fetched payload refused");
         }
-    };
-    let Some(envelope) = envelope.map(SeenEnvelope::now) else {
-        return false;
-    };
-    let mut result = chain.import_envelope(envelope.clone()).await;
-    if result == Err(DATA_UNAVAILABLE) {
-        fetch_columns(handle, chain, peer, fork_digests, block_root).await;
-        // Seen, when the last column brought it in.
-        result = chain.import_envelope(envelope).await;
     }
-    let held = result.is_ok() || result == Err(SEEN);
+    if progress().await == Ok(PayloadProgress::AwaitsColumns) {
+        // The last one brings the payload in.
+        fetch_columns(handle, chain, peer, fork_digests, block_root).await;
+    }
+    let held = progress().await == Ok(PayloadProgress::Imported);
     tracing::info!(%peer, block_root = %hex::encode(block_root), held, "missed payload fetched");
     held
 }

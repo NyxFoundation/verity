@@ -325,6 +325,17 @@ pub enum BlocksQuery {
     Roots(Vec<Bytes32>),
 }
 
+/// How far this node has come with the payload of a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadProgress {
+    /// No valid envelope has come.
+    Missing,
+    /// It is verified and served by root, and is imported with the last of its columns.
+    AwaitsColumns,
+    /// The store has it.
+    Imported,
+}
+
 /// A payload envelope and when this node first had it. The payload-timeliness committee
 /// votes by that, however long the envelope then waits for its block or its columns.
 #[derive(Debug, Clone)]
@@ -379,6 +390,7 @@ enum Command {
         Bytes32,
         Reply<Option<SignedExecutionPayloadBid>>,
     ),
+    PayloadProgress(Bytes32, Reply<PayloadProgress>),
     MissingColumns(Bytes32, Reply<Vec<u64>>),
     Columns(ColumnsQuery, Reply<Vec<DataColumnSidecar>>),
     Blocks(BlocksQuery, Reply<Vec<Arc<SignedBeaconBlock>>>),
@@ -429,6 +441,7 @@ impl After {
             | Command::Contribution(..)
             | Command::Preferences(..)
             | Command::Bid(..)
+            | Command::PayloadProgress(..)
             | Command::MissingColumns(..)
             | Command::Columns(..)
             | Command::Blocks(..)
@@ -771,6 +784,16 @@ impl ChainHandle {
             .await
     }
 
+    /// How far this node has come with the payload of `root`'s block.
+    ///
+    /// # Errors
+    ///
+    /// Only when the chain task has stopped.
+    pub async fn payload_progress(&self, root: Bytes32) -> Result<PayloadProgress, Invalid> {
+        self.ask(|reply| Command::PayloadProgress(root, reply))
+            .await
+    }
+
     /// The custody columns of `root`'s block that are not here.
     ///
     /// # Errors
@@ -798,8 +821,9 @@ impl ChainHandle {
         self.offer(|reply| Command::Blocks(query, reply)).await
     }
 
-    /// The payload envelopes held that `query` names, for a peer that asked. By range,
-    /// only those of payloads the canonical chain went on with.
+    /// The payload envelopes held that `query` names, for a peer that asked: by root those
+    /// that still wait for their columns too, by range only those of payloads the canonical
+    /// chain went on with.
     ///
     /// # Errors
     ///
@@ -1176,6 +1200,9 @@ impl ChainTask {
                 let bid = self.seen.bid(slot, &parent_root, &parent_block_hash);
                 let _ = reply.send(Ok(bid.cloned()));
             }
+            Command::PayloadProgress(root, reply) => {
+                let _ = reply.send(Ok(self.payload_progress(&root)));
+            }
             Command::MissingColumns(root, reply) => {
                 let _ = reply.send(Ok(self.columns.missing(&self.store, &root)));
             }
@@ -1193,14 +1220,7 @@ impl ChainTask {
                 let _ = reply.send(Ok(held.collect()));
             }
             Command::Envelopes(query, reply) => {
-                let roots = self.roots(query, Store::canonical_payloads);
-                let held = roots.iter().filter_map(|root| {
-                    self.envelopes
-                        .get(root)
-                        .cloned()
-                        .or_else(|| self.stored(|db| db.envelope(root)).map(Arc::new))
-                });
-                let _ = reply.send(Ok(held.collect()));
+                let _ = reply.send(Ok(self.served_envelopes(query)));
             }
             Command::Ahead => self.begin_ahead(),
             Command::Votes(slot, validators, reply) => {

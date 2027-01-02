@@ -161,10 +161,44 @@ impl ChainTask {
         self.store
             .on_execution_payload_envelope(engine, &envelope, timely)?;
         self.stale = Some(After::Publish);
-        let root = envelope.block_root();
         self.envelopes
-            .insert(root, Arc::new(envelope.into_signed()));
+            .insert(envelope.block_root(), envelope.signed());
         Ok(())
+    }
+
+    /// The envelopes `query` names, for a peer that asked. `ExecutionPayloadEnvelopesByRoot`
+    /// asks for every one this node has, and a payload that waits for its columns is one: it
+    /// was passed on, so others know that it is here. No range names it, as the canonical
+    /// chain goes on only with what is imported.
+    pub(super) fn served_envelopes(
+        &self,
+        query: BlocksQuery,
+    ) -> Vec<Arc<SignedExecutionPayloadEnvelope>> {
+        self.roots(query, Store::canonical_payloads)
+            .iter()
+            .filter_map(|root| {
+                let waiting = self.held.get(root).map(|held| held.envelope.signed());
+                waiting.or_else(|| self.imported_envelope(root))
+            })
+            .collect()
+    }
+
+    /// The envelope of a payload the store verified, or the database has.
+    fn imported_envelope(&self, root: &Bytes32) -> Option<Arc<SignedExecutionPayloadEnvelope>> {
+        self.envelopes
+            .get(root)
+            .cloned()
+            .or_else(|| self.stored(|db| db.envelope(root)).map(Arc::new))
+    }
+
+    pub(super) fn payload_progress(&self, root: &Bytes32) -> PayloadProgress {
+        if self.held.contains_key(root) {
+            PayloadProgress::AwaitsColumns
+        } else if self.imported_envelope(root).is_some() {
+            PayloadProgress::Imported
+        } else {
+            PayloadProgress::Missing
+        }
     }
 
     /// Whether `seen_ms` is before `PAYLOAD_DUE_BPS` of the slot of `root`'s block.

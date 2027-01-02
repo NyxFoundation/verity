@@ -218,19 +218,19 @@ pub struct ExecutionHead {
 /// An envelope that [`Store::verify_execution_payload_envelope`] held to its block: the one
 /// kind that may be admitted, and that is worth keeping for its data.
 #[derive(Debug, Clone)]
-pub struct VerifiedEnvelope(SignedExecutionPayloadEnvelope);
+pub struct VerifiedEnvelope(Arc<SignedExecutionPayloadEnvelope>);
 
 impl VerifiedEnvelope {
     /// The root of the block whose payload this is.
     #[must_use]
-    pub const fn block_root(&self) -> Bytes32 {
+    pub fn block_root(&self) -> Bytes32 {
         self.0.message.beacon_block_root
     }
 
     /// The envelope as it was signed.
     #[must_use]
-    pub fn into_signed(self) -> SignedExecutionPayloadEnvelope {
-        self.0
+    pub fn signed(&self) -> Arc<SignedExecutionPayloadEnvelope> {
+        Arc::clone(&self.0)
     }
 }
 
@@ -1226,7 +1226,7 @@ impl Store {
         if !matches!(entry.payload, Payload::Trusted) {
             verify_execution_payload_envelope(config, bls, &entry.state, &signed_envelope)?;
         }
-        Ok(VerifiedEnvelope(signed_envelope))
+        Ok(VerifiedEnvelope(Arc::new(signed_envelope)))
     }
 
     /// The second half of `on_execution_payload_envelope`: puts the payload to the engine

@@ -359,7 +359,9 @@ the gossip it validated, and finds its peers by discovery.*
     them with the store's own pruning at finalization. By range, blocks are those of the
     chain the head ends, and envelopes only those of payloads that chain went on with —
     the next block built on it, or the head is the full node
-    (`Store::canonical_payloads`); by root, whatever is held. `Status` therefore names the
+    (`Store::canonical_payloads`); by root, whatever is held, a verified payload that still
+    waits for its columns included (since 2027-01-02, #146): it was passed on, so a peer may
+    know that it is here. `Status` therefore names the
     finalized block's slot as `earliest_available_slot`, not the anchor's (and the slot
     after the anchor until finality passes it: the checkpoint brought the anchor's state,
     never its block). That is short of `MIN_EPOCHS_FOR_BLOCK_REQUESTS`: a node further
