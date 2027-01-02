@@ -270,7 +270,7 @@ struct BeaconArgs {
 
     /// File the slashing-protection record is kept in; created when absent. Defaults to
     /// the keys file's path with `.protection` appended. Losing it while the keys stay in
-    /// use is how a validator gets slashed.
+    /// use is how a validator gets slashed. One node at a time can use it.
     #[arg(long, value_name = "PATH", requires = "validator_keys")]
     slashing_protection: Option<PathBuf>,
 

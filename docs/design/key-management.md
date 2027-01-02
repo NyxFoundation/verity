@@ -154,9 +154,10 @@ is named but not sized for.
    precondition — NTP absent for a long period, an RTC set ahead, or a manual `date -s`.
 3. **State restored underneath a running or restarting node** — a datadir or VM snapshot
    restored from an earlier point, or two instances started on one key set. A snapshot restore
-   rolls process memory back too, so no in-memory mechanism can observe it; two instances share
-   nothing to coordinate through. **Out of scope of any local mechanism; operator
-   responsibility**, stated in the operator documentation.
+   rolls process memory back too, so no in-memory mechanism can observe it. **Out of scope of
+   any local mechanism; operator responsibility**, stated in the
+   [operator documentation](../src/getting-started/validator-keys.md). Two instances on one
+   machine do share something, the key files, and the second is refused (Decision 2).
 
 ## Decision 1 — no persisted signing state; once-per-slot duty dedup
 
@@ -238,6 +239,15 @@ it. Interop with that tooling is the entire point of key loading, so:
   proposal keys (zeam's fallback is explicitly the counterexample), or a loaded public key
   that does not match the manifest ⇒ refuse to start. These are the reference loader's checks,
   kept.
+- **One process at a time** (2027-01-02). The loader locks each key it loads (`flock`, on the
+  public key's file, `verity_crypto::lock`) and holds the lock for as long as anything can sign
+  with the key or write it back; a lock that is taken, or cannot be had, is a startup rejection.
+  It is per key and not on the directory, because lean-quickstart gives every node of a machine
+  the same directory. It is on the public half, because the secret one is replaced when a key
+  advances, and a lock stays with the file it was taken on. The generator does not look at the
+  lock, so a key is written back only while the public key in the directory is still its own: a
+  new genesis would otherwise get the old secret key beside its public one, which no loader can
+  notice.
 - **Fully memory-resident**, like every surveyed client: production scheme ≈ 33.5 MB × 2
   roles ≈ **67 MB per validator** (64 validators ≈ 4.3 GB). That linear bound is recorded
   here as fact; mmap or partial loading is not built until a measured need exists.
@@ -308,10 +318,11 @@ window boundary) mark the two failure modes to design out.
   eth2-style interchange format has no counterpart here. More generally, **no signing state is
   persisted at all** (Decision 1).
 - **Defending state restored underneath the node** — a datadir or VM snapshot rolled back to an
-  earlier point, or two instances sharing one key set (scenario 3). No local mechanism can
-  observe either: a snapshot restore rolls back process memory along with everything else, and
-  two instances share nothing to coordinate through. This is an operator responsibility and
-  belongs in the operator documentation, not in the node.
+  earlier point, or two instances with a copy of the keys each (scenario 3). No local mechanism
+  can observe either: a snapshot restore rolls back process memory along with everything else,
+  and two machines share nothing to coordinate through. This is an operator responsibility and
+  belongs in the [operator documentation](../src/getting-started/validator-keys.md), not in the
+  node.
 
 ## Verification obligations introduced by this model
 

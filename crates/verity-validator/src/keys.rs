@@ -29,17 +29,16 @@
 //! Transcribed from `docs/design/key-management.md`, Decisions 2 and 3.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use verity_crypto::{Role, RoleKeys, SecretKey, ValidatorKeys, keystore, persist_secret_key};
+use verity_crypto::{Role, RoleKeys, SecretKey, SecretKeyFile, ValidatorKeys, keystore};
 use verity_types::{Slot, ValidatorIndex};
 
 use crate::error::DutyError;
 
-/// Every key this node holds, with the directory it loaded them from.
+/// Every key this node holds, each with the file it came from.
 #[derive(Debug)]
 pub struct Keyring {
-    directory: PathBuf,
     validators: Vec<ValidatorKeys>,
 }
 
@@ -49,11 +48,10 @@ impl Keyring {
     /// # Errors
     ///
     /// [`DutyError::KeyLoad`] for every rejection the loader makes — a missing role, a key
-    /// that disagrees with the manifest, or one key covering both roles. All of them mean the
-    /// node must not start.
+    /// that disagrees with the manifest, one key covering both roles, or keys another process
+    /// signs with. All of them mean the node must not start.
     pub fn load(directory: &Path, indices: &[ValidatorIndex]) -> Result<Self, DutyError> {
         Ok(Self {
-            directory: directory.to_path_buf(),
             validators: keystore::load(directory, indices)?,
         })
     }
@@ -62,7 +60,6 @@ impl Keyring {
     #[must_use]
     pub fn empty() -> Self {
         Self {
-            directory: PathBuf::new(),
             validators: Vec::new(),
         }
     }
@@ -99,8 +96,8 @@ impl Keyring {
     /// recovers it, and the node must not start.
     pub fn prepare_for(&mut self, slot: Slot) -> Result<(), DutyError> {
         for validator in &mut self.validators {
-            // Read out before the key is borrowed: the index is what the log line and the
-            // file name need, and taking it first keeps the borrow to the key alone.
+            // Read out before the key is borrowed: the log line needs it, and taking it first
+            // keeps the borrow to the key alone.
             let index = validator.index;
             for role in Role::ALL {
                 let keys = role_mut(validator, role);
@@ -117,7 +114,7 @@ impl Keyring {
                 keys.secret
                     .advance_preparation_to(slot)
                     .map_err(DutyError::Preparation)?;
-                write_back(&self.directory, index, role, &keys.secret);
+                write_back(&keys.file, index, role, &keys.secret);
             }
         }
         Ok(())
@@ -142,7 +139,8 @@ impl Keyring {
             .collect()
     }
 
-    /// An independent copy of one key, for the worker that advances it off-thread.
+    /// An independent copy of one key and where it is kept, for the worker that advances it
+    /// off-thread.
     ///
     /// # Errors
     ///
@@ -152,15 +150,14 @@ impl Keyring {
         &self,
         index: ValidatorIndex,
         role: Role,
-    ) -> Result<Option<SecretKey>, DutyError> {
+    ) -> Result<Option<(SecretKey, SecretKeyFile)>, DutyError> {
         let Some(validator) = self.keys_for(index) else {
             return Ok(None);
         };
-        validator
-            .role(role)
-            .secret
+        let keys = validator.role(role);
+        keys.secret
             .duplicate()
-            .map(Some)
+            .map(|copy| Some((copy, keys.file.clone())))
             .map_err(|()| DutyError::KeyDuplication)
     }
 
@@ -177,12 +174,6 @@ impl Keyring {
         };
         role_mut(validator, role).secret = advanced;
     }
-
-    /// The directory the keys came from, which is where an advanced one is written back.
-    #[must_use]
-    pub fn directory(&self) -> &Path {
-        &self.directory
-    }
 }
 
 /// The advance job the blocking worker runs: rebuild the window, then make it durable.
@@ -190,20 +181,23 @@ impl Keyring {
 /// Persisting is the last step and happens *before* the key comes back, so a key the duty
 /// loop swaps in is already on disk. A failed write is logged and nothing else: it costs
 /// extra catch-up after a restart and carries no part of the no-reuse guarantee.
+///
+/// The worker may outlast the keyring at shutdown. It has the key's `file`, and with it the
+/// lock, until it has written.
 #[must_use = "the advanced key has to be swapped in, or the rebuild was for nothing"]
 pub fn advance(
-    directory: &Path,
+    file: &SecretKeyFile,
     index: ValidatorIndex,
     role: Role,
     mut secret: SecretKey,
 ) -> SecretKey {
     secret.advance_preparation();
-    write_back(directory, index, role, &secret);
+    write_back(file, index, role, &secret);
     secret
 }
 
-fn write_back(directory: &Path, index: ValidatorIndex, role: Role, secret: &SecretKey) {
-    if let Err(error) = persist_secret_key(directory, index, role, secret) {
+fn write_back(file: &SecretKeyFile, index: ValidatorIndex, role: Role, secret: &SecretKey) {
+    if let Err(error) = file.replace(secret) {
         tracing::warn!(
             validator = index.0,
             ?role,
@@ -284,7 +278,6 @@ mod tests {
         assert_eq!(keyring.validators().count(), 0);
         assert!(keyring.keys_for(ValidatorIndex(0)).is_none());
         assert!(keyring.advances_due(verity_types::Slot(0)).is_empty());
-        assert!(keyring.directory().as_os_str().is_empty());
         assert!(
             keyring
                 .duplicate(ValidatorIndex(0), Role::Attestation)

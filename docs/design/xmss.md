@@ -182,7 +182,9 @@ A leanXMSS leaf signs once. The slashing-protection record (`gloas-interop.md`) 
 fifth column, the next unused leaf, and every signature takes one, written and synced
 before the signature exists. `--xmss-first-leaf` states where unused leaves start when
 the keys signed elsewhere before; it never moves a recorded leaf down. Nothing can
-discover which leaves another signer used.
+discover which leaves another signer used. Two nodes at once on one machine are kept apart by a
+lock on the keys and on the record; how to move a record to another machine is in
+[Validator Keys](../src/getting-started/validator-keys.md).
 
 ### 6. The wire
 

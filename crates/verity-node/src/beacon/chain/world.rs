@@ -217,6 +217,10 @@ impl World {
             slot_duration_ms: SLOT_MS,
             ..spec()
         };
+        // Takes a while, seconds on a busy machine, and the slot's clock runs from behind it.
+        let cells = kzg()
+            .compute_cells(&vec![0; BYTES_PER_BLOB])
+            .expect("a blob of zeros");
         let genesis_time = Clock::now_ms() / 1000 - SLOT.0 * SLOT_MS / 1000 - into_s;
         let store = Store::new(genesis(genesis_time, key.public_key()));
         let custody = CUSTODY.to_vec();
@@ -225,9 +229,6 @@ impl World {
 
         let (block, envelope) = propose(&mut task, &key, SLOT);
         let root = helpers::root(&block.message);
-        let cells = kzg()
-            .compute_cells(&vec![0; BYTES_PER_BLOB])
-            .expect("a blob of zeros");
         let proofs = vec![infinity(); NUMBER_OF_COLUMNS as usize];
         Self {
             sidecars: das::sidecars(root, SLOT, &[cells], &[proofs]),

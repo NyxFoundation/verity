@@ -18,6 +18,7 @@
 use core::fmt;
 use std::path::PathBuf;
 
+use crate::lock::LockError;
 use crate::scheme::Role;
 
 /// A cryptographic operation refused or failed.
@@ -139,6 +140,18 @@ pub enum KeyLoadError {
         reason: String,
     },
 
+    /// The keys are another process's, or cannot be kept from one.
+    Locked(LockError),
+
+    /// The directory holds another key for this validator and role than the one loaded from
+    /// it, so the loaded one is not written back over it.
+    ///
+    /// Not fatal, like [`Self::Unwritable`].
+    Superseded {
+        /// The public key file that is no longer the loaded key's.
+        path: PathBuf,
+    },
+
     /// The manifest is not the YAML shape the loader expects.
     MalformedManifest {
         /// The manifest that failed to parse.
@@ -209,6 +222,10 @@ impl fmt::Display for KeyLoadError {
             Self::Unwritable { path, reason } => {
                 write!(f, "cannot write {}: {reason}", path.display())
             }
+            Self::Locked(error) => write!(f, "{error}"),
+            Self::Superseded { path } => {
+                write!(f, "{} is another key's by now", path.display())
+            }
             Self::MalformedManifest { path, reason } => {
                 write!(f, "malformed key manifest {}: {reason}", path.display())
             }
@@ -240,6 +257,12 @@ impl fmt::Display for KeyLoadError {
 }
 
 impl std::error::Error for KeyLoadError {}
+
+impl From<LockError> for KeyLoadError {
+    fn from(error: LockError) -> Self {
+        Self::Locked(error)
+    }
+}
 
 /// Building or checking an aggregate proof failed.
 ///
