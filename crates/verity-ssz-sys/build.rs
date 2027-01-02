@@ -111,9 +111,12 @@ fn ssz_asm_source() -> PathBuf {
             "metadata",
             "--format-version=1",
             "--locked",
-            "--offline",
-            "--manifest-path",
+            // Without it cargo wants the crates of every platform, which a machine that has
+            // only ever built for its own does not have.
+            "--filter-platform",
         ])
+        .arg(env::var_os("TARGET").expect("cargo sets TARGET"))
+        .arg("--manifest-path")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
         .output()
         .expect("cargo metadata");
