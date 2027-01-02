@@ -897,8 +897,12 @@ pub const fn is_gas_limit_target_compatible(
     }
 }
 
-/// `validate_execution_payload_bid_gossip`. A bid that passes is the best heard for its
-/// slot and parent, and is kept for the proposer ([`Seen::bid`]).
+/// The part of [`on_bid`] that needs no state at the bid's slot, its signature included.
+///
+/// The specification checks the signature last, on the state at that slot. Empty slots change
+/// neither the builders nor the fork, short of the upgrade to one, so here it comes before
+/// that state is reached: nobody but a builder can have it reached. Across an upgrade the
+/// signature is left to [`on_bid`].
 ///
 /// `after_ptc_deadline` says the wall clock is past the payload-attestation deadline of the
 /// slot before the bid's: a bid sent earlier cannot know what it builds on.
@@ -907,11 +911,11 @@ pub const fn is_gas_limit_target_compatible(
 ///
 /// [`SEEN`] for a bid that does not outbid the best, or the [`Invalid`] naming the check
 /// that failed.
-pub fn on_bid(
+pub fn check_bid(
     config: &ChainConfig,
     bls: &impl Bls,
-    store: &mut Store,
-    seen: &mut Seen,
+    store: &Store,
+    seen: &Seen,
     signed: &SignedExecutionPayloadBid,
     after_ptc_deadline: bool,
 ) -> Result<(), Invalid> {
@@ -990,28 +994,49 @@ pub fn on_bid(
         "the bid's randao is not its parent state's"
     );
 
-    // The specification checks the signature last, on the state at the bid's slot. Here it
-    // comes before that state is reached, so that nobody but a builder can have it reached:
-    // empty slots change neither the builders nor the fork, short of the upgrade to one.
-    let is_signed = |state: &BeaconState| {
-        let Some(builder) = state.builders.get(at(bid.builder_index)) else {
-            return false;
-        };
-        let domain = helpers::domain(state, helpers::DOMAIN_BEACON_BUILDER, epoch);
-        xmss::verify(
-            bls,
-            state,
-            &builder.pubkey,
-            &helpers::signing_root(bid, domain),
-            &signed.signature,
-            signed.xmss_signature.as_ref(),
-        )
-    };
-    let upgrades = config.upgrades_by(parent, epoch);
     ensure!(
-        upgrades || is_signed(parent),
+        config.upgrades_by(parent, epoch) || is_bid_signed(bls, parent, signed),
         "the bid's signature is invalid"
     );
+    Ok(())
+}
+
+/// `verify_execution_payload_bid_signature`.
+fn is_bid_signed(bls: &impl Bls, state: &BeaconState, signed: &SignedExecutionPayloadBid) -> bool {
+    let bid = &signed.message;
+    let Some(builder) = state.builders.get(at(bid.builder_index)) else {
+        return false;
+    };
+    let epoch = helpers::epoch_at(bid.slot);
+    let domain = helpers::domain(state, helpers::DOMAIN_BEACON_BUILDER, epoch);
+    xmss::verify(
+        bls,
+        state,
+        &builder.pubkey,
+        &helpers::signing_root(bid, domain),
+        &signed.signature,
+        signed.xmss_signature.as_ref(),
+    )
+}
+
+/// `validate_execution_payload_bid_gossip`. A bid that passes is the best heard for its
+/// slot and parent, and is kept for the proposer ([`Seen::bid`]). `after_ptc_deadline` is
+/// [`check_bid`]'s.
+///
+/// # Errors
+///
+/// [`check_bid`]'s, or the [`Invalid`] naming the check that failed.
+pub fn on_bid(
+    config: &ChainConfig,
+    bls: &impl Bls,
+    store: &mut Store,
+    seen: &mut Seen,
+    signed: &SignedExecutionPayloadBid,
+    after_ptc_deadline: bool,
+) -> Result<(), Invalid> {
+    check_bid(config, bls, store, seen, signed, after_ptc_deadline)?;
+    let bid = &signed.message;
+    let best_key = (bid.slot, bid.parent_block_hash, bid.parent_block_root);
     let state = store.advanced(config, bls, bid.parent_block_root, bid.slot)?;
     let builder = state
         .builders
@@ -1061,8 +1086,11 @@ pub fn on_bid(
             "the parent's payload may exit the builder"
         );
     }
+    // Checked already, unless the builder's key or the domain is another by now.
+    let parent = store.state(&bid.parent_block_root);
     ensure!(
-        !upgrades || is_signed(&state),
+        parent.is_some_and(|parent| parent.fork == state.fork)
+            || is_bid_signed(bls, &state, signed),
         "the bid's signature is invalid"
     );
     seen.bid_counts.insert(count_key, count + 1);
@@ -1075,11 +1103,11 @@ mod tests {
     use core::cell::Cell;
 
     use verity_types::ValidatorIndex;
-    use verity_types::beacon::{Builder, ExecutionPayloadBid};
+    use verity_types::beacon::{Builder, BuilderPqRegistration, ExecutionPayloadBid, XmssPubkey};
 
     use super::super::fork_choice::tests::{add_with, state};
     use super::super::helpers::Edit as _;
-    use super::super::process_slots;
+    use super::super::{process_slots, upgrade_to_heze};
     use super::*;
 
     #[test]
@@ -1435,6 +1463,118 @@ mod tests {
             }
         }
         assert_eq!(node.epochs_crossed(), 1);
+    }
+
+    /// A signature is the key and the message it signs, in either scheme.
+    #[derive(Default)]
+    struct ExactBls(CountingBls);
+
+    impl Bls for ExactBls {
+        fn verify(&self, pubkey: &[u8; 48], message: &[u8; 32], signature: &[u8; 96]) -> bool {
+            signature[..48] == pubkey[..] && signature[48..80] == message[..]
+        }
+        fn xmss_verify(
+            &self,
+            pubkey: &XmssPubkey,
+            message: &[u8; 40],
+            signature: &XmssSignature,
+        ) -> bool {
+            signature.0[..40] == pubkey[..] && signature.0[40..80] == message[..]
+        }
+        fn fast_aggregate_verify(&self, _: &[[u8; 48]], _: &[u8; 32], _: &[u8; 96]) -> bool {
+            false
+        }
+        fn aggregate_pubkeys(&self, pubkeys: &[[u8; 48]]) -> Option<[u8; 48]> {
+            self.0.aggregate_pubkeys(pubkeys)
+        }
+        fn aggregate_signatures(&self, _: &[[u8; 96]]) -> Option<[u8; 96]> {
+            None
+        }
+    }
+
+    /// `bid` as its builder signs it in `state`.
+    fn sign(state: &BeaconState, mut bid: SignedExecutionPayloadBid) -> SignedExecutionPayloadBid {
+        let epoch = helpers::epoch_at(bid.message.slot);
+        let domain = helpers::domain(state, helpers::DOMAIN_BEACON_BUILDER, epoch);
+        let root = helpers::signing_root(&bid.message, domain);
+        let key = state.builders[at(BUILDER)].pubkey;
+        bid.signature = [0; 96];
+        if state.is_pq() {
+            let mut signature = XmssSignature::default();
+            signature.0[..40].copy_from_slice(&key[8..]);
+            signature.0[40..80].copy_from_slice(&xmss::message(&root));
+            bid.xmss_signature = Some(signature);
+        } else {
+            bid.signature[..48].copy_from_slice(&key);
+            bid.signature[48..80].copy_from_slice(&root);
+        }
+        bid
+    }
+
+    /// The bid's slot is the first of a fork, and its parent is from before it: what counts is
+    /// a signature under the new fork, by the key the builder has there.
+    fn assert_signature_is_judged_across_an_upgrade(
+        config: ChainConfig,
+        parent_state: BeaconState,
+    ) {
+        let (mut node, parent) = node_with_a_builder();
+        let dependent = node
+            .store
+            .shuffling_dependent_root(parent, EPOCH)
+            .expect("held");
+        let before = parent_state.clone();
+        add_with(&mut node.store, 2, DEPENDENT_SLOT, dependent, |state| {
+            *state = parent_state;
+        });
+        let mut after = before.clone();
+        let bls = ExactBls::default();
+        process_slots(&config, &bls, &mut after, Slot(EPOCH_START)).expect("empty slots");
+        assert_ne!(before.fork, after.fork);
+
+        let bls = ExactBls::default();
+        let mut hear = |signed: &SignedExecutionPayloadBid| {
+            on_bid(&config, &bls, &mut node.store, &mut node.seen, signed, true)
+        };
+        let bid = bid(&node_with_a_builder().0, parent, EPOCH_START, 1);
+        for _ in 0..8 {
+            let refused = hear(&sign(&before, bid.clone()));
+            assert_eq!(refused, Err(Invalid("the bid's signature is invalid")));
+        }
+        assert_eq!(hear(&sign(&after, bid)), Ok(()));
+        assert!(bls.0.epochs_crossed.get() <= 1);
+    }
+
+    #[test]
+    fn should_judge_a_bids_signature_under_heze_when_the_parent_is_from_before_it() {
+        let (node, parent) = node_with_a_builder();
+        let config = ChainConfig {
+            heze_fork_epoch: EPOCH,
+            ..node.config
+        };
+        let parent_state = node.store.state(&parent).expect("held").clone();
+        assert_signature_is_judged_across_an_upgrade(config, parent_state);
+    }
+
+    /// The builder has another key from there on: the one it registered.
+    #[test]
+    fn should_judge_a_bids_signature_by_the_key_the_builder_has_in_the_new_fork() {
+        let (node, parent) = node_with_a_builder();
+        let config = ChainConfig {
+            heze_fork_epoch: EPOCH - 1,
+            pq_fork_epoch: EPOCH,
+            ..node.config
+        };
+        let mut parent_state = node.store.state(&parent).expect("held").clone();
+        upgrade_to_heze(&config, &mut parent_state);
+        let registrations = parent_state.builder_pq_registrations.as_mut();
+        registrations
+            .expect("a Heze state has them")
+            .push(BuilderPqRegistration {
+                builder_pubkey: BUILDER_KEY,
+                pq_data: [0x77; 40],
+                slot: Slot(1),
+            });
+        assert_signature_is_judged_across_an_upgrade(config, parent_state);
     }
 
     #[test]
