@@ -78,6 +78,7 @@ use payloads::HeldPayload;
 mod ahead;
 mod bids;
 mod columns;
+mod distant;
 mod early;
 mod payloads;
 
@@ -872,6 +873,7 @@ fn build(
         config: spec.chain.clone(),
         ahead: ahead::Ahead::new(commands.downgrade()),
         bids: bids::Bids::default(),
+        distant: distant::Distant::new(ahead::Ahead::new(commands.downgrade())),
         clock,
         queue,
         publish,
@@ -1022,6 +1024,8 @@ struct ChainTask {
     ahead: ahead::Ahead,
     /// The bids that wait for it.
     bids: bids::Bids,
+    /// The blocks that build on a state an epoch away.
+    distant: distant::Distant,
     clock: Clock,
     queue: mpsc::Receiver<Command>,
     publish: watch::Sender<ChainView>,
@@ -1069,9 +1073,10 @@ impl ChainTask {
         let after = After::of(&command);
         let head = self.publish.borrow().head.root;
         let needed = ahead::needed(&command, head, self.store.current_slot());
-        self.ahead.hand_in(&mut self.store, needed);
+        let handed_in = self.ahead.hand_in(&mut self.store, needed);
         self.handle(command);
         self.release_bids();
+        self.release_blocks(handed_in);
         self.stale = self.stale.max(after);
         // A vote may move the head; the view catches up when the burst it came in is
         // through. Everything else that moves it is published at once.
@@ -1087,33 +1092,7 @@ impl ChainTask {
     fn handle(&mut self, command: Command) {
         let bls = &BlstVerifier;
         match command {
-            Command::Block(block, gossiped, reply) => {
-                let known = self.store.len();
-                let elapsed = self.clock.elapsed_in(block.message.slot);
-                let mut result = self.store.on_block(&self.config, bls, &block, elapsed);
-                let imported = result.ok().filter(|_| self.store.len() != known);
-                if let Ok(root) = result {
-                    let new = self.store.len() != known;
-                    // One block per proposer and slot is passed on: a second is an
-                    // equivocation, which fork choice still has to know of.
-                    let first = self
-                        .seen
-                        .first_block(block.message.slot, block.message.proposer_index.0);
-                    if gossiped && !(new && first) {
-                        result = Err(SEEN);
-                    }
-                    if new {
-                        self.imported(&block);
-                        self.blocks.insert(root, Arc::from(block));
-                    }
-                }
-                let _ = reply.send(result);
-                // After the answer: the block is passed on without waiting for its payload.
-                if let Some(root) = imported {
-                    self.judge_early(&root);
-                    self.judge_early_columns(&root);
-                }
-            }
+            Command::Block(block, gossiped, reply) => self.on_block(block, gossiped, reply),
             Command::Envelope(seen, data_required, reply) => {
                 let _ = reply.send(self.on_envelope(*seen, data_required));
             }

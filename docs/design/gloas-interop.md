@@ -465,9 +465,11 @@ the gossip it validated, and finds its peers by discovery.*
     - The cells are computed during the wait, and the wait is a task of its own: the
       attestation of a late proposer is not held up.
     - **The payload is signed when its block is out**, and not before (2027-01-02). Each
-      signature waits for a record synced to disk, 60 ms on an idle disk and up to a second on a
+      signature waits for a record synced to disk, some 30 ms on an idle disk and up to a second on a
       busy one, and the block had waited for both. The record is still there before either
-      signature is. One block can be signed for a slot, the block commits to its payload, and
+      signature is, and stays there through a power cut: the file is synced, renamed into place,
+      and its directory synced (`verity_crypto::durable`, 9 ms on an idle disk, 4.6 ms before
+      the directory was). One block can be signed for a slot, the block commits to its payload, and
       `Signer::sign_payload` signs for the block the record has last, so there is no second
       payload to sign.
     - **A payload whose block goes out is owed, and a stop in between does not lose it**
@@ -533,6 +535,14 @@ the gossip it validated, and finds its peers by discovery.*
       anybody's key. Two epochs and more behind the block it knows no proposer, and any
       validator's signature will do. Across the upgrade to a fork nothing is checked there. The
       transition checks it all again.
+    - **The chain task crosses no epoch for a block** (`chain/distant.rs`). A block whose state
+      is not there is held, and its state is reached on a thread of its own, one at a time, of
+      a block on the head first. Any validator could stop the task for 4 s at 45,000
+      validators otherwise, with each block it signed on a parent two epochs old. Of gossip 16
+      blocks are held, and one a validator. A block this node asked for always is.
+    - **What was reached once tells whose turn it is from then on**
+      (`Store::remember_proposers`, by block and epoch), so a block of somebody else is refused
+      without a state.
     - **A bid's signature is checked before its state is reached.** The specification has it
       last, and the outcome is the same: a message passes when every check does, and empty
       slots change neither the registry of builders nor the fork. Across the upgrade to a fork

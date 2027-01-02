@@ -237,6 +237,68 @@ mod tests {
         assert!(!check(&ChainConfig::default()));
     }
 
+    /// Nothing was checked ahead of the transition there, so the transition has to.
+    #[test]
+    fn should_refuse_an_unsigned_block_across_an_upgrade() {
+        let mut store = store().0;
+        store.on_tick(Slot(FIRST));
+        let mut forged = proposed(FIRST);
+        forged.signature = FORGED;
+        let upgrading = ChainConfig {
+            heze_fork_epoch: FIRST / SLOTS_PER_EPOCH,
+            heze_fork_version: [1; 4],
+            ..ChainConfig::default()
+        };
+        let refused = store.on_block(&upgrading, &Crossings::default(), &forged, 0);
+        let reason = Invalid("the proposer's block signature is invalid");
+        assert_eq!(refused, Err(reason));
+    }
+
+    /// Epochs past the lookahead of the parent's state, and across a fork it does not know.
+    #[test]
+    fn should_refuse_without_a_state_who_is_not_the_proposer_once_an_epoch_was_reached() {
+        let upgrading = ChainConfig {
+            heze_fork_epoch: FIRST / SLOTS_PER_EPOCH,
+            heze_fork_version: [1; 4],
+            ..ChainConfig::default()
+        };
+        let late = FIRST + 3 * SLOTS_PER_EPOCH;
+        for (config, slot) in [(ChainConfig::default(), late), (upgrading, FIRST)] {
+            let signed = proposed(slot);
+            let mut store = store().0;
+            store.on_tick(Slot(slot));
+            let crossings = Crossings::default();
+            let head = signed.message.parent_root;
+            let mut another = signed.clone();
+            another.message.proposer_index.0 = (signed.message.proposer_index.0 + 1) % 64;
+            let mut forged = signed.clone();
+            forged.signature = FORGED;
+            // As far as the parent's state tells, it may be anybody's turn.
+            assert!(store.check_block(&config, &crossings, &another).is_ok());
+            assert!(store.crosses_an_epoch(head, Slot(slot)));
+
+            let mut state = store.to_advance(head, Slot(slot)).expect("held").clone();
+            process_slots(&config, &crossings, &mut state, Slot(slot)).expect("empty slots");
+            store.remember_proposers(&config, head, &state);
+            for block in [&another, &forged] {
+                assert!(store.check_block(&config, &crossings, block).is_err());
+            }
+            assert!(store.check_block(&config, &crossings, &signed).is_ok());
+            // The state itself is not kept.
+            assert!(store.crosses_an_epoch(head, Slot(slot)));
+        }
+    }
+
+    #[test]
+    fn should_remember_no_proposers_that_the_blocks_own_state_tells() {
+        let (mut store, head) = store();
+        let config = ChainConfig::default();
+        let mut state = store.state(&head).expect("held").clone();
+        process_slots(&config, &Crossings::default(), &mut state, Slot(FIRST)).expect("empty");
+        store.remember_proposers(&config, head, &state);
+        assert!(!store.remembers_proposers());
+    }
+
     #[test]
     fn should_reach_the_same_state_from_one_kept_on_the_way() {
         let (mut store, head) = store();

@@ -66,6 +66,7 @@ pub mod gossip;
 pub mod helpers;
 pub mod pq_registration;
 pub mod preregistration;
+mod proposers;
 pub mod validator;
 pub mod vrf;
 pub mod woof;
@@ -77,6 +78,7 @@ use verity_types::beacon::preset::PTC_SIZE_PQ;
 use verity_types::{Slot, ValidatorIndex};
 
 use helpers::Edit as _;
+use proposers::EpochProposers;
 use verity_types::beacon::{
     AggregationCommittees, BeaconState, BlsPubkey, BlsSignature, BuilderPendingPayment, Eth1Data,
     Fork, SignedBeaconBlock, SyncCommittee, XmssPubkey, XmssSignature,
@@ -278,6 +280,33 @@ pub(super) fn check_proposer(
         "the block's proposer is not the slot's proposer"
     );
     verify_block_signature(bls, parent, signed_block)
+}
+
+/// [`check_proposer`] with the proposers of the block's epoch, which were read from a later
+/// state than the parent's.
+fn check_known_proposer(
+    bls: &impl Bls,
+    proposers: &EpochProposers,
+    signed_block: &SignedBeaconBlock,
+) -> Result<(), Invalid> {
+    let (block, signing) = (&signed_block.message, proposers.signing());
+    ensure!(
+        proposers.at(block.slot) == block.proposer_index.0,
+        "the block's proposer is not the slot's proposer"
+    );
+    let epoch = helpers::epoch_at(block.slot);
+    let root = signing.root(helpers::DOMAIN_BEACON_PROPOSER, epoch, block);
+    ensure!(
+        proposers.is_signed(
+            bls,
+            block.slot,
+            &root,
+            &signed_block.signature,
+            signed_block.xmss_signature.as_ref()
+        ),
+        "the proposer's block signature is invalid"
+    );
+    Ok(())
 }
 
 /// `verify_block_signature`.

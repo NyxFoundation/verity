@@ -40,7 +40,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use verity_types::beacon::{
-    Attestation, AttestationData, AttesterSlashing, BeaconState, Checkpoint,
+    Attestation, AttestationData, AttesterSlashing, BeaconState, Checkpoint, Epoch,
     ExecutionPayloadEnvelope, ExecutionRequests, PayloadAttestationData, SignedBeaconBlock,
     SignedExecutionPayloadEnvelope, XmssSignature,
 };
@@ -53,7 +53,12 @@ use super::block::{
 };
 use super::epoch::process_justification_and_finalization;
 use super::helpers::{self, Committees, PTC_SIZE, SLOTS_PER_EPOCH, at};
-use super::{Bls, ChainConfig, Invalid, apply_block, check_proposer, ensure, process_slots, xmss};
+use super::proposers::EpochProposers;
+use super::validator::proposer_at;
+use super::{
+    Bls, ChainConfig, Invalid, apply_block, check_known_proposer, check_proposer, ensure,
+    process_slots, xmss,
+};
 
 /// `on_block`: the parent is not in the store. A node that sees this fetches the gap.
 pub const UNKNOWN_PARENT: Invalid = Invalid("the block's parent is unknown");
@@ -250,6 +255,9 @@ pub struct Store {
     checkpoint_states: HashMap<Checkpoint, BeaconState>,
     /// The states of the slots around the current one ([`Store::advanced`]).
     advanced: Advanced,
+    /// The proposers of an epoch that a block's own state does not know, by the block and the
+    /// epoch ([`Store::remember_proposers`]).
+    proposers: HashMap<(Bytes32, Epoch), EpochProposers>,
 }
 
 impl Store {
@@ -294,6 +302,7 @@ impl Store {
             queued_messages: Vec::new(),
             checkpoint_states: HashMap::new(),
             advanced: Advanced::default(),
+            proposers: HashMap::new(),
         }
     }
 
@@ -623,6 +632,76 @@ impl Store {
         }
     }
 
+    /// What [`Store::on_block`] refuses a block for before it reaches the state the block
+    /// builds on, its proposer and signature included as far as they can be told.
+    ///
+    /// # Errors
+    ///
+    /// The [`Invalid`] naming the check that failed.
+    pub fn check_block(
+        &self,
+        config: &ChainConfig,
+        bls: &impl Bls,
+        signed_block: &SignedBeaconBlock,
+    ) -> Result<(), Invalid> {
+        let block = &signed_block.message;
+        let parent = self.blocks.get(&block.parent_root).ok_or(UNKNOWN_PARENT)?;
+        let bid = &block.body.signed_execution_payload_bid.message;
+        if bid.parent_block_hash == parent.block_hash && !parent.payload_verified() {
+            return Err(PARENT_PAYLOAD_UNVERIFIED);
+        }
+        ensure!(
+            self.current_slot >= block.slot,
+            "the block is from a future slot"
+        );
+        ensure!(
+            block.slot > helpers::start_slot(self.finalized.epoch),
+            "the block is not after the finalized checkpoint"
+        );
+        ensure!(
+            self.checkpoint_block(block.parent_root, self.finalized.epoch)
+                == Some(self.finalized.root),
+            "the block does not descend from the finalized checkpoint"
+        );
+
+        match self
+            .proposers
+            .get(&(block.parent_root, helpers::epoch_at(block.slot)))
+        {
+            Some(proposers) => check_known_proposer(bls, proposers, signed_block),
+            None => check_proposer(config, bls, &parent.state, signed_block),
+        }
+    }
+
+    /// Whether reaching the state that a block at `slot` on `parent_root` builds on crosses an
+    /// epoch, which takes a second at 45,000 validators. Not when a state kept is past it, nor
+    /// for a parent that is not held.
+    #[must_use]
+    pub fn crosses_an_epoch(&self, parent_root: Bytes32, slot: Slot) -> bool {
+        self.to_advance(parent_root, slot)
+            .is_some_and(|from| helpers::current_epoch(from) < helpers::epoch_at(slot))
+    }
+
+    /// Notes who proposes in the epoch of `state`, the one `root`'s block leaves taken through
+    /// empty slots, when the block's own state does not tell. From then on a block that is not
+    /// the proposer's is refused without that state.
+    pub fn remember_proposers(&mut self, config: &ChainConfig, root: Bytes32, state: &BeaconState) {
+        let epoch = helpers::current_epoch(state);
+        let Some(block) = self.blocks.get(&root) else {
+            return;
+        };
+        let told = proposer_at(&block.state, state.slot).is_some()
+            && !config.upgrades_by(&block.state, epoch);
+        if !told && let Ok(proposers) = EpochProposers::of(state, epoch) {
+            self.proposers.insert((root, epoch), proposers);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn remembers_proposers(&self) -> bool {
+        !self.proposers.is_empty()
+    }
+
     /// `on_block`: runs the state transition on the parent's state and, if it holds,
     /// admits the block and the votes it carries. Returns the block's root.
     ///
@@ -646,26 +725,9 @@ impl Store {
         if self.blocks.contains_key(&root) {
             return Ok(root);
         }
+        self.check_block(config, bls, signed_block)?;
         let parent = self.blocks.get(&block.parent_root).ok_or(UNKNOWN_PARENT)?;
         let bid = &block.body.signed_execution_payload_bid.message;
-        if bid.parent_block_hash == parent.block_hash && !parent.payload_verified() {
-            return Err(PARENT_PAYLOAD_UNVERIFIED);
-        }
-        ensure!(
-            self.current_slot >= block.slot,
-            "the block is from a future slot"
-        );
-        ensure!(
-            block.slot > helpers::start_slot(self.finalized.epoch),
-            "the block is not after the finalized checkpoint"
-        );
-        ensure!(
-            self.checkpoint_block(block.parent_root, self.finalized.epoch)
-                == Some(self.finalized.root),
-            "the block does not descend from the finalized checkpoint"
-        );
-
-        check_proposer(config, bls, &parent.state, signed_block)?;
         // Read and not kept: a peer may send blocks for any slot, on any block held.
         let (parent_root, slot) = (block.parent_root, block.slot);
         let ready = self
@@ -1088,11 +1150,11 @@ impl Store {
         needed.then(|| self.advanced.nearest(root, &block.state, slot))
     }
 
-    /// Takes the state that `root`'s block leaves, advanced by `process_slots`.
+    /// Takes the state that `root`'s block leaves, advanced by `process_slots`: until the slot
+    /// after its own is over, or until the next slot begins when that has passed.
     pub fn keep_advanced(&mut self, root: Bytes32, state: BeaconState) {
         if self.blocks.contains_key(&root) {
             self.advanced.keep(root, Arc::new(state));
-            self.advanced.prune(self.current_slot);
         }
     }
 
@@ -1298,6 +1360,8 @@ impl Store {
             .retain(|(_, message)| blocks.contains_key(&message.root));
         self.checkpoint_states
             .retain(|target, _| blocks.contains_key(&target.root));
+        self.proposers
+            .retain(|(root, _), _| blocks.contains_key(root));
     }
 
     /// `is_previous_slot_payload_decision`.

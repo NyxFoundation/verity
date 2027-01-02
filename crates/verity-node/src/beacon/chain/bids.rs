@@ -40,7 +40,7 @@ impl ChainTask {
         let after = self.is_after_ptc_deadline(signed.message.slot);
         let (config, bls) = (&self.config, &BlstVerifier);
         match check_bid(config, bls, &self.store, &self.seen, &signed, after) {
-            Ok(()) => self.bids.hold(signed, reply),
+            Ok(_) => self.bids.hold(signed, reply),
             Err(reason) => drop(reply.send(Err(reason))),
         }
     }
