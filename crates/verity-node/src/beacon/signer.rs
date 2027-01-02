@@ -237,6 +237,20 @@ impl Signer {
         }
 
         let mut records = read_records(protection_path)?;
+        let unrecorded = keys
+            .iter()
+            .filter(|(index, key)| matches!(key, Key::Xmss(_)) && !records.contains_key(index))
+            .count();
+        // Either is right for keys that never signed, and nothing here can tell.
+        if unrecorded > 0 && ranges.first_leaf.is_none() {
+            tracing::warn!(
+                validators = unrecorded,
+                record = %protection_path.display(),
+                "the record has nothing of these leanXMSS keys: they sign from their first \
+                 leaf on. If they have signed before, a leaf is used twice: stop the node, and \
+                 bring the newest record or name the first unused leaf with --xmss-first-leaf"
+            );
+        }
         let floor = Record {
             block_slot: current_slot.0,
             source_epoch: 0,
@@ -574,6 +588,7 @@ fn build(
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use verity_chain::beacon::helpers::Edit as _;
     use verity_crypto::lock::LockError;
 
     use super::*;
@@ -739,6 +754,67 @@ mod tests {
 
         drop(first);
         load(&file("keys"), &file("record")).expect("the first is gone");
+    }
+
+    /// What `work` logs.
+    fn logged(work: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("one thread").write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, work);
+        let bytes = log.0.lock().expect("one thread").clone();
+        String::from_utf8(bytes).expect("text")
+    }
+
+    #[test]
+    fn should_warn_at_the_start_when_the_record_does_not_know_a_one_time_key() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let file = |name: &str| directory.path().join(name);
+        let seeds = format!("{} {}", hex::encode([1; 32]), hex::encode([2; 32]));
+        std::fs::write(file("keys"), seeds).expect("keys");
+        let key = xmss::SecretKey::pruned([1; 32], 0..=7).expect("a key");
+        let tree = vrf::Key::pruned([2; 32], 0..=7).expect("a tree");
+        let mut state = crate::beacon::chain::genesis(0, deposit_pubkey(&key.public_key()));
+        state
+            .validators
+            .edit(|validators| validators[0].vrf_root = tree.root());
+        let warned = |record: &str, first_leaf: Option<u32>| {
+            let ranges = KeyRanges {
+                xmss_leaves: Some(0..=7),
+                vrf_slots: Some(0..=7),
+                first_leaf,
+            };
+            let log = logged(|| {
+                let loaded = Signer::load(&file("keys"), &file(record), &state, Slot(1), &ranges);
+                assert_eq!(loaded.expect("it starts").indices(), [0]);
+            });
+            let path = file(record).display().to_string();
+            let about = |line: &&str| line.contains("WARN") && line.contains(&path);
+            log.lines().filter(about).count()
+        };
+
+        assert_eq!(warned("record", None), 1);
+        assert_eq!(warned("record", None), 0, "there is a record now");
+        // Of another validator, and one that was emptied.
+        std::fs::write(file("other"), "5 140 3 4 9\n").expect("a record");
+        assert_eq!(warned("other", None), 1);
+        std::fs::write(file("empty"), "").expect("a record");
+        assert_eq!(warned("empty", None), 1);
+        // The operator has said where the keys stand.
+        assert_eq!(warned("moved", Some(4)), 0);
     }
 
     #[test]

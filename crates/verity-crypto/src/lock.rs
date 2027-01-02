@@ -29,18 +29,7 @@ impl FileLock {
     ///
     /// [`LockError`]. It does not wait for a lock that is taken.
     pub fn of(path: &Path) -> Result<Self, LockError> {
-        // NFS gives an exclusive lock only to who may write; keys are often read-only.
-        let file = match OpenOptions::new().read(true).write(true).open(path) {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                File::open(path)
-            }
-            opened => opened,
-        };
+        let file = open(path, OpenOptions::new().read(true).write(true));
         Self::take(path, file)
     }
 
@@ -54,27 +43,45 @@ impl FileLock {
         let mut beside = path.as_os_str().to_owned();
         beside.push(".lock");
         let beside = Path::new(&beside);
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(beside);
-        Self::take(beside, file)
+        let mut create = OpenOptions::new();
+        create.write(true).create(true).truncate(false);
+        Self::take(beside, open(beside, &create))
     }
 
     fn take(path: &Path, file: std::io::Result<File>) -> Result<Self, LockError> {
-        let unlockable = |error: std::io::Error| LockError::Unlockable {
-            path: path.to_path_buf(),
-            reason: error.to_string(),
-        };
-        let file = file.map_err(unlockable)?;
-        match file.try_lock() {
+        let file = file.map_err(|error| LockError::unlockable(path, &error))?;
+        let locked = file.try_lock();
+        Self::held(path, file, locked)
+    }
+
+    /// What `locked` makes of `file`: a lock only when it is one. A file system that cannot
+    /// lock says so, and a node on it has nothing that keeps a second one away.
+    fn held(path: &Path, file: File, locked: Result<(), TryLockError>) -> Result<Self, LockError> {
+        match locked {
             Ok(()) => Ok(Self { _file: file }),
             Err(TryLockError::WouldBlock) => Err(LockError::InUse {
                 path: path.to_path_buf(),
             }),
-            Err(TryLockError::Error(error)) => Err(unlockable(error)),
+            Err(TryLockError::Error(error)) => Err(LockError::unlockable(path, &error)),
         }
+    }
+}
+
+/// Opens `path` with `options`, which ask to write: NFS gives an exclusive lock only to who
+/// may. Everywhere else reading is enough, and a file is often no more than readable: keys
+/// that are mounted read-only, or a lock file that another user made.
+fn open(path: &Path, options: &OpenOptions) -> std::io::Result<File> {
+    match options.open(path) {
+        Err(refused)
+            if matches!(
+                refused.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            // The reason is why it cannot be written, not that it is not there either.
+            File::open(path).map_err(|_| refused)
+        }
+        opened => opened,
     }
 }
 
@@ -93,6 +100,15 @@ pub enum LockError {
         /// The operating system's reason, rendered.
         reason: String,
     },
+}
+
+impl LockError {
+    fn unlockable(path: &Path, error: &std::io::Error) -> Self {
+        Self::Unlockable {
+            path: path.to_path_buf(),
+            reason: error.to_string(),
+        }
+    }
 }
 
 impl fmt::Display for LockError {
@@ -154,17 +170,56 @@ mod tests {
         }
     }
 
+    fn make_read_only(path: &Path) {
+        let mut permissions = fs::metadata(path).expect("there").permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(path, permissions).expect("read-only");
+    }
+
+    /// Keys on a read-only mount, and a lock file that a node of another user left.
     #[test]
     fn should_lock_a_file_it_may_only_read() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let keys = directory.path().join("keys");
         fs::write(&keys, "a key").expect("written");
-        let mut permissions = fs::metadata(&keys).expect("there").permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&keys, permissions).expect("read-only");
+        drop(FileLock::beside(&keys).expect("free"));
+        make_read_only(&keys);
+        make_read_only(&directory.path().join("keys.lock"));
 
-        let _held = FileLock::of(&keys).expect("free");
-        assert!(in_use(FileLock::of(&keys)));
+        for lock in [FileLock::of, FileLock::beside] {
+            let _held = lock(&keys).expect("free");
+            assert!(in_use(lock(&keys)));
+        }
+    }
+
+    #[test]
+    fn should_say_that_a_lock_file_cannot_be_made_when_it_cannot() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        make_read_only(directory.path());
+        let error = FileLock::beside(&directory.path().join("record")).expect_err("no lock file");
+        let said = error.to_string();
+        assert!(said.contains("Permission denied"), "{said}");
+    }
+
+    /// What `flock` answers where there are no locks, or nobody to keep them.
+    #[test]
+    fn should_not_hold_a_file_whose_file_system_cannot_lock() {
+        const EINTR: i32 = 4;
+        const ENOLCK: i32 = 37;
+        const ENOSYS: i32 = 38;
+        const EOPNOTSUPP: i32 = 95;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let keys = directory.path().join("keys");
+        fs::write(&keys, "a key").expect("written");
+        for code in [EINTR, ENOLCK, ENOSYS, EOPNOTSUPP] {
+            let error = std::io::Error::from_raw_os_error(code);
+            let file = File::open(&keys).expect("there");
+            let held = FileLock::held(&keys, file, Err(TryLockError::Error(error)));
+            assert!(
+                matches!(&held, Err(LockError::Unlockable { path, .. }) if *path == keys),
+                "{held:?}"
+            );
+        }
     }
 
     #[test]
