@@ -500,13 +500,13 @@ mod tests {
     #[test]
     fn should_sign_each_leanxmss_message_at_a_new_leaf_and_stop_when_none_is_left() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        let key = xmss::SecretKey::pruned([1; 32], 4..=5).expect("a key over two leaves");
+        let key = xmss::SecretKey::pruned([1; 32], 0..=7).expect("a key over eight leaves");
         let public = key.public_key();
         let tree = vrf::Key::pruned([2; 32], 0..=7).expect("a tree over eight slots");
         let root = tree.root();
         let mut signer = Signer {
             keys: HashMap::from([(5, Key::Xmss(Box::new((key, tree))))]),
-            records: HashMap::from([(5, Record { leaf: 4, ..START })]),
+            records: HashMap::from([(5, Record { leaf: 6, ..START })]),
             path: directory.path().join("protection"),
         };
 
@@ -516,12 +516,12 @@ mod tests {
         let reveal: vrf::Proof = reveal.try_into().expect("33 nodes");
         assert!(vrf::verify(&root, 3, &reveal));
         assert!(signer.reveal(5, Slot(8), &ROOT).is_none());
-        assert_eq!(signer.records[&5].leaf, 4);
+        assert_eq!(signer.records[&5].leaf, 6);
 
         // Two leaves, two signatures, each verifying; the record is ahead of both.
         let mut message = [0u8; 40];
         message[..32].copy_from_slice(&ROOT);
-        for leaf in [5, 6] {
+        for leaf in [7, 8] {
             let signature = signer.sign(5, &ROOT).expect("a leaf is left");
             let xmss_signature = signature.xmss.expect("a leanXMSS signature");
             assert!(xmss::verify(&public, &message, xmss_signature.as_bytes()));
