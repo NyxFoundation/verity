@@ -31,6 +31,8 @@ verity stopped with an error error=… is locked by another process that signs w
   too, and there is nothing to clean up.
 - Leave `<record>.lock` where it is. It is always there, held or not. Who deletes it while a node
   runs lets a second one start.
+- Reading is enough to lock a local file. A `<record>.lock` that another user made, or a run as
+  root, does not have to be removed or handed over.
 - Containers on one host that mount the same volume or directory see each other's locks. Keys
   that are copied into an image are a copy in each container, and are not protected.
 
@@ -52,15 +54,27 @@ client that uses the same keys. Lean clients and validator-key generators do not
 ## Moving keys to another machine
 
 The danger is a record that is older than the last signature: a node that starts from it signs
-again with one-time keys that are used up, and no lock can see that. So the order matters.
-(1) Stop the old node and make sure that it stays stopped, its restart policy or service
-included. (2) Only then copy the keys file and the record (`<keys>.protection` by default)
-together; a record copied while the node ran is too old. (3) Remove both from the old machine, so
-that nothing there can start with them again. (4) Start the new node with the same
-`--xmss-leaves` and `--vrf-slots`. Going back is another move: copy the record back, and do not
-use the one that was left there. The same holds for a backup or a VM snapshot: keep the keys in
-it, not the record. When the newest record is lost, `--xmss-first-leaf` has to name a leaf above
-every one that has signed; the last number of each line in an old record is only where they stood
-then. If you cannot name one, do not use the keys again. A lean node has no record, and its keys
-sign once per slot: stop the old node, copy the key directory, and start the new one in a later
-slot, with both clocks right.
+again with one-time keys that are used up, and no lock can see that. So the order matters:
+
+1. Stop the old node and make sure that it stays stopped, its restart policy or service included.
+2. Only then copy the keys file and the record (`<keys>.protection` by default) together. A record
+   copied while the node ran is too old.
+3. Remove both from the old machine, so that nothing there can start with them again.
+4. Start the new node with the same `--xmss-leaves` and `--vrf-slots`.
+
+Going back is another move: copy the record back, and do not use the one that was left there. The
+same holds for a backup or a VM snapshot: keep the keys in it, not the record.
+
+When the newest record is lost, `--xmss-first-leaf` has to name a leaf above every one that has
+signed; the last number of each line in an old record is only where they stood then. If you cannot
+name one, do not use the keys again. A node that starts without a record, or with one that lacks
+some of its post-quantum keys, signs from their first leaf on and warns once:
+
+```text
+WARN the record has nothing of these leanXMSS keys: they sign from their first leaf on. … record=…
+```
+
+That is right for new keys. For any other, stop the node at once.
+
+A lean node has no record, and its keys sign once per slot: stop the old node, copy the key
+directory, and start the new one in a later slot, with both clocks right.
