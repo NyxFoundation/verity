@@ -512,6 +512,11 @@ the gossip it validated, and finds its peers by discovery.*
       the last moment begins as it did before.
     - An import reads what is kept and keeps nothing, since a peer may send a block for any
       slot, on any block held.
+    - **A block's proposer and signature are checked before its state is reached** (#144), with
+      what the parent's state says: empty slots change neither the proposers it knows nor
+      anybody's key. Two epochs and more behind the block it knows no proposer, and any
+      validator's signature will do. Across the upgrade to a fork nothing is checked there. The
+      transition checks it all again.
     - **A bid's signature is checked before its state is reached.** The specification has it
       last, and the outcome is the same: a message passes when every check does, and empty
       slots change neither the registry of builders nor the fork. Across the upgrade to a fork

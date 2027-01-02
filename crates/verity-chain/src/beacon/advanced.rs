@@ -81,7 +81,7 @@ mod tests {
     use super::super::helpers::{self, SLOTS_PER_EPOCH};
     use super::super::validator::Pool;
     use super::super::validator::tests::produced;
-    use super::super::{Store, process_slots};
+    use super::super::{Store, check_proposer, process_slots};
     use super::*;
 
     /// The slot of the head, which begins an epoch.
@@ -90,13 +90,15 @@ mod tests {
     /// an aggregate of public keys, and nothing else here does.
     const FIRST: u64 = 256 * SLOTS_PER_EPOCH;
 
-    /// Every signature is valid.
+    /// Every signature is valid but [`FORGED`].
     #[derive(Default)]
     struct Crossings(Cell<usize>);
 
+    const FORGED: [u8; 96] = [0xff; 96];
+
     impl Bls for Crossings {
-        fn verify(&self, _: &[u8; 48], _: &[u8; 32], _: &[u8; 96]) -> bool {
-            true
+        fn verify(&self, _: &[u8; 48], _: &[u8; 32], signature: &[u8; 96]) -> bool {
+            *signature != FORGED
         }
         fn fast_aggregate_verify(&self, _: &[[u8; 48]], _: &[u8; 32], _: &[u8; 96]) -> bool {
             true
@@ -149,6 +151,71 @@ mod tests {
         let elsewhere = other.on_block(&ChainConfig::default(), &crossings, &signed, 0);
         assert!(root.is_ok(), "{root:?}");
         assert_eq!(root, elsewhere);
+    }
+
+    /// The block of the head's proposer at `slot`.
+    fn proposed(slot: u64) -> SignedBeaconBlock {
+        let mut store = store().0;
+        store.on_tick(Slot(slot));
+        SignedBeaconBlock {
+            message: produced(&Crossings::default(), &mut store, &Pool::default(), slot),
+            signature: [0; 96],
+            xmss_signature: None,
+        }
+    }
+
+    #[test]
+    fn should_reach_no_state_for_a_block_its_proposer_did_not_sign() {
+        // Within the lookahead of the head's state, and past it.
+        for slot in [FIRST, FIRST + 3 * SLOTS_PER_EPOCH] {
+            let signed = proposed(slot);
+            let mut store = store().0;
+            store.on_tick(Slot(slot));
+            let crossings = Crossings::default();
+            let config = ChainConfig::default();
+
+            let mut forged = signed.clone();
+            forged.signature = FORGED;
+            let mut nobodys = signed.clone();
+            nobodys.message.proposer_index.0 = 1_000;
+            for block in [forged, nobodys] {
+                assert!(store.on_block(&config, &crossings, &block, 0).is_err());
+            }
+            assert_eq!(crossings.0.get(), 0);
+            assert!(store.on_block(&config, &crossings, &signed, 0).is_ok());
+            assert_eq!(crossings.0.get(), 1);
+        }
+    }
+
+    #[test]
+    fn should_reach_no_state_for_a_block_another_validator_signed() {
+        let mut signed = proposed(FIRST);
+        signed.message.proposer_index.0 = (signed.message.proposer_index.0 + 1) % 64;
+        let mut store = store().0;
+        store.on_tick(Slot(FIRST));
+        let crossings = Crossings::default();
+        let refused = store.on_block(&ChainConfig::default(), &crossings, &signed, 0);
+        assert!(refused.is_err());
+        assert_eq!(crossings.0.get(), 0);
+    }
+
+    #[test]
+    fn should_leave_the_signature_to_the_transition_across_an_upgrade() {
+        let (store, head) = store();
+        let parent = store.state(&head).expect("held");
+        let mut forged = proposed(FIRST);
+        forged.signature = FORGED;
+        let check = |config: &ChainConfig| {
+            check_proposer(config, &Crossings::default(), parent, &forged).is_ok()
+        };
+        let upgrading = ChainConfig {
+            heze_fork_epoch: FIRST / SLOTS_PER_EPOCH,
+            heze_fork_version: [1; 4],
+            ..ChainConfig::default()
+        };
+        // The signature is under the next fork, which the parent's state does not know.
+        assert!(check(&upgrading));
+        assert!(!check(&ChainConfig::default()));
     }
 
     #[test]

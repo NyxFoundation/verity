@@ -1007,9 +1007,7 @@ pub fn on_bid(
             signed.xmss_signature.as_ref(),
         )
     };
-    let upgrades = config
-        .scheduled_fork_version(epoch)
-        .is_some_and(|version| version != parent.fork.current_version);
+    let upgrades = config.upgrades_by(parent, epoch);
     ensure!(
         upgrades || is_signed(parent),
         "the bid's signature is invalid"

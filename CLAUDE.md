@@ -151,7 +151,7 @@ extending this. Facts that break interop silently when wrong:
   (`verity_node::beacon::chain::ahead`, `Store::advanced`, `docs/design/gloas-interop.md`
   decision 23). Take a state from `Store::advanced` and do not call `process_slots` again:
   across an epoch it takes 1 s at 45,000 validators. Never let a peer choose both the block
-  and the slot of it, and check a bid's signature first.
+  and the slot of it, and check the signature of a bid or a block first.
 - **Slashing protection is a file, and it is load-bearing**: `<keys>.protection` by
   default, one line per validator (`index block_slot source_epoch target_epoch`), synced
   before each signature. A validator it has never seen signs nothing for the slot and
