@@ -26,7 +26,8 @@
 //! payloads by one window, columns by a shorter one. Deletion walks the slot index from
 //! where the last one stopped, so its cost follows what expired, not what is held.
 
-use libssz::{SszDecode, SszEncode};
+use libssz::SszEncode;
+use verity_types::beacon::ssz::{self, BeaconSsz};
 use verity_types::beacon::{
     BeaconState, DataColumnSidecar, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
@@ -79,7 +80,7 @@ impl<B: StorageReader> BeaconRepository<B> {
         Self { backend }
     }
 
-    fn get<T: SszDecode>(
+    fn get<T: BeaconSsz>(
         &self,
         table: ColumnFamily,
         key: &[u8],
@@ -87,7 +88,7 @@ impl<B: StorageReader> BeaconRepository<B> {
         self.backend
             .get(table, key)?
             .map(|bytes| {
-                T::from_ssz_bytes(&bytes).map_err(|_| StorageError::Decode {
+                ssz::decode::<T>(&bytes).map_err(|_| StorageError::Decode {
                     table,
                     key: key.to_vec(),
                 })

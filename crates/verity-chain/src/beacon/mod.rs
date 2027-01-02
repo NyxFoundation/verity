@@ -65,7 +65,6 @@ pub mod helpers;
 pub mod pq_registration;
 pub mod validator;
 
-use libssz_merkle::{HashTreeRoot, Sha2Hasher};
 use libssz_types::{ProgressiveList, SszList};
 use verity_types::Slot;
 use verity_types::beacon::{
@@ -202,7 +201,7 @@ pub fn state_transition(
 
     block::process_block(config, bls, state, block)?;
     ensure!(
-        block.state_root == state.hash_tree_root(&Sha2Hasher),
+        block.state_root == helpers::root(state),
         "the block's state root is not the post-state's"
     );
     Ok(())

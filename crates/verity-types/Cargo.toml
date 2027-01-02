@@ -11,13 +11,15 @@ publish = false
 
 # This crate holds container *shapes* and their serialization, nothing else. It is the
 # foundation every other crate depends on, so it deliberately carries no dependency beyond
-# SSZ: no networking, no storage, no cryptography, and no FFI.
+# SSZ: no networking, no storage and no cryptography. `verity-ssz-sys` is SSZ too: the proved
+# assembly for the beacon containers, behind a safe API (`beacon::ssz`).
 [dependencies]
 libssz.workspace = true
 libssz-derive.workspace = true
 libssz-merkle.workspace = true
 libssz-types.workspace = true
 sha2.workspace = true
+verity-ssz-sys.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

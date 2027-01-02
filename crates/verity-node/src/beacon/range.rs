@@ -20,7 +20,6 @@
 
 use std::collections::HashMap;
 
-use libssz::SszDecode;
 use verity_chain::beacon::Invalid;
 use verity_chain::beacon::fork_choice::UNKNOWN_PARENT;
 use verity_chain::beacon::gossip::SEEN;
@@ -29,6 +28,7 @@ use verity_p2p::beacon::{
     EnvelopesByRangeRequest, MAX_REQUEST_BLOCKS, Request, Response,
 };
 use verity_p2p::{ErrorCode, PeerId, RequestError};
+use verity_types::beacon::ssz::{self, BeaconSsz};
 use verity_types::beacon::{
     DataColumnSidecar, ForkDigest, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
@@ -268,7 +268,7 @@ pub async fn fetch_columns(
 }
 
 /// One by-range request, its chunks decoded.
-async fn fetch<T: SszDecode>(
+async fn fetch<T: BeaconSsz>(
     handle: &BeaconHandle,
     peer: PeerId,
     fork_digests: &ForkDigests,
@@ -293,7 +293,7 @@ async fn fetch<T: SszDecode>(
 
 /// A chunk's container. Its context must name a fork of this network; which one it is
 /// the container says itself (`verity_types::beacon`'s layouts).
-fn decode_chunk<T: SszDecode>(
+fn decode_chunk<T: BeaconSsz>(
     chunk: &Chunk,
     fork_digests: &ForkDigests,
     what: &'static str,
@@ -303,7 +303,7 @@ fn decode_chunk<T: SszDecode>(
             fork_digest: chunk.fork_digest,
         });
     }
-    T::from_ssz_bytes(&chunk.payload).map_err(|_| SyncError::Undecodable {
+    ssz::decode::<T>(&chunk.payload).map_err(|_| SyncError::Undecodable {
         what,
         bytes: chunk.payload.len(),
     })

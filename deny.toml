@@ -178,6 +178,8 @@ unknown-git = "deny"
 # Plonky3's in Cargo.lock (see the leanSig comment in Cargo.toml for why it cannot live in either
 # manifest).
 allow-git = [
+    # Ours, unpublished: the beacon containers' SSZ. The revision is in Cargo.toml.
+    "https://github.com/NyxFoundation/ssz-asm",
     "https://github.com/leanEthereum/leanSig",
     "https://github.com/leanEthereum/leanVM",
     "https://github.com/Plonky3/Plonky3.git",

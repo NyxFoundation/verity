@@ -15,6 +15,8 @@ mod beacon_spec;
 use beacon_spec::{hex, root, run, yaml};
 use libssz::{SszDecode, SszEncode};
 use libssz_merkle::HashTreeRoot;
+use verity_ssz_sys::root_of_encoding;
+use verity_types::beacon::ssz::{self, BeaconSsz};
 use verity_types::beacon::{
     AggregateAndProof, AggregationBits, Attestation, AttestationData, Attestations,
     AttesterSlashing, AttesterSlashings, AttestingIndices, BeaconBlock, BeaconBlockBody,
@@ -134,6 +136,76 @@ const HEZE_ONLY: &[&str] = &[
     "ValidatorPQRegistrationRequest",
     "ValidatorPQRegistrationRequests",
 ];
+
+/// The containers ssz-asm has a declaration of, through the functions the client calls
+/// (`verity_types::beacon::ssz`). `container` above stays libssz's: it still reads and writes
+/// every value.
+macro_rules! declared {
+    ($($test:ident: $type:ty = $name:literal,)*) => {
+        $(
+            #[test]
+            fn $test() {
+                declared_container::<$type>($name);
+            }
+        )*
+    };
+}
+
+fn declared_container<T: BeaconSsz>(name: &str) {
+    run("ssz_static", name, |case| {
+        let bytes = beacon_spec::bytes(case, "serialized").expect("serialized");
+        let valid = yaml(case, "meta")
+            .get("valid")
+            .and_then(|valid| valid.as_bool())
+            != Some(false);
+        let decoded = ssz::decode::<T>(&bytes);
+        if !valid {
+            return match decoded {
+                Ok(_) => Err("decoded a value the specification refuses".to_string()),
+                Err(_) => Ok(()),
+            };
+        }
+        let value = decoded.map_err(|error| format!("{error:?}"))?;
+        let schema = value.declaration().ok_or("no declaration")?;
+        let expected = yaml(case, "roots")["root"].as_str().map(str::to_string);
+        // The assembly itself, and what the client calls, which may prefer libssz.
+        let root = root_of_encoding(schema, &bytes).map_err(|error| error.to_string())?;
+        if Some(hex(&root)) != expected || Some(hex(&ssz::hash_tree_root(&value))) != expected {
+            return Err(format!("root {} is not {expected:?}", hex(&root)));
+        }
+        Ok(())
+    });
+}
+
+declared! {
+    should_match_the_spec_through_ssz_asm_for_aggregate_and_proof: AggregateAndProof = "AggregateAndProof",
+    should_match_the_spec_through_ssz_asm_for_attestation_data: AttestationData = "AttestationData",
+    should_match_the_spec_through_ssz_asm_for_beacon_block: BeaconBlock = "BeaconBlock",
+    should_match_the_spec_through_ssz_asm_for_beacon_block_body: BeaconBlockBody = "BeaconBlockBody",
+    should_match_the_spec_through_ssz_asm_for_beacon_block_header: BeaconBlockHeader = "BeaconBlockHeader",
+    should_match_the_spec_through_ssz_asm_for_beacon_state: BeaconState = "BeaconState",
+    should_match_the_spec_through_ssz_asm_for_bls_to_execution_change: BlsToExecutionChange = "BLSToExecutionChange",
+    should_match_the_spec_through_ssz_asm_for_contribution_and_proof: ContributionAndProof = "ContributionAndProof",
+    should_match_the_spec_through_ssz_asm_for_data_column_sidecar: DataColumnSidecar = "DataColumnSidecar",
+    should_match_the_spec_through_ssz_asm_for_execution_payload_bid: ExecutionPayloadBid = "ExecutionPayloadBid",
+    should_match_the_spec_through_ssz_asm_for_execution_payload_envelope: ExecutionPayloadEnvelope = "ExecutionPayloadEnvelope",
+    should_match_the_spec_through_ssz_asm_for_execution_requests: ExecutionRequests = "ExecutionRequests",
+    should_match_the_spec_through_ssz_asm_for_fork_data: ForkData = "ForkData",
+    should_match_the_spec_through_ssz_asm_for_payload_attestation_data: PayloadAttestationData = "PayloadAttestationData",
+    should_match_the_spec_through_ssz_asm_for_payload_attestation_message: PayloadAttestationMessage = "PayloadAttestationMessage",
+    should_match_the_spec_through_ssz_asm_for_proposer_preferences: ProposerPreferences = "ProposerPreferences",
+    should_match_the_spec_through_ssz_asm_for_signed_aggregate_and_proof: SignedAggregateAndProof = "SignedAggregateAndProof",
+    should_match_the_spec_through_ssz_asm_for_signed_beacon_block: SignedBeaconBlock = "SignedBeaconBlock",
+    should_match_the_spec_through_ssz_asm_for_signed_contribution_and_proof: SignedContributionAndProof = "SignedContributionAndProof",
+    should_match_the_spec_through_ssz_asm_for_signed_execution_payload_bid: SignedExecutionPayloadBid = "SignedExecutionPayloadBid",
+    should_match_the_spec_through_ssz_asm_for_signed_execution_payload_envelope: SignedExecutionPayloadEnvelope = "SignedExecutionPayloadEnvelope",
+    should_match_the_spec_through_ssz_asm_for_signed_proposer_preferences: SignedProposerPreferences = "SignedProposerPreferences",
+    should_match_the_spec_through_ssz_asm_for_single_attestation: SingleAttestation = "SingleAttestation",
+    should_match_the_spec_through_ssz_asm_for_sync_aggregator_selection_data: SyncAggregatorSelectionData = "SyncAggregatorSelectionData",
+    should_match_the_spec_through_ssz_asm_for_sync_committee_message: SyncCommitteeMessage = "SyncCommitteeMessage",
+    should_match_the_spec_through_ssz_asm_for_voluntary_exit: VoluntaryExit = "VoluntaryExit",
+    should_match_the_spec_through_ssz_asm_for_withdrawals: Withdrawals = "Withdrawals",
+}
 
 containers! {
     should_match_the_spec_for_builder_pq_registration: BuilderPqRegistration = "BuilderPQRegistration",

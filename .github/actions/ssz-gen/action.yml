@@ -1,0 +1,29 @@
+name: SSZ generator
+description: >-
+  Lean, and a cached place for the generator that verity-ssz-sys's build script runs. The
+  first build of a new ssz-asm revision builds the generator; the cache saves the later ones.
+
+runs:
+  using: composite
+  steps:
+    - name: Install elan
+      shell: bash
+      env:
+        VERSION: v4.5.0
+        SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+      run: |
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 3 -o elan.tar.gz \
+          "https://github.com/leanprover/elan/releases/download/$VERSION/elan-x86_64-unknown-linux-gnu.tar.gz"
+        echo "$SHA256  elan.tar.gz" | sha256sum -c
+        tar -xzf elan.tar.gz
+        ./elan-init -y --no-modify-path --default-toolchain none
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+        echo "VERITY_SSZ_GEN_DIR=$HOME/.cache/verity-ssz-gen" >> "$GITHUB_ENV"
+
+    # The program's name carries the revision it was built from, so a stale entry is never run.
+    - uses: actions/cache@v4
+      with:
+        path: ~/.cache/verity-ssz-gen
+        key: ssz-gen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: ssz-gen-${{ runner.os }}-${{ runner.arch }}-

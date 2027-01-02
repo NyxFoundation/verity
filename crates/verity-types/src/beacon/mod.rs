@@ -38,6 +38,7 @@ pub mod limit;
 pub mod misc;
 pub mod operations;
 pub mod preset;
+pub mod ssz;
 pub mod state;
 
 pub use block::{
