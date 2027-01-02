@@ -88,7 +88,7 @@ pub use config::NetworkSpec;
 
 use chain::{BlocksQuery, Clock, ColumnsQuery, Gossip, SeenEnvelope};
 use discovery::Discovery;
-use duties::Duties;
+use duties::{Duties, Payloads};
 use engine::EngineClient;
 use signer::Signer;
 use wire::{Joined, Wire};
@@ -535,18 +535,28 @@ impl BeaconNode {
 
         let duties = match (signer, engine, config.validator) {
             (Some(signer), Some(engine), Some(validator)) => {
+                let clock = Clock::new(anchor.genesis_time, config.spec.clone());
+                let fork_digests = config.spec.fork_digests(anchor.genesis_validators_root);
+                let payloads = Payloads::open(
+                    clock.clone(),
+                    chain.clone(),
+                    handle.clone(),
+                    fork_digests.clone(),
+                    kzg,
+                    &validator.slashing_protection,
+                );
                 let duties = Duties {
-                    clock: Clock::new(anchor.genesis_time, config.spec.clone()),
+                    clock,
                     chain: chain.clone(),
                     network: handle.clone(),
                     woof,
-                    fork_digests: config.spec.fork_digests(anchor.genesis_validators_root),
+                    fork_digests,
                     engine,
                     signer,
                     fee_recipient: validator.fee_recipient,
                     graffiti: validator.graffiti,
                     syncing,
-                    kzg,
+                    payloads,
                     target_gas_limit: validator.target_gas_limit,
                     announced: None,
                 };

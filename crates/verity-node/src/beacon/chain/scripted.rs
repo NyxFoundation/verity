@@ -129,6 +129,10 @@ impl Scripted {
                     self.early_columns.keep(sidecar.slot, about, (), reply);
                 }
             }
+            Command::Blocks(BlocksQuery::Roots(roots), reply) => {
+                let held = roots.iter().filter_map(|root| self.blocks.get(root));
+                let _ = reply.send(Ok(held.cloned().map(Arc::new).collect()));
+            }
             Command::Envelopes(BlocksQuery::Roots(roots), reply) => {
                 let held = roots.iter().filter_map(|root| self.envelopes.get(root));
                 let _ = reply.send(Ok(held.cloned().map(Arc::new).collect()));

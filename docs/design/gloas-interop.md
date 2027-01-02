@@ -464,6 +464,20 @@ the gossip it validated, and finds its peers by discovery.*
       it reached the followers 38 to 130 ms after it was sent (medians), ahead of them 5 to 18.
     - The cells are computed during the wait, and the wait is a task of its own: the
       attestation of a late proposer is not held up.
+    - **The payload is signed when its block is out**, and not before (2027-01-02). Each
+      signature waits for a record synced to disk, 60 ms on an idle disk and up to a second on a
+      busy one, and the block had waited for both. The record is still there before either
+      signature is. One block can be signed for a slot, the block commits to its payload, and
+      `Signer::sign_payload` signs for the block the record has last, so there is no second
+      payload to sign.
+    - **A payload whose block goes out is owed, and a stop in between does not lose it**
+      (`duties/owed.rs`). It is written beside the slashing-protection record, as
+      `<record>.payload`, before the block is sent, and its signature behind it before the
+      payload is. A node that starts again finds it. While the block is the head it reveals the
+      payload, with the signature that was made if there is one. Once the chain went on it
+      logs `payload never revealed` and lets go of it. A payload that could not be signed or
+      imported is tried again in the same way, twice a slot. The file is renamed into place and
+      not synced: after a power cut the slot is over anyway.
     - **What the wait costs a large payload** (2027-01-02, this branch on a Gloas devnet of the
       `orb-devnet-1` images: Verity, one Lighthouse node, a second one behind it, each sending
       50 Mbit/s at 40 ms, 6 to 12 blobs in most slots, blocks of 1 to 4 KB out at 1.0 to 1.6 s).

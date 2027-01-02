@@ -34,6 +34,9 @@
 //! The record is written and synced to disk *before* the signature it covers leaves this
 //! module's caller; a record that cannot be written means nothing is signed.
 //!
+//! A block's payload is signed after the block went out, and only for the block the record has
+//! last ([`Signer::sign_payload`]). Two payloads for one slot would take two blocks.
+//!
 //! A validator the record has never seen starts at the slot and epoch of first sight:
 //! whatever another signer did with the key earlier in that epoch cannot be contradicted,
 //! because nothing is signed for it. The file is not an EIP-3076 interchange and imports
@@ -305,11 +308,28 @@ impl Signer {
     }
 
     /// `validator`'s signature over `root`, for a message that cannot slash: a PTC vote, a
-    /// sync-committee message, a payload envelope, proposer preferences. `None` when the
+    /// sync-committee message, proposer preferences. `None` when the
     /// key is not held, has no leaf left, or the record could not be written.
     pub fn sign(&mut self, validator: u64, root: &Bytes32) -> Option<Signature> {
         let before = *self.records.get(&validator)?;
         self.commit(validator, before, root)
+    }
+
+    /// `validator`'s signature over `root`, the payload of its block of `slot`: only behind
+    /// the block the record says it signed last. That block commits to its payload, and is the
+    /// only one of its slot, so there is one payload to sign for it. `None` when it is
+    /// another slot's, or for [`Self::sign`]'s reasons.
+    pub fn sign_payload(
+        &mut self,
+        validator: u64,
+        slot: Slot,
+        root: &Bytes32,
+    ) -> Option<Signature> {
+        let record = self.records.get(&validator)?;
+        if record.block_slot != slot.0 {
+            return None;
+        }
+        self.sign(validator, root)
     }
 
     /// `validator`'s RANDAO reveal for a block of `slot`: its BLS signature over `root`, or
@@ -600,6 +620,36 @@ mod tests {
         // A refused block leaves the slot it was for unsigned in the record too.
         assert!(signer.sign_block(5, Slot(101), &ROOT).is_none());
         assert_eq!(signer.records[&5].block_slot, 100);
+    }
+
+    #[test]
+    fn should_sign_a_payload_only_behind_the_block_signed_last() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut first = signer(directory.path(), &[(5, START)]);
+        // Of first sight, and nothing was signed for it here; and of a slot without a block.
+        assert!(first.sign_payload(5, Slot(101), &ROOT).is_none());
+        assert!(first.sign_block(5, Slot(101), &ROOT).is_some());
+        assert!(first.sign_payload(5, Slot(100), &ROOT).is_none());
+        assert!(first.sign_payload(5, Slot(101), &ROOT).is_some());
+        assert!(first.sign_block(5, Slot(103), &ROOT).is_some());
+        assert!(first.sign_payload(5, Slot(101), &ROOT).is_none());
+        assert!(first.sign_payload(6, Slot(103), &ROOT).is_none());
+    }
+
+    #[test]
+    fn should_sign_for_a_slot_again_only_when_the_record_before_it_was_cut_short() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let record = directory.path().join("protection");
+        let read = || std::fs::read_to_string(&record).expect("record");
+        let mut stopped = signer(directory.path(), &[(5, START)]);
+        stopped.persist().expect("written");
+        // Stopped while the next record was being written: nothing was signed by it, and the
+        // one before is whole.
+        std::fs::write(directory.path().join("protection.tmp"), "5 10").expect("written");
+        assert_eq!(read(), "5 100 0 3 0\n");
+        assert!(stopped.sign_block(5, Slot(101), &ROOT).is_some());
+        // Stopped after it: the slot is taken, whether or not the block got out.
+        assert_eq!(read(), "5 101 0 3 0\n");
     }
 
     #[test]
