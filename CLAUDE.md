@@ -151,7 +151,12 @@ extending this. Facts that break interop silently when wrong:
   (`verity_node::beacon::chain::ahead`, `Store::advanced`, `docs/design/gloas-interop.md`
   decision 23). Take a state from `Store::advanced` and do not call `process_slots` again:
   across an epoch it takes 1 s at 45,000 validators. Never let a peer choose both the block
-  and the slot of it, and check the signature of a bid or a block first.
+  and the slot of it, and check the signature of a bid or a block first. The chain task crosses
+  no epoch for a block: it is held while another thread does (`chain/distant.rs`).
+- **A file that must not be forgotten is replaced with `verity_crypto::durable::replace` and
+  `Outlasts::PowerCut`**, which syncs the file, then the directory after the rename. Without
+  the second a power cut can bring the signing record before back, and a leanXMSS leaf would
+  sign twice. Do not write one by hand.
 - **Slashing protection is a file, and it is load-bearing**: `<keys>.protection` by
   default, one line per validator (`index block_slot source_epoch target_epoch`), synced
   before each signature. A validator it has never seen signs nothing for the slot and

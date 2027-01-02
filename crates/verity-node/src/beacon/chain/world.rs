@@ -129,6 +129,38 @@ pub fn genesis(genesis_time: u64, pubkey: BlsPubkey) -> BeaconState {
     }
 }
 
+/// When a chain began that is a second into `slot` now.
+pub fn genesis_time(slot: Slot) -> u64 {
+    Clock::now_ms() / 1000 - slot.0 * SLOT_MS / 1000 - 1
+}
+
+/// The key of every validator of [`silent_chain`].
+pub fn key() -> SecretKey {
+    SecretKey::from_bytes(&[1; 32]).expect("a scalar")
+}
+
+/// A chain task that holds the anchor alone, of 64 validators with one key, in `slot` of the
+/// chain that began at `genesis_time`.
+pub fn silent_chain(genesis_time: u64, slot: Slot) -> (ChainHandle, ChainTask) {
+    const VALIDATORS: usize = 64;
+    let spec = NetworkSpec {
+        slot_duration_ms: SLOT_MS,
+        ..spec()
+    };
+    let mut state = genesis(genesis_time, key().public_key());
+    let validator = state.validators[0].clone();
+    state.validators = ProgressiveList::from(vec![validator; VALIDATORS]);
+    state.balances = ProgressiveList::from(vec![BALANCE; VALIDATORS]);
+    state.inactivity_scores = ProgressiveList::from(vec![0; VALIDATORS]);
+    state.previous_epoch_participation = ProgressiveList::from(vec![0; VALIDATORS]);
+    state.current_epoch_participation = ProgressiveList::from(vec![0; VALIDATORS]);
+    let custody = CUSTODY.to_vec();
+    let store = Store::new(state);
+    let (handle, mut task) = build(store, &spec, genesis_time, None, custody, kzg(), None);
+    task.store.on_tick(slot);
+    (handle, task)
+}
+
 /// The payload a proposal of `context` carries.
 fn payload(context: &ProposalContext, requests: &ExecutionRequests) -> ExecutionPayload {
     let mut payload = ExecutionPayload {
@@ -180,7 +212,7 @@ pub struct World {
 impl World {
     /// The wall clock is `into_s` to `into_s + 1` seconds into [`SLOT`].
     pub fn new(into_s: u64) -> Self {
-        let key = SecretKey::from_bytes(&[1; 32]).expect("a scalar");
+        let key = key();
         let spec = NetworkSpec {
             slot_duration_ms: SLOT_MS,
             ..spec()
@@ -191,7 +223,7 @@ impl World {
         let (handle, mut task) = build(store, &spec, genesis_time, None, custody, kzg(), None);
         task.store.on_tick(SLOT);
 
-        let (block, envelope) = propose(&mut task, &key);
+        let (block, envelope) = propose(&mut task, &key, SLOT);
         let root = helpers::root(&block.message);
         let cells = kzg()
             .compute_cells(&vec![0; BYTES_PER_BLOB])
@@ -253,18 +285,20 @@ impl World {
 }
 
 /// The signed block and envelope of a self-built proposal with one blob, on the head.
-fn propose(
+pub fn propose(
     task: &mut ChainTask,
     key: &SecretKey,
+    slot: Slot,
 ) -> (SignedBeaconBlock, SignedExecutionPayloadEnvelope) {
     let (config, bls) = (&task.config, &BlstVerifier);
-    let context = validator::proposal_context(config, bls, &mut task.store, SLOT, |_| true)
+    let epoch = helpers::epoch_at(slot);
+    let context = validator::proposal_context(config, bls, &mut task.store, slot, |_| true)
         .expect("the anchor advances")
         .expect("the slot is ahead of the head");
     let requests = ExecutionRequests::empty(false);
     let payload = payload(&context, &requests);
     let inputs = BlockInputs {
-        randao_reveal: key.sign(&context.signing.root(DOMAIN_RANDAO, 0, &0u64)),
+        randao_reveal: key.sign(&context.signing.root(DOMAIN_RANDAO, epoch, &epoch)),
         vrf_reveal: None,
         graffiti: [0; 32],
         bid: validator::self_build_bid(
@@ -281,12 +315,16 @@ fn propose(
     let envelope = validator::envelope(&block, payload, requests);
     let envelope = SignedExecutionPayloadEnvelope {
         xmss_signature: None,
-        signature: key.sign(&context.signing.root(DOMAIN_BEACON_BUILDER, 0, &envelope)),
+        signature: key.sign(
+            &context
+                .signing
+                .root(DOMAIN_BEACON_BUILDER, epoch, &envelope),
+        ),
         message: envelope,
     };
     let block = SignedBeaconBlock {
         xmss_signature: None,
-        signature: key.sign(&context.signing.root(DOMAIN_BEACON_PROPOSER, 0, &block)),
+        signature: key.sign(&context.signing.root(DOMAIN_BEACON_PROPOSER, epoch, &block)),
         message: block,
     };
     (block, envelope)

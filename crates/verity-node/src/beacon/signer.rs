@@ -31,8 +31,9 @@
 //! second attestation for a target, never an attestation that surrounds or is surrounded by
 //! an earlier one. That is stricter than the slashing conditions and needs no history.
 //!
-//! The record is written and synced to disk *before* the signature it covers leaves this
-//! module's caller; a record that cannot be written means nothing is signed.
+//! The record is on the disk *before* the signature it covers exists, its name in the
+//! directory included ([`durable::replace`]): a power cut does not bring the one before back.
+//! A record that cannot be written means nothing is signed.
 //!
 //! A block's payload is signed after the block went out, and only for the block the record has
 //! last ([`Signer::sign_payload`]). Two payloads for one slot would take two blocks.
@@ -43,13 +44,13 @@
 //! none — a key that signed elsewhere must have stopped there before it is loaded here.
 
 use std::collections::HashMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use core::ops::RangeInclusive;
 
 use verity_chain::beacon::xmss::message;
 use verity_crypto::bls::SecretKey;
+use verity_crypto::durable::{self, Disk, Outlasts};
 use verity_crypto::{vrf, xmss};
 use verity_types::beacon::xmss::deposit_pubkey;
 use verity_types::beacon::{
@@ -106,6 +107,7 @@ pub struct Signer {
     keys: HashMap<u64, Key>,
     records: HashMap<u64, Record>,
     path: PathBuf,
+    disk: Box<dyn Disk>,
 }
 
 impl Signer {
@@ -125,15 +127,6 @@ impl Signer {
         current_slot: Slot,
         ranges: &KeyRanges,
     ) -> Result<Self, ConfigError> {
-        let malformed = |path: &Path, reason: String| ConfigError::Malformed {
-            path: path.to_path_buf(),
-            reason,
-        };
-        let unreadable = |path: &Path, error: std::io::Error| ConfigError::Unreadable {
-            path: path.to_path_buf(),
-            reason: error.to_string(),
-        };
-
         let text =
             std::fs::read_to_string(keys_path).map_err(|error| unreadable(keys_path, error))?;
         let mut keys = HashMap::new();
@@ -230,44 +223,7 @@ impl Signer {
             }
         }
 
-        let mut records = HashMap::new();
-        match std::fs::read_to_string(protection_path) {
-            Ok(text) => {
-                for line in text.lines() {
-                    let fields: Vec<u64> = line
-                        .split_whitespace()
-                        .map(str::parse)
-                        .collect::<Result<_, _>>()
-                        .map_err(|_| malformed(protection_path, format!("not a record: {line}")))?;
-                    // The leaf is absent from a record written before leaves were kept.
-                    let (index, block_slot, source_epoch, target_epoch, leaf) = match fields[..] {
-                        [index, block_slot, source_epoch, target_epoch] => {
-                            (index, block_slot, source_epoch, target_epoch, 0)
-                        }
-                        [index, block_slot, source_epoch, target_epoch, leaf] => {
-                            (index, block_slot, source_epoch, target_epoch, leaf)
-                        }
-                        _ => {
-                            return Err(malformed(
-                                protection_path,
-                                format!("not a record: {line}"),
-                            ));
-                        }
-                    };
-                    records.insert(
-                        index,
-                        Record {
-                            block_slot,
-                            source_epoch,
-                            target_epoch,
-                            leaf,
-                        },
-                    );
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(unreadable(protection_path, error)),
-        }
+        let mut records = read_records(protection_path)?;
         let floor = Record {
             block_slot: current_slot.0,
             source_epoch: 0,
@@ -286,6 +242,7 @@ impl Signer {
             keys,
             records,
             path: protection_path.to_path_buf(),
+            disk: Box::new(durable::Os),
         };
         signer
             .persist()
@@ -420,7 +377,8 @@ impl Signer {
         }
     }
 
-    /// Replaces the file with the records held: written beside it, synced, renamed over it.
+    /// Replaces the file with the records held. Not even a power cut takes them back when this
+    /// returns, and nothing is signed before it does.
     fn persist(&self) -> std::io::Result<()> {
         let mut lines: Vec<(u64, Record)> = self
             .records
@@ -435,12 +393,63 @@ impl Signer {
                 record.block_slot, record.source_epoch, record.target_epoch, record.leaf
             ));
         }
-        let temporary = self.path.with_extension("tmp");
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, &self.path)
+        let (disk, text) = (self.disk.as_ref(), text.as_bytes());
+        durable::replace(disk, &self.path, text, Outlasts::PowerCut)
     }
+}
+
+fn malformed(path: &Path, reason: String) -> ConfigError {
+    ConfigError::Malformed {
+        path: path.to_path_buf(),
+        reason,
+    }
+}
+
+fn unreadable(path: &Path, error: std::io::Error) -> ConfigError {
+    ConfigError::Unreadable {
+        path: path.to_path_buf(),
+        reason: error.to_string(),
+    }
+}
+
+/// The records in the file at `path`; none when there is no file.
+fn read_records(path: &Path) -> Result<HashMap<u64, Record>, ConfigError> {
+    let mut records = HashMap::new();
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            for line in text.lines() {
+                let fields: Vec<u64> = line
+                    .split_whitespace()
+                    .map(str::parse)
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| malformed(path, format!("not a record: {line}")))?;
+                // The leaf is absent from a record written before leaves were kept.
+                let (index, block_slot, source_epoch, target_epoch, leaf) = match fields[..] {
+                    [index, block_slot, source_epoch, target_epoch] => {
+                        (index, block_slot, source_epoch, target_epoch, 0)
+                    }
+                    [index, block_slot, source_epoch, target_epoch, leaf] => {
+                        (index, block_slot, source_epoch, target_epoch, leaf)
+                    }
+                    _ => {
+                        return Err(malformed(path, format!("not a record: {line}")));
+                    }
+                };
+                records.insert(
+                    index,
+                    Record {
+                        block_slot,
+                        source_epoch,
+                        target_epoch,
+                        leaf,
+                    },
+                );
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(unreadable(path, error)),
+    }
+    Ok(records)
 }
 
 /// "Submit deposit" (EIP-8530): what each seed pair of `keys_path` deposits `amount` Gwei
@@ -537,6 +546,8 @@ fn build(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
 
     fn signer(directory: &Path, records: &[(u64, Record)]) -> Signer {
@@ -545,6 +556,7 @@ mod tests {
             keys: records.iter().map(|(index, _)| (*index, key())).collect(),
             records: records.iter().copied().collect(),
             path: directory.join("protection"),
+            disk: Box::new(durable::Os),
         }
     }
 
@@ -594,6 +606,7 @@ mod tests {
             keys: HashMap::from([(5, Key::Xmss(Box::new((key, tree))))]),
             records: HashMap::from([(5, Record { leaf: 4, ..START })]),
             path: directory.path().join("protection"),
+            disk: Box::new(durable::Os),
         };
 
         // A reveal is the slot's VRF proof and takes no leaf.
@@ -666,5 +679,192 @@ mod tests {
         let mut lost = signer(&directory.path().join("missing"), &[(5, START)]);
         assert!(lost.sign_block(5, Slot(500), &ROOT).is_none());
         assert_eq!(lost.records[&5], START);
+    }
+
+    /// A file system that loses the power after so many steps, or refuses one of them. What
+    /// was not synced is lost then: the bytes of a file, and a name that was given to one.
+    #[derive(Debug, Clone, Default)]
+    struct FaultyDisk(Arc<Mutex<Faulty>>);
+
+    #[derive(Debug, Default)]
+    struct Faulty {
+        steps: usize,
+        /// Nothing is done from this step on.
+        power_goes_at: Option<usize>,
+        /// This step is refused, and the ones behind it are not.
+        refuses: Option<usize>,
+        /// What is in the files, and whether it is on the disk.
+        files: Vec<(Vec<u8>, bool)>,
+        names: HashMap<PathBuf, usize>,
+        names_on_disk: HashMap<PathBuf, usize>,
+    }
+
+    impl FaultyDisk {
+        fn step(&self, work: impl FnOnce(&mut Faulty)) -> std::io::Result<()> {
+            let mut disk = self.0.lock().expect("one thread");
+            disk.steps += 1;
+            let gone = disk.power_goes_at.is_some_and(|step| disk.steps >= step);
+            if gone || disk.refuses == Some(disk.steps) {
+                return Err(std::io::Error::other("injected"));
+            }
+            work(&mut disk);
+            Ok(())
+        }
+
+        /// What a file holds once the power is back. Of bytes that were not synced half are.
+        fn after_the_cut(&self, path: &Path) -> Option<Vec<u8>> {
+            let disk = self.0.lock().expect("one thread");
+            let (bytes, synced) = &disk.files[*disk.names_on_disk.get(path)?];
+            let length = if *synced {
+                bytes.len()
+            } else {
+                bytes.len() / 2
+            };
+            Some(bytes[..length].to_vec())
+        }
+    }
+
+    impl Disk for FaultyDisk {
+        fn write(&self, file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.step(|disk| {
+                disk.files.push((bytes.to_vec(), false));
+                disk.names.insert(file.to_owned(), disk.files.len() - 1);
+            })
+        }
+        fn sync(&self, path: &Path) -> std::io::Result<()> {
+            self.step(|disk| match disk.names.get(path) {
+                Some(file) => disk.files[*file].1 = true,
+                // A directory.
+                None => disk.names_on_disk = disk.names.clone(),
+            })
+        }
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.step(|disk| {
+                let file = disk.names.remove(from).expect("it was written");
+                disk.names.insert(to.to_owned(), file);
+            })
+        }
+    }
+
+    /// The signatures a node has given out, whatever became of it after.
+    #[derive(Default)]
+    struct GivenOut {
+        leaves: Vec<u32>,
+        blocks: Vec<u64>,
+        targets: Vec<u64>,
+    }
+
+    impl GivenOut {
+        /// Signs what the proposer and attester of two slots signs, as far as `signer` does.
+        fn by(&mut self, signer: &mut Signer, key: &xmss::SecretKey) {
+            let mut given = |signature: Option<Signature>, root: &Bytes32| {
+                let signature = signature?.xmss?;
+                // The leaf is not in the signature: it is the one whose signature this is.
+                let leaf = key.leaves().find(|leaf| {
+                    key.sign(&message(root), *leaf).as_ref() == Some(signature.as_bytes())
+                });
+                self.leaves.push(leaf.expect("one of the key's"));
+                Some(())
+            };
+            for slot in [101, 102] {
+                // Another block each time: a node that starts again builds another.
+                let root = [self.blocks.len() as u8 + 1; 32];
+                if given(signer.sign_block(5, Slot(slot), &root), &root).is_some() {
+                    self.blocks.push(slot);
+                }
+                given(signer.sign_payload(5, Slot(slot), &ROOT), &ROOT);
+            }
+            for target in [4, 5] {
+                if given(signer.sign_attestation(5, 3, target, &ROOT), &ROOT).is_some() {
+                    self.targets.push(target);
+                }
+            }
+            given(signer.sign(5, &ROOT), &ROOT);
+        }
+
+        fn assert_nothing_twice(&self, when: &str) {
+            for (what, mut given) in [
+                (
+                    "leaf",
+                    self.leaves.iter().map(|leaf| u64::from(*leaf)).collect(),
+                ),
+                ("block", self.blocks.clone()),
+                ("target", self.targets.clone()),
+            ] {
+                let all: Vec<u64> = core::mem::take(&mut given);
+                let mut once = all.clone();
+                once.sort_unstable();
+                once.dedup();
+                assert_eq!(once.len(), all.len(), "{when}: a {what} twice in {all:?}");
+            }
+        }
+    }
+
+    /// A node with one leanXMSS key that finds `records` at its start, and what it writes to.
+    fn xmss_signer(records: HashMap<u64, Record>, disk: &FaultyDisk) -> (Signer, xmss::SecretKey) {
+        let key = || xmss::SecretKey::pruned([1; 32], 0..=15).expect("a key");
+        let tree = vrf::Key::pruned([2; 32], 0..=7).expect("a tree");
+        let signer = Signer {
+            keys: HashMap::from([(5, Key::Xmss(Box::new((key(), tree))))]),
+            records,
+            path: PathBuf::from("keys/protection"),
+            disk: Box::new(disk.clone()),
+        };
+        // As loading the keys does.
+        signer.persist().ok();
+        (signer, key())
+    }
+
+    /// Steps of writing one record.
+    const RECORD: usize = 4;
+    /// Records written by a run of [`GivenOut::by`] and the start before it.
+    const RECORDS: usize = 8;
+
+    #[test]
+    fn should_sign_nothing_twice_wherever_the_power_goes() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        // Past the first record: before it there is no signature, and no record either.
+        for step in RECORD + 1..=RECORD * RECORDS + 1 {
+            let mut given_out = GivenOut::default();
+            let disk = FaultyDisk::default();
+            disk.0.lock().expect("one thread").power_goes_at = Some(step);
+            let (mut signer, key) = xmss_signer(HashMap::from([(5, START)]), &disk);
+            given_out.by(&mut signer, &key);
+
+            let path = directory.path().join("protection");
+            let kept = disk.after_the_cut(Path::new("keys/protection"));
+            std::fs::write(&path, kept.expect("a record")).expect("written");
+            let records = read_records(&path).expect("a whole record");
+            let before = given_out.leaves.len();
+            let (mut signer, key) = xmss_signer(records, &FaultyDisk::default());
+            given_out.by(&mut signer, &key);
+            given_out.assert_nothing_twice(&format!("the power went at step {step}"));
+            assert!(given_out.leaves.len() > before, "it signs again");
+        }
+    }
+
+    #[test]
+    fn should_sign_nothing_twice_and_nothing_unrecorded_whichever_step_fails() {
+        for step in RECORD + 1..=RECORD * RECORDS {
+            let mut given_out = GivenOut::default();
+            let disk = FaultyDisk::default();
+            disk.0.lock().expect("one thread").refuses = Some(step);
+            let (mut signer, key) = xmss_signer(HashMap::from([(5, START)]), &disk);
+            given_out.by(&mut signer, &key);
+            // Once more, as the next duties would.
+            given_out.by(&mut signer, &key);
+            given_out.assert_nothing_twice(&format!("step {step} failed"));
+            // Every signature given out is behind what the disk has for good.
+            let kept = disk.after_the_cut(Path::new("keys/protection"));
+            let kept = String::from_utf8(kept.expect("a record")).expect("text");
+            let next_leaf: u32 = kept
+                .trim()
+                .rsplit(' ')
+                .next()
+                .expect("a leaf")
+                .parse()
+                .expect("a number");
+            assert!(given_out.leaves.iter().all(|leaf| *leaf < next_leaf));
+        }
     }
 }

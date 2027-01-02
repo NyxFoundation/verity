@@ -1,6 +1,6 @@
 ---
 title: Validator Key Management — XMSS Signing State
-last_updated: 2026-08-30
+last_updated: 2027-01-02
 tags:
   - xmss
   - key-management
@@ -272,7 +272,8 @@ window boundary) mark the two failure modes to design out.
   once-per-slot dedup, independent of which copy signs.
 - **Persist the advanced key.** The `spawn_blocking` worker itself, as the final step of the
   advance job and *before* returning the advanced clone, rewrites the key file atomically
-  (temp file + rename; public key verified against the manifest on load) — so a key the
+  (temp file, `fsync`, rename, `fsync` of the directory: `verity_crypto::durable`; public key
+  verified against the manifest on load) — so a key the
   validator task swaps in is already durable. A failed file write is logged and is
   **non-fatal**: the swap still proceeds, because persisting the advanced key only bounds
   restart cost — it carries no part of the no-reuse guarantee; a stale file costs extra

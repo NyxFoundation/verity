@@ -47,18 +47,24 @@ impl Ahead {
         }
     }
 
-    /// Begins on the state of `head`, the block the chain ends in, at `slot`, unless it is
-    /// here or one is on its way. A node that is still syncing has better to do.
+    /// Begins on the state of `head`, the block the chain ends in, at `slot`. A node that is
+    /// still syncing has better to do.
     pub(super) fn begin(&mut self, config: &ChainConfig, store: &Store, head: Bytes32, slot: Slot) {
-        if self.work.is_some() || self.failed == Some((head, slot)) {
+        let far = |from: &BeaconState| from.slot.0 + ENGINE_HEAD_WITHIN_SLOTS < slot.0;
+        if !store.to_advance(head, slot).is_some_and(far) {
+            self.reach(config, store, head, slot);
+        }
+    }
+
+    /// Begins on the state of `root`'s block at `slot`, unless it is here or one is on its
+    /// way.
+    pub(super) fn reach(&mut self, config: &ChainConfig, store: &Store, root: Bytes32, slot: Slot) {
+        if self.work.is_some() || self.has_failed(root, slot) {
             return;
         }
-        let Some(from) = store.to_advance(head, slot) else {
+        let Some(from) = store.to_advance(root, slot) else {
             return;
         };
-        if from.slot.0 + ENGINE_HEAD_WITHIN_SLOTS < slot.0 {
-            return;
-        }
         let (mut state, config, commands) = (from.clone(), config.clone(), self.commands.clone());
         let (reached, result) = channel();
         let thread = std::thread::Builder::new().spawn(move || {
@@ -70,15 +76,17 @@ impl Ahead {
             }
         });
         match thread {
-            Ok(_) => {
-                self.work = Some(Work {
-                    root: head,
-                    slot,
-                    result,
-                });
+            Ok(_) => self.work = Some(Work { root, slot, result }),
+            Err(error) => {
+                tracing::warn!(slot = slot.0, %error, "no thread to reach a state on");
+                self.failed = Some((root, slot));
             }
-            Err(error) => tracing::warn!(%error, "no thread for the next slot's state"),
         }
+    }
+
+    /// Whether the state of `root`'s block at `slot` was tried last and not reached.
+    pub(super) fn has_failed(&self, root: Bytes32, slot: Slot) -> bool {
+        self.failed == Some((root, slot))
     }
 
     /// Whether the state of `root`'s block at `slot` is on its way.
@@ -88,38 +96,43 @@ impl Ahead {
     }
 
     /// Hands the state to `store` once it is reached, and waits for it when it is the one
-    /// `needed`, by block and slot: whoever needs it would only do the same work again.
-    pub(super) fn hand_in(&mut self, store: &mut Store, needed: Option<(Bytes32, Slot)>) {
-        let wanted = needed.is_some_and(|(root, slot)| self.is_reaching(root, slot));
-        let Some(Work { root, slot, result }) = &self.work else {
-            return;
+    /// `needed`, by block and slot: whoever needs it would only do the same work again. Returns
+    /// whether nothing is on its way any longer that was.
+    pub(super) fn hand_in(&mut self, store: &mut Store, needed: Option<(Bytes32, Slot)>) -> bool {
+        let wait = needed.is_some_and(|(root, slot)| self.is_reaching(root, slot));
+        let Some((root, state)) = self.take(wait) else {
+            return false;
         };
+        if let Some(state) = state {
+            store.keep_advanced(root, state);
+        }
+        true
+    }
+
+    /// What came of the work, once it is through: the block, and the state that follows it
+    /// unless that could not be reached.
+    pub(super) fn take(&mut self, wait: bool) -> Option<(Bytes32, Option<BeaconState>)> {
+        let Work { root, slot, result } = self.work.as_ref()?;
         let (root, slot) = (*root, *slot);
-        let result = if wanted {
+        let result = if wait {
             result.recv().ok()
         } else {
             match result.try_recv() {
                 Ok(result) => Some(result),
-                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Empty) => return None,
                 // The thread ended without one.
                 Err(TryRecvError::Disconnected) => None,
             }
         };
         self.work = None;
-        match result {
-            Some(Ok(state)) => store.keep_advanced(root, state),
-            failed => {
-                let reason = failed.map_or("the thread panicked", |result| {
-                    result.err().map_or("", |invalid| invalid.0)
-                });
-                tracing::warn!(
-                    slot = slot.0,
-                    reason,
-                    "the next slot's state was not reached"
-                );
-                self.failed = Some((root, slot));
-            }
-        }
+        let reason = match result {
+            Some(Ok(state)) => return Some((root, Some(state))),
+            Some(Err(invalid)) => invalid.0,
+            None => "the thread panicked",
+        };
+        tracing::warn!(slot = slot.0, reason, "a state was not reached");
+        self.failed = Some((root, slot));
+        Some((root, None))
     }
 }
 
@@ -152,11 +165,10 @@ pub(super) async fn wake(clock: Clock, commands: WeakSender<Command>) {
 /// way at `current`. `head` is the block the chain ends in.
 ///
 /// A message for a slot still to come is refused without one, and must not make the chain
-/// task wait. A bid may be for the next slot, and does not either: it is held instead
-/// ([`super::bids`]).
+/// task wait. Neither must a bid, or a block: those are held instead ([`super::bids`],
+/// [`super::distant`]).
 pub(super) fn needed(command: &Command, head: Bytes32, current: Slot) -> Option<(Bytes32, Slot)> {
     let (root, slot) = match command {
-        Command::Block(block, ..) => (block.message.parent_root, block.message.slot),
         Command::Proposal(slot, ..) | Command::Votes(slot, ..) => (head, *slot),
         Command::Produce(production, _) => {
             (production.context.parent_root, production.context.slot)
@@ -168,6 +180,25 @@ pub(super) fn needed(command: &Command, head: Bytes32, current: Slot) -> Option<
         _ => return None,
     };
     (slot <= current).then_some((root, slot))
+}
+
+#[cfg(test)]
+impl Ahead {
+    pub(super) const fn is_busy(&self) -> bool {
+        self.work.is_some()
+    }
+
+    /// One that is on the state of `root`'s block at `slot` until it is sent it, and wakes
+    /// nobody then.
+    pub(super) fn stuck(
+        root: Bytes32,
+        slot: Slot,
+    ) -> (std::sync::mpsc::Sender<Result<BeaconState, Invalid>>, Self) {
+        let (reached, result) = channel();
+        let mut ahead = Self::new(tokio::sync::mpsc::channel(1).0.downgrade());
+        ahead.work = Some(Work { root, slot, result });
+        (reached, ahead)
+    }
 }
 
 #[cfg(test)]
@@ -199,18 +230,8 @@ mod tests {
         Ahead::new(mpsc::channel(1).0.downgrade())
     }
 
-    /// One that is on the state of `root`'s block at [`NEXT`] until it is sent it.
     fn busy_with(root: Bytes32) -> (Ahead, Sender<Result<BeaconState, Invalid>>) {
-        let (reached, result) = channel();
-        let work = Work {
-            root,
-            slot: NEXT,
-            result,
-        };
-        let ahead = Ahead {
-            work: Some(work),
-            ..ahead()
-        };
+        let (reached, ahead) = Ahead::stuck(root, NEXT);
         (ahead, reached)
     }
 
@@ -373,11 +394,10 @@ mod tests {
 
     #[test]
     fn should_not_wait_for_a_state_when_a_message_is_ahead_of_its_time() {
-        let proposal = signed_block(4, [1; 32], 0xa2, 0xa1);
         let (reply, _answer) = oneshot::channel();
-        let command = Command::Block(Box::new(proposal), true, reply);
+        let command = Command::Votes(Slot(4), [].into(), reply);
         assert_eq!(needed(&command, [9; 32], Slot(3)), None);
-        assert_eq!(needed(&command, [9; 32], Slot(4)), Some(([1; 32], Slot(4))));
+        assert_eq!(needed(&command, [9; 32], Slot(4)), Some(([9; 32], Slot(4))));
     }
 
     #[tokio::test]
