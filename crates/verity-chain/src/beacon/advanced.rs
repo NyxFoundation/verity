@@ -5,7 +5,7 @@
 //! an epoch at the first slot of one, which takes a second at 45,000 validators. What a
 //! block leaves and how many empty slots follow decide the state, so it is kept by the two.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use verity_types::beacon::BeaconState;
@@ -13,9 +13,14 @@ use verity_types::{Bytes32, Slot};
 
 use super::{Bls, ChainConfig, Invalid, process_slots};
 
-/// The states kept, by block and slot.
+/// How many states are kept: a slot has use for two, its own and the next one's, and a head
+/// that changes for as many again. They are megabytes each, and a node that catches up goes
+/// through a head a block.
+const KEPT: usize = 4;
+
+/// The states kept and the blocks they follow, the one kept last behind the others.
 #[derive(Debug, Default)]
-pub struct Advanced(HashMap<(Bytes32, Slot), Arc<BeaconState>>);
+pub struct Advanced(VecDeque<(Bytes32, Arc<BeaconState>)>);
 
 impl Advanced {
     /// `process_slots` of `block`, the state that `root`'s block leaves, up to `slot` —
@@ -32,7 +37,7 @@ impl Advanced {
         block: &BeaconState,
         slot: Slot,
     ) -> Result<Arc<BeaconState>, Invalid> {
-        if let Some(state) = self.0.get(&(root, slot)) {
+        if let Some(state) = self.get(root, slot) {
             return Ok(Arc::clone(state));
         }
         let mut state = self.nearest(root, block, slot).clone();
@@ -49,25 +54,39 @@ impl Advanced {
     ) -> &'a BeaconState {
         self.0
             .iter()
-            .filter(|((of, at), _)| *of == root && *at <= slot)
-            .max_by_key(|((_, at), _)| *at)
+            .filter(|(of, state)| *of == root && state.slot <= slot)
+            .max_by_key(|(_, state)| state.slot)
             .map_or(block, |(_, state)| state)
     }
 
     /// Whether the state of `root`'s block is kept at `slot`.
     pub fn holds(&self, root: Bytes32, slot: Slot) -> bool {
-        self.0.contains_key(&(root, slot))
+        self.get(root, slot).is_some()
     }
 
-    /// Keeps `state`, which follows `root`'s block.
+    fn get(&self, root: Bytes32, slot: Slot) -> Option<&Arc<BeaconState>> {
+        self.0
+            .iter()
+            .find(|(of, state)| (*of, state.slot) == (root, slot))
+            .map(|(_, state)| state)
+    }
+
+    /// Keeps `state`, which follows `root`'s block, and lets go of the one kept longest when
+    /// there are too many.
     pub fn keep(&mut self, root: Bytes32, state: Arc<BeaconState>) {
-        self.0.insert((root, state.slot), state);
+        if self.holds(root, state.slot) {
+            return;
+        }
+        self.0.push_back((root, state));
+        if self.0.len() > KEPT {
+            self.0.pop_front();
+        }
     }
 
     /// Lets go of the states from before the slot ahead of `current`: that one is what
     /// `current`'s is reached from when it stays empty.
     pub fn prune(&mut self, current: Slot) {
-        self.0.retain(|(_, slot), _| slot.0 + 1 >= current.0);
+        self.0.retain(|(_, state)| state.slot.0 + 1 >= current.0);
     }
 }
 
@@ -265,6 +284,44 @@ mod tests {
         store.on_tick(Slot(slot.0 + 2));
         let from = store.to_advance(head, Slot(slot.0 + 2));
         assert_eq!(from.expect("to be reached").slot, Slot(HEAD_SLOT));
+    }
+
+    #[test]
+    fn should_keep_no_more_states_when_the_head_goes_on_changing() {
+        let (mut store, head) = store();
+        let config = ChainConfig::default();
+        let slot = Slot(HEAD_SLOT + 1);
+        for root in 2..40 {
+            add_with(&mut store, root, HEAD_SLOT, head, |_| {});
+            let state = store.to_advance([root; 32], slot).expect("to be reached");
+            let mut state = state.clone();
+            process_slots(&config, &Crossings::default(), &mut state, slot).expect("empty slots");
+            store.keep_advanced([root; 32], state);
+        }
+        let kept = (2..40).filter(|root| store.to_advance([*root; 32], slot).is_none());
+        // The last ones, which the head is among.
+        assert_eq!(kept.collect::<Vec<_>>(), [36, 37, 38, 39]);
+    }
+
+    /// The next slot's state is kept already when the block of this one comes.
+    #[test]
+    fn should_take_a_late_block_when_a_later_state_is_kept() {
+        let (mut store, head) = store();
+        let config = ChainConfig::default();
+        let crossings = Crossings::default();
+        store.on_tick(Slot(FIRST));
+        store
+            .advanced(&config, &crossings, head, Slot(FIRST + 1))
+            .expect("empty slots");
+
+        let late = proposed(FIRST);
+        let root = store.on_block(&config, &crossings, &late, 0);
+        let root = root.expect("the store takes it");
+        // And the slot after builds on it, not on the state kept before.
+        store.on_tick(Slot(FIRST + 1));
+        let next = store.advanced(&config, &crossings, root, Slot(FIRST + 1));
+        let next = helpers::root(&*next.expect("empty slots"));
+        assert_eq!(next, straight(&store, root, FIRST + 1));
     }
 
     #[test]

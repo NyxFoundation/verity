@@ -6,9 +6,9 @@
 //! reached before, on a thread of its own. When the head is another by then, the slot
 //! begins as it would have.
 
-use std::thread::JoinHandle;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::WeakSender;
 use verity_chain::beacon::gossip::preferences_read_from;
 use verity_chain::beacon::{ChainConfig, Invalid, Store, process_slots};
 use verity_types::beacon::BeaconState;
@@ -20,22 +20,37 @@ use super::{BlstVerifier, Clock, Command, ENGINE_HEAD_WITHIN_SLOTS, Gossip};
 /// and a payload that comes later does not change it.
 const AHEAD_BPS: u64 = 5000;
 
-/// A state being reached: the block it follows, the slot it is for, and the work.
+/// A state being reached: the block it follows, the slot it is for, and where it comes from.
 struct Work {
     root: Bytes32,
     slot: Slot,
-    thread: JoinHandle<Result<BeaconState, Invalid>>,
+    result: Receiver<Result<BeaconState, Invalid>>,
 }
 
-/// The state being reached, if one is.
-#[derive(Default)]
-pub(super) struct Ahead(Option<Work>);
+/// The state being reached, if one is: one at a time, however often the head changes. What
+/// has begun cannot be stopped, and is as long as an epoch transition. The state of a newer
+/// head waits behind it.
+pub(super) struct Ahead {
+    work: Option<Work>,
+    /// What could not be reached, and is not tried again.
+    failed: Option<(Bytes32, Slot)>,
+    /// Wakes the chain task when a state is reached.
+    commands: WeakSender<Command>,
+}
 
 impl Ahead {
+    pub(super) const fn new(commands: WeakSender<Command>) -> Self {
+        Self {
+            work: None,
+            failed: None,
+            commands,
+        }
+    }
+
     /// Begins on the state of `head`, the block the chain ends in, at `slot`, unless it is
-    /// here or on its way. A node that is still syncing has better to do.
+    /// here or one is on its way. A node that is still syncing has better to do.
     pub(super) fn begin(&mut self, config: &ChainConfig, store: &Store, head: Bytes32, slot: Slot) {
-        if self.is_reaching(head, slot) {
+        if self.work.is_some() || self.failed == Some((head, slot)) {
             return;
         }
         let Some(from) = store.to_advance(head, slot) else {
@@ -44,20 +59,31 @@ impl Ahead {
         if from.slot.0 + ENGINE_HEAD_WITHIN_SLOTS < slot.0 {
             return;
         }
-        let (mut state, config) = (from.clone(), config.clone());
-        let thread = std::thread::spawn(move || {
-            process_slots(&config, &BlstVerifier, &mut state, slot)?;
-            Ok(state)
+        let (mut state, config, commands) = (from.clone(), config.clone(), self.commands.clone());
+        let (reached, result) = channel();
+        let thread = std::thread::Builder::new().spawn(move || {
+            let result = process_slots(&config, &BlstVerifier, &mut state, slot);
+            let _ = reached.send(result.map(|()| state));
+            // A queue that is full wakes the task by itself.
+            if let Some(commands) = commands.upgrade() {
+                let _ = commands.try_send(Command::Ahead);
+            }
         });
-        self.0 = Some(Work {
-            root: head,
-            slot,
-            thread,
-        });
+        match thread {
+            Ok(_) => {
+                self.work = Some(Work {
+                    root: head,
+                    slot,
+                    result,
+                });
+            }
+            Err(error) => tracing::warn!(%error, "no thread for the next slot's state"),
+        }
     }
 
-    fn is_reaching(&self, root: Bytes32, slot: Slot) -> bool {
-        let work = self.0.as_ref();
+    /// Whether the state of `root`'s block at `slot` is on its way.
+    pub(super) fn is_reaching(&self, root: Bytes32, slot: Slot) -> bool {
+        let work = self.work.as_ref();
         work.is_some_and(|work| (work.root, work.slot) == (root, slot))
     }
 
@@ -65,11 +91,34 @@ impl Ahead {
     /// `needed`, by block and slot: whoever needs it would only do the same work again.
     pub(super) fn hand_in(&mut self, store: &mut Store, needed: Option<(Bytes32, Slot)>) {
         let wanted = needed.is_some_and(|(root, slot)| self.is_reaching(root, slot));
-        let ready = self.0.take_if(|work| wanted || work.thread.is_finished());
-        if let Some(Work { root, thread, .. }) = ready
-            && let Ok(Ok(state)) = thread.join()
-        {
-            store.keep_advanced(root, state);
+        let Some(Work { root, slot, result }) = &self.work else {
+            return;
+        };
+        let (root, slot) = (*root, *slot);
+        let result = if wanted {
+            result.recv().ok()
+        } else {
+            match result.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => return,
+                // The thread ended without one.
+                Err(TryRecvError::Disconnected) => None,
+            }
+        };
+        self.work = None;
+        match result {
+            Some(Ok(state)) => store.keep_advanced(root, state),
+            failed => {
+                let reason = failed.map_or("the thread panicked", |result| {
+                    result.err().map_or("", |invalid| invalid.0)
+                });
+                tracing::warn!(
+                    slot = slot.0,
+                    reason,
+                    "the next slot's state was not reached"
+                );
+                self.failed = Some((root, slot));
+            }
         }
     }
 }
@@ -85,7 +134,7 @@ pub(super) fn due(clock: &Clock) -> Option<Slot> {
 
 /// Wakes the chain task in every slot when the next one's state is due, until the task's
 /// handles are gone.
-pub(super) async fn wake(clock: Clock, commands: mpsc::WeakSender<Command>) {
+pub(super) async fn wake(clock: Clock, commands: WeakSender<Command>) {
     let (mut slot, _) = clock.position();
     loop {
         tokio::time::sleep(clock.until(slot, AHEAD_BPS)).await;
@@ -103,14 +152,9 @@ pub(super) async fn wake(clock: Clock, commands: mpsc::WeakSender<Command>) {
 /// way at `current`. `head` is the block the chain ends in.
 ///
 /// A message for a slot still to come is refused without one, and must not make the chain
-/// task wait. A bid alone is taken for the next slot, and waits for that slot's state at most
-/// once.
+/// task wait. A bid may be for the next slot, and does not either: it is held instead
+/// ([`super::bids`]).
 pub(super) fn needed(command: &Command, head: Bytes32, current: Slot) -> Option<(Bytes32, Slot)> {
-    if let Command::Gossip(message, _) = command
-        && let Gossip::Bid(signed) = &**message
-    {
-        return Some((signed.message.parent_block_root, signed.message.slot));
-    }
     let (root, slot) = match command {
         Command::Block(block, ..) => (block.message.parent_root, block.message.slot),
         Command::Proposal(slot, ..) | Command::Votes(slot, ..) => (head, *slot),
@@ -130,10 +174,13 @@ pub(super) fn needed(command: &Command, head: Bytes32, current: Slot) -> Option<
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use tokio::sync::oneshot;
+    use std::sync::mpsc::Sender;
+
+    use tokio::sync::{mpsc, oneshot};
+    use verity_types::beacon::SignedExecutionPayloadBid;
 
     use super::super::scripted::block as signed_block;
-    use super::super::world::genesis;
+    use super::super::world::{SLOT, World, genesis};
     use super::*;
     use crate::beacon::config::NetworkSpec;
     use crate::beacon::peer_tests::spec;
@@ -147,25 +194,45 @@ mod tests {
         (store, head)
     }
 
+    /// Nobody to wake.
+    fn ahead() -> Ahead {
+        Ahead::new(mpsc::channel(1).0.downgrade())
+    }
+
+    /// One that is on the state of `root`'s block at [`NEXT`] until it is sent it.
+    fn busy_with(root: Bytes32) -> (Ahead, Sender<Result<BeaconState, Invalid>>) {
+        let (reached, result) = channel();
+        let work = Work {
+            root,
+            slot: NEXT,
+            result,
+        };
+        let ahead = Ahead {
+            work: Some(work),
+            ..ahead()
+        };
+        (ahead, reached)
+    }
+
     #[test]
     fn should_hand_in_the_state_of_the_next_slot_when_it_is_needed() {
         let (mut store, head) = store();
         let config = ChainConfig::default();
-        let mut ahead = Ahead::default();
+        let mut ahead = ahead();
         ahead.begin(&config, &store, head, NEXT);
         ahead.hand_in(&mut store, Some((head, NEXT)));
         assert!(store.to_advance(head, NEXT).is_none());
         // Once is enough.
         ahead.begin(&config, &store, head, NEXT);
-        assert!(ahead.0.is_none());
+        assert!(ahead.work.is_none());
     }
 
     #[test]
     fn should_hand_in_a_state_nobody_asked_for_once_it_is_reached() {
         let (mut store, head) = store();
-        let mut ahead = Ahead::default();
+        let mut ahead = ahead();
         ahead.begin(&ChainConfig::default(), &store, head, NEXT);
-        while ahead.0.is_some() {
+        while ahead.work.is_some() {
             std::thread::sleep(Duration::from_millis(5));
             ahead.hand_in(&mut store, None);
         }
@@ -173,14 +240,135 @@ mod tests {
     }
 
     #[test]
+    fn should_reach_one_state_at_a_time_when_the_head_goes_on_changing() {
+        let (mut store, head) = store();
+        let older = [7; 32];
+        let (mut ahead, reached) = busy_with(older);
+        for _ in 0..20 {
+            ahead.begin(&ChainConfig::default(), &store, head, NEXT);
+            ahead.hand_in(&mut store, None);
+            assert!(ahead.is_reaching(older, NEXT));
+        }
+        // And what was not begun meanwhile is, as soon as that one is through.
+        reached.send(Ok(genesis(0, [0; 48]))).expect("awaited");
+        ahead.hand_in(&mut store, None);
+        ahead.begin(&ChainConfig::default(), &store, head, NEXT);
+        assert!(ahead.is_reaching(head, NEXT));
+    }
+
+    #[test]
+    fn should_not_wait_for_another_state_than_the_one_needed() {
+        let (mut store, head) = store();
+        let (mut ahead, _reached) = busy_with([7; 32]);
+        ahead.hand_in(&mut store, Some((head, NEXT)));
+        assert!(ahead.is_reaching([7; 32], NEXT));
+    }
+
+    #[test]
+    fn should_not_try_again_what_could_not_be_reached() {
+        let (mut store, head) = store();
+        let refused = Err(Invalid("a reason"));
+        for result in [Some(refused), None] {
+            let (mut ahead, reached) = busy_with(head);
+            if let Some(result) = result {
+                reached.send(result).expect("awaited");
+            }
+            // Or the thread panicked.
+            drop(reached);
+            ahead.hand_in(&mut store, Some((head, NEXT)));
+            assert!(ahead.work.is_none());
+            ahead.begin(&ChainConfig::default(), &store, head, NEXT);
+            assert!(ahead.work.is_none());
+            // Another state is not held to that.
+            ahead.begin(&ChainConfig::default(), &store, head, Slot(NEXT.0 + 1));
+            assert!(ahead.work.is_some());
+        }
+    }
+
+    #[test]
     fn should_reach_no_state_far_from_the_head() {
         let (store, head) = store();
-        let mut ahead = Ahead::default();
+        let mut ahead = ahead();
         let far = Slot(ENGINE_HEAD_WITHIN_SLOTS + 1);
         ahead.begin(&ChainConfig::default(), &store, head, far);
-        assert!(ahead.0.is_none());
+        assert!(ahead.work.is_none());
         ahead.begin(&ChainConfig::default(), &store, [9; 32], NEXT);
-        assert!(ahead.0.is_none());
+        assert!(ahead.work.is_none());
+    }
+
+    /// The chain task, woken in the second half of a slot, and again once the state is here.
+    #[test]
+    fn should_have_the_next_slots_state_before_the_slot_begins() {
+        let mut world = World::new(7);
+        let head = world.task.store.head().root;
+        let next = Slot(SLOT.0 + 1);
+        assert!(world.task.store.to_advance(head, next).is_some());
+        world.task.step(Command::Ahead);
+        assert!(world.task.ahead.is_reaching(head, next));
+        let woken = (0..1_000).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(5));
+            world.task.queue.try_recv().ok()
+        });
+        let woken = woken.expect("it is woken when the state is reached");
+        assert!(matches!(woken, Command::Ahead));
+        world.task.step(woken);
+        assert!(world.task.store.to_advance(head, next).is_none());
+    }
+
+    #[test]
+    fn should_not_begin_on_the_next_slots_state_early_in_a_slot() {
+        let mut world = World::new(1);
+        world.task.step(Command::Ahead);
+        assert!(world.task.ahead.work.is_none());
+    }
+
+    fn unsigned_bid(parent: Bytes32, slot: Slot) -> SignedExecutionPayloadBid {
+        let mut bid = signed_block(slot.0, parent, 0xa2, 0xa1)
+            .message
+            .body
+            .signed_execution_payload_bid;
+        bid.message.slot = slot;
+        bid
+    }
+
+    #[test]
+    fn should_refuse_an_unsigned_bid_at_once_while_its_state_is_on_its_way() {
+        let mut world = World::new(10);
+        let head = world.task.store.head().root;
+        let next = Slot(SLOT.0 + 1);
+        let (reached, result) = channel();
+        world.task.ahead.work = Some(Work {
+            root: head,
+            slot: next,
+            result,
+        });
+        let (reply, mut verdict) = oneshot::channel();
+        let message = Box::new(Gossip::Bid(unsigned_bid(head, next)));
+        world.task.step(Command::Gossip(message, reply));
+        assert!(matches!(verdict.try_recv(), Ok(Err(_))));
+        drop(reached);
+    }
+
+    #[test]
+    fn should_hold_a_bid_until_its_state_is_here_and_the_chain_task_with_nothing() {
+        let mut world = World::new(10);
+        let head = world.task.store.head().root;
+        let next = Slot(SLOT.0 + 1);
+        let (reached, result) = channel();
+        world.task.ahead.work = Some(Work {
+            root: head,
+            slot: next,
+            result,
+        });
+        let (reply, mut verdict) = oneshot::channel();
+        world.task.bids.hold(unsigned_bid(head, next), reply);
+        // The task goes on with its other work.
+        world.import_block();
+        world.task.step(Command::Ahead);
+        assert!(verdict.try_recv().is_err(), "it is not judged yet");
+        reached.send(Ok(genesis(0, [0; 48]))).expect("awaited");
+        world.task.step(Command::Ahead);
+        assert!(matches!(verdict.try_recv(), Ok(Err(_))), "it is judged now");
     }
 
     #[test]

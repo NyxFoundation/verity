@@ -76,6 +76,7 @@ use early::Early;
 use payloads::HeldPayload;
 
 mod ahead;
+mod bids;
 mod columns;
 mod early;
 mod payloads;
@@ -869,7 +870,8 @@ fn build(
         engine,
         told: None,
         config: spec.chain.clone(),
-        ahead: ahead::Ahead::default(),
+        ahead: ahead::Ahead::new(commands.downgrade()),
+        bids: bids::Bids::default(),
         clock,
         queue,
         publish,
@@ -1018,6 +1020,8 @@ struct ChainTask {
     config: ChainConfig,
     /// The head's state at the next slot, on its way.
     ahead: ahead::Ahead,
+    /// The bids that wait for it.
+    bids: bids::Bids,
     clock: Clock,
     queue: mpsc::Receiver<Command>,
     publish: watch::Sender<ChainView>,
@@ -1048,30 +1052,35 @@ struct ChainTask {
 impl ChainTask {
     fn run(mut self) {
         while let Some(command) = self.queue.blocking_recv() {
-            let slot = self.clock.slot();
-            if slot > self.store.current_slot() {
-                self.store.on_tick(slot);
-                self.pool.prune(slot);
-                self.seen.prune(slot);
-                self.prune_payloads(slot);
-                // The votes queued for the new slot now count.
-                self.stale = Some(After::Publish);
-            }
-            let after = After::of(&command);
-            let head = self.publish.borrow().head.root;
-            let needed = ahead::needed(&command, head, self.store.current_slot());
-            self.ahead.hand_in(&mut self.store, needed);
-            self.handle(command);
-            self.stale = self.stale.max(after);
-            // A vote may move the head; the view catches up when the burst it came in is
-            // through. Everything else that moves it is published at once.
-            if self.stale == Some(After::Publish)
-                || (self.stale == Some(After::Vote) && self.queue.is_empty())
-            {
-                self.refresh();
-                self.stale = None;
-                self.begin_ahead();
-            }
+            self.step(command);
+        }
+    }
+
+    fn step(&mut self, command: Command) {
+        let slot = self.clock.slot();
+        if slot > self.store.current_slot() {
+            self.store.on_tick(slot);
+            self.pool.prune(slot);
+            self.seen.prune(slot);
+            self.prune_payloads(slot);
+            // The votes queued for the new slot now count.
+            self.stale = Some(After::Publish);
+        }
+        let after = After::of(&command);
+        let head = self.publish.borrow().head.root;
+        let needed = ahead::needed(&command, head, self.store.current_slot());
+        self.ahead.hand_in(&mut self.store, needed);
+        self.handle(command);
+        self.release_bids();
+        self.stale = self.stale.max(after);
+        // A vote may move the head; the view catches up when the burst it came in is
+        // through. Everything else that moves it is published at once.
+        if self.stale == Some(After::Publish)
+            || (self.stale == Some(After::Vote) && self.queue.is_empty())
+        {
+            self.refresh();
+            self.stale = None;
+            self.begin_ahead();
         }
     }
 
@@ -1150,9 +1159,10 @@ impl ChainTask {
                 }
                 let _ = reply.send(result);
             }
-            Command::Gossip(message, reply) => {
-                let _ = reply.send(self.on_gossip(*message));
-            }
+            Command::Gossip(message, reply) => match *message {
+                Gossip::Bid(signed) => self.on_bid(signed, reply),
+                message => drop(reply.send(self.on_gossip(message))),
+            },
             Command::Aggregate(data, committee, reply) => {
                 let _ = reply.send(Ok(self.pool.aggregate(&data, committee).cloned()));
             }
@@ -1341,19 +1351,7 @@ impl ChainTask {
                 &mut self.seen,
                 &signed,
             ),
-            Gossip::Bid(signed) => {
-                let previous = Slot(signed.message.slot.0.saturating_sub(1));
-                let after_ptc_deadline = self.clock.elapsed_in(previous)
-                    >= self.config.slot_duration_ms * PAYLOAD_ATTESTATION_DUE_BPS / 10_000;
-                gossip::on_bid(
-                    &self.config,
-                    bls,
-                    &mut self.store,
-                    &mut self.seen,
-                    &signed,
-                    after_ptc_deadline,
-                )
-            }
+            Gossip::Bid(signed) => self.judge_bid(&signed),
             Gossip::Column(sidecar) => {
                 let root = sidecar.beacon_block_root;
                 self.keep_column(sidecar, None)?;

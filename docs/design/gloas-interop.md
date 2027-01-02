@@ -522,8 +522,10 @@ the gossip it validated, and finds its peers by discovery.*
       The next slot's is reached from it when its own stays empty.
     - **The chain task begins on the next slot's state half way through this one**, on a thread
       of its own (`chain/ahead.rs`). The slot's block is mostly here by then, and its payload
-      does not change the state. Another head begins another, and a slot whose head changed at
-      the last moment begins as it did before.
+      does not change the state. A slot whose head changed at the last moment begins as it did
+      before. One state is on its way at a time: what has begun cannot be stopped, and a newer
+      head's waits behind it. Four are kept at most, so a node that catches up, and goes
+      through a head a block, holds no more.
     - An import reads what is kept and keeps nothing, since a peer may send a block for any
       slot, on any block held.
     - **A block's proposer and signature are checked before its state is reached** (#144), with
@@ -535,7 +537,10 @@ the gossip it validated, and finds its peers by discovery.*
       last, and the outcome is the same: a message passes when every check does, and empty
       slots change neither the registry of builders nor the fork. Across the upgrade to a fork
       they do, and there the signature is checked after. So nobody but a builder can have a
-      state reached, and for two slots on the head at most.
+      state reached, save across such an upgrade, and for two slots on the head at most.
+    - **A bid does not make the chain task wait.** While its state is on its way a signed bid is
+      held, one of 64 at most, and judged when the state is here (`chain/bids.rs`). Any other is
+      refused at once.
 
     Building and importing the first block of an epoch, in a release build, with all of the
     validators active, after one empty slot, without the engine and the proof:
