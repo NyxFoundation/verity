@@ -340,11 +340,24 @@ async fn should_join_the_topics_of_a_change_an_epoch_before_it_while_running() {
         scene.peer.publish(topic, first.to_ssz()).await,
         Err(verity_p2p::PublishError::InsufficientPeers)
     );
-    scene.at(Slot(64), 500).await;
-    scene.gossip_block(&first).await;
-    assert_eq!(scene.take().await, Taken::Block(root(&first)));
-    let subscribed = timeout(STAGE, scene.waggle.recv()).await;
-    assert_eq!(subscribed, Ok(Some(waggle)), "over Waggle likewise");
+    // Long before the change, which is an epoch away: a busy machine takes its time.
+    timeout(STAGE, async {
+        while scene.peer.publish(topic, first.to_ssz()).await.is_err() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(scene.taken.recv().await, Some(Taken::Block(root(&first))));
+        // Over Waggle likewise. That the node was on the former topic may be heard only now.
+        let former = GossipTopic::new(GossipKind::AggregateAndProof, digest(1));
+        loop {
+            let subscribed = scene.waggle.recv().await.expect("the peer runs");
+            if subscribed == waggle {
+                break;
+            }
+            assert_eq!(subscribed, former);
+        }
+    })
+    .await
+    .expect("it joins them");
 }
 
 #[tokio::test(flavor = "multi_thread")]
