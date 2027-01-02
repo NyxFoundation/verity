@@ -381,6 +381,7 @@ pub fn on_single_attestation(
     ensure!(
         subnet
             == attestation_subnet(
+                config,
                 state,
                 committees.per_slot,
                 data.slot,

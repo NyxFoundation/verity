@@ -210,27 +210,27 @@ pub(super) fn sync_committee_at(state: &BeaconState, slot: Slot) -> &SyncCommitt
     }
 }
 
-/// `ATTESTATION_SUBNET_COUNT_PQ`.
-pub const ATTESTATION_SUBNET_COUNT_PQ: u64 = 16;
-
 /// `EPOCHS_PER_SUBNET_SUBSCRIPTION`: how long a node stays on its long-lived subnets.
 const EPOCHS_PER_SUBNET_SUBSCRIPTION: u64 = 256;
 
 /// `compute_subscribed_subnets`: the attestation subnets a node with the record
 /// identifier `node_id` (256 bits, big-endian) stays on at `epoch` — `SUBNETS_PER_NODE`
-/// of 64, and from PQ on `SUBNETS_PER_NODE_PQ` of 16 (EIP-8530). They move every
-/// `EPOCHS_PER_SUBNET_SUBSCRIPTION` epochs, at an offset the identifier gives.
+/// of 64, and from PQ on `SUBNETS_PER_NODE_PQ` of `ATTESTATION_SUBNET_COUNT_PQ` (EIP-8530).
+/// They move every `EPOCHS_PER_SUBNET_SUBSCRIPTION` epochs, at an offset the identifier
+/// gives.
 #[must_use]
-pub fn subscribed_subnets(node_id: &Bytes32, epoch: Epoch, pq: bool) -> Vec<u8> {
-    let (subnets, per_node) = if pq {
-        (ATTESTATION_SUBNET_COUNT_PQ, 1)
-    } else {
-        (ATTESTATION_SUBNET_COUNT, 2)
-    };
-    // `compute_attestation_subnet_prefix_bits`: `ATTESTATION_SUBNET_EXTRA_BITS` is zero
-    // and the count a power of two, six bits or four — the top of the first byte.
-    let prefix_bits = subnets.trailing_zeros();
-    let prefix = usize::from(node_id[0] >> (8 - prefix_bits));
+pub fn subscribed_subnets(
+    config: &ChainConfig,
+    node_id: &Bytes32,
+    epoch: Epoch,
+    pq: bool,
+) -> Vec<u8> {
+    let subnets = config.attestation_subnets(pq);
+    let per_node = if pq { config.subnets_per_node_pq } else { 2 };
+    // `compute_attestation_subnet_prefix_bits`: `ceillog2` of the count, as
+    // `ATTESTATION_SUBNET_EXTRA_BITS` is zero. Six at most, the top of the first byte.
+    let prefix_bits = subnets.next_power_of_two().trailing_zeros();
+    let prefix = usize::from(node_id[0]) >> (8 - prefix_bits);
     // `node_id % EPOCHS_PER_SUBNET_SUBSCRIPTION`: the last byte.
     let offset = u64::from(node_id[31]);
     let period = epoch.saturating_add(offset) / EPOCHS_PER_SUBNET_SUBSCRIPTION;
@@ -245,17 +245,14 @@ pub fn subscribed_subnets(node_id: &Bytes32, epoch: Epoch, pq: bool) -> Vec<u8> 
 /// modulus.
 #[must_use]
 pub const fn attestation_subnet(
+    config: &ChainConfig,
     state: &BeaconState,
     committees_per_slot: u64,
     slot: Slot,
     committee_index: u64,
 ) -> u8 {
     // [Modified in PQ:EIP8530]
-    let subnets = if state.is_pq() {
-        ATTESTATION_SUBNET_COUNT_PQ
-    } else {
-        ATTESTATION_SUBNET_COUNT
-    };
+    let subnets = config.attestation_subnets(state.is_pq());
     ((committees_per_slot * (slot.0 % SLOTS_PER_EPOCH) + committee_index) % subnets) as u8
 }
 
@@ -317,7 +314,13 @@ pub fn slot_votes(
                     committee_index,
                     position,
                     committee_len: committee.len(),
-                    subnet: attestation_subnet(state, committees.per_slot, slot, committee_index),
+                    subnet: attestation_subnet(
+                        config,
+                        state,
+                        committees.per_slot,
+                        slot,
+                        committee_index,
+                    ),
                     aggregator: aggregator_position(state, slot, committee_index, *member),
                 });
             }
@@ -1773,28 +1776,65 @@ pub(crate) mod tests {
         // The last byte is the node's offset into the 256-epoch period.
         node_id[31] = 6;
 
-        let before = subscribed_subnets(&node_id, 0, false);
+        let mut config = ChainConfig::default();
+        let before = subscribed_subnets(&config, &node_id, 0, false);
         assert_eq!(before.len(), 2);
         assert!(before.iter().all(|subnet| *subnet < 64));
         assert_eq!(before[1], (before[0] + 1) % 64);
         // Epoch 249 is the last of the node's first period: 249 + 6 < 256.
-        assert_eq!(subscribed_subnets(&node_id, 249, false), before);
+        assert_eq!(subscribed_subnets(&config, &node_id, 249, false), before);
 
         // PQ: one subnet of sixteen, from four bits of the identifier.
-        let pq = subscribed_subnets(&node_id, 0, true);
+        let pq = subscribed_subnets(&config, &node_id, 0, true);
         assert_eq!(pq.len(), 1);
         assert!(pq[0] < 16);
-        assert_eq!(subscribed_subnets(&node_id, 249, true), pq);
+        assert_eq!(subscribed_subnets(&config, &node_id, 249, true), pq);
 
         // The permutation of a period is one: two prefixes never share a subnet in it.
         let subnets: std::collections::HashSet<u8> = (0..16u8)
             .map(|prefix| {
                 let mut id = node_id;
                 id[0] = prefix << 4;
-                subscribed_subnets(&id, 250, true)[0]
+                subscribed_subnets(&config, &id, 250, true)[0]
             })
             .collect();
         assert_eq!(subnets.len(), 16);
+
+        // As many as the network has; `ceillog2` bits of the identifier choose.
+        config.attestation_subnet_count_pq = 1;
+        assert_eq!(subscribed_subnets(&config, &node_id, 0, true), [0]);
+        config.attestation_subnet_count_pq = 5;
+        let chosen: std::collections::HashSet<u8> = (0..=255u8)
+            .map(|first| {
+                let mut id = node_id;
+                id[0] = first;
+                subscribed_subnets(&config, &id, 0, true)[0]
+            })
+            .collect();
+        assert_eq!(chosen, (0..5).collect());
+        config.subnets_per_node_pq = 2;
+        let pair = subscribed_subnets(&config, &node_id, 0, true);
+        assert_eq!(pair, [pair[0], (pair[0] + 1) % 5]);
+        // Before PQ nothing of that applies.
+        assert_eq!(subscribed_subnets(&config, &node_id, 0, false), before);
+    }
+
+    #[test]
+    fn should_spread_the_committees_over_as_many_subnets_as_their_fork_has() {
+        let mut config = ChainConfig::default();
+        let gloas = state(64);
+        let mut pq = gloas.clone();
+        super::super::upgrade_to_heze(&config, &mut pq);
+        super::super::upgrade_to_pq(&config, &mut pq).expect("the upgrade applies");
+        // Committee 2 of the four in slot 37, the sixth of its epoch.
+        let subnet =
+            |config: &ChainConfig, state| attestation_subnet(config, state, 4, Slot(37), 2);
+        assert_eq!(subnet(&config, &pq), 22 % 16);
+        for count in [1, 5, 64] {
+            config.attestation_subnet_count_pq = count;
+            assert_eq!(u64::from(subnet(&config, &pq)), 22 % count);
+            assert_eq!(subnet(&config, &gloas), 22);
+        }
     }
 
     #[test]

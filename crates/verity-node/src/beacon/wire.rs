@@ -7,8 +7,8 @@
 //! `specs/altair/p2p-interface.md`, "Transitioning the gossip", asks: what a peer publishes
 //! on the new ones at the first moment is then heard, whoever's clock is ahead.
 
-use verity_chain::beacon::validator::{ATTESTATION_SUBNET_COUNT_PQ, subscribed_subnets};
-use verity_p2p::beacon::topic::{ATTESTATION_SUBNET_COUNT, SYNC_COMMITTEE_SUBNET_COUNT};
+use verity_chain::beacon::validator::subscribed_subnets;
+use verity_p2p::beacon::topic::SYNC_COMMITTEE_SUBNET_COUNT;
 use verity_p2p::beacon::{GossipKind, GossipTopic, MetaData};
 use verity_types::Bytes32;
 use verity_types::beacon::{Epoch, ForkDigest};
@@ -83,13 +83,14 @@ impl Wire {
 
     /// The gossip channels the node is on at `epoch`, of the fork in force then.
     fn kinds(&self, epoch: Epoch) -> Vec<GossipKind> {
-        // [Modified in PQ:EIP8390:EIP8530] Sixteen attestation subnets and no sync
-        // committee, on the wire as in the state.
+        // [Modified in PQ:EIP8390:EIP8530] `ATTESTATION_SUBNET_COUNT_PQ` attestation
+        // subnets and no sync committee, on the wire as in the state.
         let pq = self.spec.is_pq(epoch);
-        let attestation_subnets = match (self.validating, pq) {
-            (true, true) => (0..ATTESTATION_SUBNET_COUNT_PQ as u8).collect(),
-            (true, false) => (0..ATTESTATION_SUBNET_COUNT).collect(),
-            (false, _) => subscribed_subnets(&self.node_id, epoch, pq),
+        let chain = &self.spec.chain;
+        let attestation_subnets = if self.validating {
+            (0..chain.attestation_subnets(pq) as u8).collect()
+        } else {
+            subscribed_subnets(chain, &self.node_id, epoch, pq)
         };
         let sync_subnets = if self.validating && !pq {
             SYNC_COMMITTEE_SUBNET_COUNT
@@ -179,6 +180,8 @@ impl Wire {
 
 #[cfg(test)]
 mod tests {
+    use verity_p2p::beacon::topic::ATTESTATION_SUBNET_COUNT;
+
     use super::*;
 
     fn wire(validating: bool) -> Wire {
@@ -325,6 +328,21 @@ mod tests {
         assert_eq!(attestation_subnets(&pq), 1);
         assert_eq!(pq.metadata.attnets.count_ones(), 1);
     }
+
+    /// As `orb-devnet-0` had it.
+    #[test]
+    fn should_be_on_the_one_attestation_subnet_of_a_network_that_has_no_more() {
+        for validating in [true, false] {
+            let mut wire = wire(validating);
+            wire.spec.chain.attestation_subnet_count_pq = 1;
+            let (heze, pq) = (wire.at(1, 1), wire.at(5, 1));
+            assert_eq!(attestation_subnets(&heze), if validating { 64 } else { 2 });
+            assert_eq!(attestation_subnets(&pq), 1);
+            assert!(on(&pq, GossipKind::Attestation(0)));
+            assert_eq!(pq.metadata.attnets.as_bytes(), [1, 0, 0, 0, 0, 0, 0, 0]);
+        }
+    }
+
     #[test]
     fn should_be_on_the_channels_of_each_topic_s_own_fork() {
         let wire = wire(true);
@@ -356,7 +374,7 @@ mod tests {
     #[test]
     fn should_be_on_the_present_subnets_alone_when_they_move_within_a_digest() {
         let wire = wire(false);
-        let subnets = |epoch| subscribed_subnets(&wire.node_id, epoch, true);
+        let subnets = |epoch| subscribed_subnets(&wire.spec.chain, &wire.node_id, epoch, true);
         let moves = (30..1000)
             .find(|epoch| subnets(*epoch) != subnets(epoch - 1))
             .expect("they move every 256 epochs");
