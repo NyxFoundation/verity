@@ -367,7 +367,7 @@ impl World {
             gossip::on_proposer_preferences(
                 &self.config,
                 &self.bls,
-                &self.store,
+                &mut self.store,
                 &mut self.seen,
                 &required(case, name),
             )
@@ -379,7 +379,7 @@ impl World {
             gossip::on_bid(
                 &self.config,
                 &self.bls,
-                &self.store,
+                &mut self.store,
                 &mut self.seen,
                 &bid,
                 after_ptc_deadline,

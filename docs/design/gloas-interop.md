@@ -500,6 +500,33 @@ the gossip it validated, and finds its peers by discovery.*
     machine's blocks came 3.4 to 5.9 s into the slot, all 21 payloads were heard, voted
     there (85 of 85) and built on.
 
+23. **The state a slot begins with is reached once, and before the slot** (2027-01-02,
+    #138). A proposal, the import of its block, the bids for it and the votes of an epoch's
+    first slot all read the head's state at that slot. Each used to carry it there itself.
+    - `Store::advanced` keeps it, by block and slot, until the slot after its own is over. A
+      block and the number of empty slots behind it decide the state, so it cannot go stale.
+      The next slot's is reached from it when its own stays empty.
+    - **The chain task begins on the next slot's state half way through this one**, on a thread
+      of its own (`chain/ahead.rs`). The slot's block is mostly here by then, and its payload
+      does not change the state. Another head begins another, and a slot whose head changed at
+      the last moment begins as it did before.
+    - An import reads what is kept and keeps nothing, since a peer may send a block for any
+      slot, on any block held.
+    - **A bid's signature is checked before its state is reached.** The specification has it
+      last, and the outcome is the same: a message passes when every check does, and empty
+      slots change neither the registry of builders nor the fork. Across the upgrade to a fork
+      they do, and there the signature is checked after. So nobody but a builder can have a
+      state reached, and for two slots on the head at most.
+
+    Building and importing the first block of an epoch, in a release build, with all of the
+    validators active, after one empty slot, without the engine and the proof:
+
+    | Validators | Before | Reached once | Reached before the slot |
+    |---|---|---|---|
+    | 192 | 0.11 s | 0.08 s | 0.03 s |
+    | 45,000 | 3.5 s | 1.3 s | 0.13 s |
+    | 200,000 | 15.8 s | 5.7 s | 0.58 s |
+
 ## What the wire needs that is easy to get wrong
 
 - **Fork digest** (Fulu, EIP-7892): `compute_fork_data_root(version, genesis_validators_root)`

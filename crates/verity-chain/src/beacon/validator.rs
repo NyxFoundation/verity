@@ -55,7 +55,7 @@ use super::helpers::{
     self, BUILDER_INDEX_SELF_BUILD, Committees, EPOCHS_PER_SYNC_COMMITTEE_PERIOD,
     G2_POINT_AT_INFINITY, MAX_ATTESTATIONS_ELECTRA, SLOTS_PER_EPOCH, at,
 };
-use super::{Bls, ChainConfig, Invalid, Store, aggregation, ensure, process_slots, xmss};
+use super::{Bls, ChainConfig, Invalid, Store, aggregation, ensure, xmss};
 
 /// `ATTESTATION_SUBNET_COUNT`.
 pub const ATTESTATION_SUBNET_COUNT: u64 = 64;
@@ -205,22 +205,6 @@ pub(super) fn sync_committee_at(state: &BeaconState, slot: Slot) -> &SyncCommitt
     }
 }
 
-/// The head's state at the first slot of `epoch`, when the head is older than that: the
-/// state an attester of that epoch reads its source and committees from.
-fn state_in_epoch(
-    config: &ChainConfig,
-    bls: &impl Bls,
-    state: &BeaconState,
-    epoch: Epoch,
-) -> Result<Option<BeaconState>, Invalid> {
-    if helpers::current_epoch(state) >= epoch {
-        return Ok(None);
-    }
-    let mut advanced = state.clone();
-    process_slots(config, bls, &mut advanced, helpers::start_slot(epoch))?;
-    Ok(Some(advanced))
-}
-
 /// `ATTESTATION_SUBNET_COUNT_PQ`.
 pub const ATTESTATION_SUBNET_COUNT_PQ: u64 = 16;
 
@@ -280,18 +264,23 @@ pub const fn attestation_subnet(
 pub fn slot_votes(
     config: &ChainConfig,
     bls: &impl Bls,
-    store: &Store,
+    store: &mut Store,
     slot: Slot,
     validators: &[u64],
 ) -> Result<SlotVotes, Invalid> {
+    const NO_HEAD: Invalid = Invalid("the head is not in the store");
     let head = store.head();
     ensure!(head.slot <= slot, "the head is ahead of the slot");
-    let head_state = store
-        .state(&head.root)
-        .ok_or(Invalid("the head is not in the store"))?;
     let epoch = helpers::epoch_at(slot);
-    let advanced = state_in_epoch(config, bls, head_state, epoch)?;
-    let state = advanced.as_ref().unwrap_or(head_state);
+    // An attester reads its source and committees from a state of its own epoch.
+    let older = helpers::current_epoch(store.state(&head.root).ok_or(NO_HEAD)?) < epoch;
+    let advanced = older
+        .then(|| store.advanced(config, bls, head.root, slot))
+        .transpose()?;
+    let state = match &advanced {
+        Some(state) => state,
+        None => store.state(&head.root).ok_or(NO_HEAD)?,
+    };
 
     let start = helpers::start_slot(epoch);
     let target_root = if head.slot <= start {
@@ -1139,7 +1128,7 @@ pub(super) fn proposer_at(state: &BeaconState, slot: Slot) -> Option<u64> {
 pub fn proposal_context(
     config: &ChainConfig,
     bls: &impl Bls,
-    store: &Store,
+    store: &mut Store,
     slot: Slot,
     is_ours: impl Fn(u64) -> bool,
 ) -> Result<Option<ProposalContext>, Invalid> {
@@ -1154,8 +1143,7 @@ pub fn proposal_context(
     if proposer_at(head_state, slot).is_some_and(|proposer| !is_ours(proposer)) {
         return Ok(None);
     }
-    let mut state = head_state.clone();
-    process_slots(config, bls, &mut state, slot)?;
+    let state = store.advanced(config, bls, head.root, slot)?;
     let proposer_index = helpers::beacon_proposer_index(&state);
     if !is_ours(proposer_index) {
         return Ok(None);
@@ -1300,7 +1288,7 @@ pub struct BlockInputs {
 pub fn produce_block(
     config: &ChainConfig,
     bls: &impl Bls,
-    store: &Store,
+    store: &mut Store,
     pool: &Pool,
     context: &ProposalContext,
     inputs: BlockInputs,
@@ -1311,12 +1299,11 @@ pub fn produce_block(
         graffiti,
         bid,
     } = inputs;
+    let state = store.advanced(config, bls, context.parent_root, context.slot)?;
     let parent_state = store
         .state(&context.parent_root)
         .ok_or(Invalid("the block's parent left the store"))?;
     let parent_slot = parent_state.latest_block_header.slot;
-    let mut state = parent_state.clone();
-    process_slots(config, bls, &mut state, context.slot)?;
 
     let parent_execution_requests = if context.build_on_full {
         let requests = store
@@ -1339,7 +1326,7 @@ pub fn produce_block(
         ExecutionRequests::empty(state.is_heze())
     };
 
-    let mut scratch = state.clone();
+    let mut scratch = BeaconState::clone(&state);
     // The slashings heard that still slash someone, in the order `process_operations`
     // takes them: before the attestations.
     let proposer_slashings: Vec<ProposerSlashing> = pool
@@ -1474,7 +1461,7 @@ pub fn produce_block(
 
     let mut last = Invalid("no block was tried");
     for mut block in [filled, bare] {
-        let mut post = state.clone();
+        let mut post = BeaconState::clone(&state);
         match process_block(config, bls, &mut post, &block) {
             Ok(()) => {
                 block.state_root = helpers::root(&post);
@@ -1508,7 +1495,7 @@ pub fn envelope(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use verity_types::beacon::{PayloadAttestationMessage, SignedBeaconBlock};
 
     use super::super::fork_choice::tests::state;
@@ -1696,15 +1683,20 @@ mod tests {
     }
 
     /// A block of this node's at `slot` on the head, filled from `pool`.
-    fn produced(store: &Store, pool: &Pool, slot: u64) -> BeaconBlock {
+    pub(crate) fn produced(
+        bls: &impl Bls,
+        store: &mut Store,
+        pool: &Pool,
+        slot: u64,
+    ) -> BeaconBlock {
         let config = ChainConfig::default();
-        let context = proposal_context(&config, &CountingBls, store, Slot(slot), |_| true)
+        let context = proposal_context(&config, bls, store, Slot(slot), |_| true)
             .expect("it can be prepared")
             .expect("the slot is ours");
         let message = ExecutionPayloadBid {
             parent_block_hash: context.execution.head,
             parent_block_root: context.parent_root,
-            block_hash: [slot as u8; 32],
+            block_hash: [slot as u8 ^ 0x5a; 32],
             prev_randao: context.prev_randao,
             fee_recipient: [0; 20],
             gas_limit: context.parent_gas_limit,
@@ -1725,7 +1717,7 @@ mod tests {
                 xmss_signature: None,
             },
         };
-        produce_block(&config, &CountingBls, store, pool, &context, inputs).expect("a block")
+        produce_block(&config, bls, store, pool, &context, inputs).expect("a block")
     }
 
     #[test]
@@ -1749,7 +1741,7 @@ mod tests {
         pool.insert_attestation(&CountingBls, vote_of(3, anchor, &[0]));
 
         store.on_tick(Slot(5));
-        let first = produced(&store, &pool, 5);
+        let first = produced(&CountingBls, &mut store, &pool, 5);
         assert_eq!(voters(&first), [(3, vec![0]), (2, vec![0, 1])]);
         let signed = SignedBeaconBlock {
             message: first,
@@ -1765,7 +1757,7 @@ mod tests {
         pool.insert_attestation(&CountingBls, vote_of(3, anchor, &[1]));
         pool.insert_attestation(&CountingBls, vote_of(5, parent, &[0, 1]));
         store.on_tick(Slot(6));
-        let second = produced(&store, &pool, 6);
+        let second = produced(&CountingBls, &mut store, &pool, 6);
         assert_eq!(voters(&second), [(5, vec![0, 1]), (3, vec![0, 1])]);
     }
 

@@ -75,6 +75,7 @@ use super::engine::EngineClient;
 use early::Early;
 use payloads::HeldPayload;
 
+mod ahead;
 mod columns;
 mod early;
 mod payloads;
@@ -380,6 +381,8 @@ enum Command {
     Columns(ColumnsQuery, Reply<Vec<DataColumnSidecar>>),
     Blocks(BlocksQuery, Reply<Vec<Arc<SignedBeaconBlock>>>),
     Envelopes(BlocksQuery, Reply<Vec<Arc<SignedExecutionPayloadEnvelope>>>),
+    /// The next slot's state is due to be begun ([`ahead`]).
+    Ahead,
 }
 
 /// What a command leaves owed to the published view, least first.
@@ -427,7 +430,8 @@ impl After {
             | Command::MissingColumns(..)
             | Command::Columns(..)
             | Command::Blocks(..)
-            | Command::Envelopes(..) => None,
+            | Command::Envelopes(..)
+            | Command::Ahead => None,
         }
     }
 }
@@ -824,6 +828,7 @@ pub fn spawn(
     db: Option<BeaconDb>,
 ) -> (ChainHandle, JoinHandle<()>) {
     let (handle, task) = build(store, spec, genesis_time, engine, custody, kzg, db);
+    tokio::spawn(ahead::wake(task.clock.clone(), handle.commands.downgrade()));
     (handle, tokio::task::spawn_blocking(move || task.run()))
 }
 
@@ -864,6 +869,7 @@ fn build(
         engine,
         told: None,
         config: spec.chain.clone(),
+        ahead: ahead::Ahead::default(),
         clock,
         queue,
         publish,
@@ -1010,6 +1016,8 @@ struct ChainTask {
     /// What the engine was last told the head is.
     told: Option<ExecutionHead>,
     config: ChainConfig,
+    /// The head's state at the next slot, on its way.
+    ahead: ahead::Ahead,
     clock: Clock,
     queue: mpsc::Receiver<Command>,
     publish: watch::Sender<ChainView>,
@@ -1050,6 +1058,9 @@ impl ChainTask {
                 self.stale = Some(After::Publish);
             }
             let after = After::of(&command);
+            let head = self.publish.borrow().head.root;
+            let needed = ahead::needed(&command, head, self.store.current_slot());
+            self.ahead.hand_in(&mut self.store, needed);
             self.handle(command);
             self.stale = self.stale.max(after);
             // A vote may move the head; the view catches up when the burst it came in is
@@ -1059,6 +1070,7 @@ impl ChainTask {
             {
                 self.refresh();
                 self.stale = None;
+                self.begin_ahead();
             }
         }
     }
@@ -1201,9 +1213,10 @@ impl ChainTask {
                 });
                 let _ = reply.send(Ok(held.collect()));
             }
+            Command::Ahead => self.begin_ahead(),
             Command::Votes(slot, validators, reply) => {
                 let _ = reply.send(self.judged_head().and_then(|()| {
-                    validator::slot_votes(&self.config, bls, &self.store, slot, &validators)
+                    validator::slot_votes(&self.config, bls, &mut self.store, slot, &validators)
                 }));
             }
             Command::PtcVote(slot, validators, reply) => {
@@ -1219,9 +1232,8 @@ impl ChainTask {
             }
             Command::Proposal(slot, validators, reply) => {
                 let _ = reply.send(self.judged_head().and_then(|()| {
-                    validator::proposal_context(&self.config, bls, &self.store, slot, |proposer| {
-                        validators.contains(&proposer)
-                    })
+                    let ours = |proposer| validators.contains(&proposer);
+                    validator::proposal_context(&self.config, bls, &mut self.store, slot, ours)
                 }));
             }
             Command::Produce(production, reply) => {
@@ -1229,12 +1241,20 @@ impl ChainTask {
                 let _ = reply.send(validator::produce_block(
                     &self.config,
                     bls,
-                    &self.store,
+                    &mut self.store,
                     &self.pool,
                     &context,
                     inputs,
                 ));
             }
+        }
+    }
+
+    /// Begins on the next slot's state, when that is due and the head's is not there yet.
+    fn begin_ahead(&mut self) {
+        if let Some(slot) = ahead::due(&self.clock) {
+            let head = self.publish.borrow().head.root;
+            self.ahead.begin(&self.config, &self.store, head, slot);
         }
     }
 
@@ -1317,7 +1337,7 @@ impl ChainTask {
             Gossip::Preferences(signed) => gossip::on_proposer_preferences(
                 &self.config,
                 bls,
-                &self.store,
+                &mut self.store,
                 &mut self.seen,
                 &signed,
             ),
@@ -1328,7 +1348,7 @@ impl ChainTask {
                 gossip::on_bid(
                     &self.config,
                     bls,
-                    &self.store,
+                    &mut self.store,
                     &mut self.seen,
                     &signed,
                     after_ptc_deadline,

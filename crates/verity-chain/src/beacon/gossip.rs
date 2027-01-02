@@ -57,7 +57,7 @@ use super::validator::{
     attestation_subnet, is_aggregator, is_sync_committee_aggregator, proposer_at, single_vote,
     sync_committee_at, verify_contribution,
 };
-use super::{Bls, ChainConfig, Invalid, Store, aggregation, ensure, process_slots, woof, xmss};
+use super::{Bls, ChainConfig, Invalid, Store, aggregation, ensure, woof, xmss};
 
 /// The message, or one that supersedes it, was already seen: nothing is wrong with it.
 pub const SEEN: Invalid = Invalid("already seen");
@@ -708,6 +708,16 @@ pub fn verify_execution_payload_envelope(
     store.verify_execution_payload_envelope(config, bls, signed)
 }
 
+/// The state that says whether `preferences` are their proposer's: the dependent block they
+/// name, and the first slot of the epoch before the one proposed in, which is when that
+/// epoch's proposers are known.
+#[must_use]
+pub const fn preferences_read_from(preferences: &ProposerPreferences) -> (Bytes32, Slot) {
+    let epoch = helpers::epoch_at(preferences.proposal_slot);
+    let lookahead_start = helpers::start_slot(epoch.saturating_sub(MIN_SEED_LOOKAHEAD));
+    (preferences.dependent_root, lookahead_start)
+}
+
 /// `validate_proposer_preferences_gossip`. The preferences are remembered: a bid for that
 /// slot is measured against them.
 ///
@@ -717,7 +727,7 @@ pub fn verify_execution_payload_envelope(
 pub fn on_proposer_preferences(
     config: &ChainConfig,
     bls: &impl Bls,
-    store: &Store,
+    store: &mut Store,
     seen: &mut Seen,
     signed: &SignedProposerPreferences,
 ) -> Result<(), Invalid> {
@@ -735,7 +745,7 @@ pub fn on_proposer_preferences(
         preferences.proposal_slot > store.current_slot(),
         "the proposal slot has started"
     );
-    let lookahead_start = helpers::start_slot(epoch.saturating_sub(MIN_SEED_LOOKAHEAD));
+    let (_, lookahead_start) = preferences_read_from(preferences);
     ensure!(
         lookahead_start <= store.current_slot(),
         "the proposer of that slot is not known yet"
@@ -757,8 +767,8 @@ pub fn on_proposer_preferences(
     let proposers = match seen.proposing.entry((epoch, preferences.dependent_root)) {
         Entry::Occupied(known) => known.into_mut(),
         Entry::Vacant(unknown) => unknown.insert(if dependent.slot < lookahead_start {
-            let mut state = dependent.clone();
-            process_slots(config, bls, &mut state, lookahead_start)?;
+            let root = preferences.dependent_root;
+            let state = store.advanced(config, bls, root, lookahead_start)?;
             EpochProposers::of(&state, epoch)?
         } else {
             EpochProposers::of(dependent, epoch)?
@@ -900,7 +910,7 @@ pub const fn is_gas_limit_target_compatible(
 pub fn on_bid(
     config: &ChainConfig,
     bls: &impl Bls,
-    store: &Store,
+    store: &mut Store,
     seen: &mut Seen,
     signed: &SignedExecutionPayloadBid,
     after_ptc_deadline: bool,
@@ -980,8 +990,31 @@ pub fn on_bid(
         "the bid's randao is not its parent state's"
     );
 
-    let mut state = parent.clone();
-    process_slots(config, bls, &mut state, bid.slot)?;
+    // The specification checks the signature last, on the state at the bid's slot. Here it
+    // comes before that state is reached, so that nobody but a builder can have it reached:
+    // empty slots change neither the builders nor the fork, short of the upgrade to one.
+    let is_signed = |state: &BeaconState| {
+        let Some(builder) = state.builders.get(at(bid.builder_index)) else {
+            return false;
+        };
+        let domain = helpers::domain(state, helpers::DOMAIN_BEACON_BUILDER, epoch);
+        xmss::verify(
+            bls,
+            state,
+            &builder.pubkey,
+            &helpers::signing_root(bid, domain),
+            &signed.signature,
+            signed.xmss_signature.as_ref(),
+        )
+    };
+    let upgrades = config
+        .scheduled_fork_version(epoch)
+        .is_some_and(|version| version != parent.fork.current_version);
+    ensure!(
+        upgrades || is_signed(parent),
+        "the bid's signature is invalid"
+    );
+    let state = store.advanced(config, bls, bid.parent_block_root, bid.slot)?;
     let builder = state
         .builders
         .get(at(bid.builder_index))
@@ -1030,20 +1063,8 @@ pub fn on_bid(
             "the parent's payload may exit the builder"
         );
     }
-    let domain = helpers::domain(
-        &state,
-        helpers::DOMAIN_BEACON_BUILDER,
-        helpers::current_epoch(&state),
-    );
     ensure!(
-        xmss::verify(
-            bls,
-            &state,
-            &builder.pubkey,
-            &helpers::signing_root(bid, domain),
-            &signed.signature,
-            signed.xmss_signature.as_ref()
-        ),
+        !upgrades || is_signed(&state),
         "the bid's signature is invalid"
     );
     seen.bid_counts.insert(count_key, count + 1);
@@ -1056,9 +1077,11 @@ mod tests {
     use core::cell::Cell;
 
     use verity_types::ValidatorIndex;
+    use verity_types::beacon::{Builder, ExecutionPayloadBid};
 
     use super::super::fork_choice::tests::{add_with, state};
     use super::super::helpers::Edit as _;
+    use super::super::process_slots;
     use super::*;
 
     #[test]
@@ -1198,7 +1221,13 @@ mod tests {
         }
 
         fn hear(&mut self, signed: &SignedProposerPreferences) -> Result<(), Invalid> {
-            on_proposer_preferences(&self.config, &self.bls, &self.store, &mut self.seen, signed)
+            on_proposer_preferences(
+                &self.config,
+                &self.bls,
+                &mut self.store,
+                &mut self.seen,
+                signed,
+            )
         }
 
         fn epochs_crossed(&self) -> usize {
@@ -1294,6 +1323,143 @@ mod tests {
         assert_eq!(node.seen.proposing.len(), 1);
         node.seen.prune(over);
         assert!(node.seen.proposing.is_empty());
+    }
+
+    const BUILDER: u64 = 1;
+    const BUILDER_KEY: BlsPubkey = [0xb1; 48];
+
+    /// A node just after an epoch began, whose head is the last block before it, with a
+    /// payload builder in the registry and the preferences of both slots' proposers seen.
+    fn node_with_a_builder() -> (Node, Bytes32) {
+        let mut anchor = state(64);
+        anchor.slot = Slot(EPOCH_START - SLOTS_PER_EPOCH);
+        anchor.latest_block_header.slot = Slot(anchor.slot.0 - 1);
+        anchor.finalized_checkpoint.epoch = EPOCH - 3;
+        for (version, pubkey) in [
+            (0xff, [0xb0; 48]),
+            (helpers::PAYLOAD_BUILDER_VERSION, BUILDER_KEY),
+        ] {
+            anchor.builders.push(Builder {
+                pubkey,
+                version,
+                execution_address: [0; 20],
+                balance: 100 * helpers::MIN_DEPOSIT_AMOUNT,
+                deposit_epoch: 0,
+                withdrawable_epoch: u64::MAX,
+            });
+        }
+        let mut node = Node {
+            store: Store::new(anchor),
+            ..Node::new()
+        };
+        let dependent = node.store.head().root;
+        let parent = [2; 32];
+        add_with(&mut node.store, 2, DEPENDENT_SLOT, dependent, |state| {
+            state.slot = Slot(DEPENDENT_SLOT);
+        });
+        node.store.on_tick(Slot(EPOCH_START));
+        for slot in [EPOCH_START, EPOCH_START + 1] {
+            let preferences = ProposerPreferences {
+                dependent_root: dependent,
+                proposal_slot: Slot(slot),
+                validator_index: ValidatorIndex(0),
+                fee_recipient: [0; 20],
+                target_gas_limit: 60_000_000,
+            };
+            node.seen
+                .preferences
+                .insert((Slot(slot), dependent), preferences);
+        }
+        (node, parent)
+    }
+
+    fn bid(node: &Node, parent: Bytes32, slot: u64, value: u64) -> SignedExecutionPayloadBid {
+        let slot = Slot(slot);
+        let parent_block_hash = [[2; 32], [0xe0; 32]]
+            .into_iter()
+            .find(|hash| node.store.is_bid_compatible_with_head(&parent, hash, slot))
+            .expect("the head has an execution block");
+        SignedExecutionPayloadBid {
+            message: ExecutionPayloadBid {
+                parent_block_hash,
+                parent_block_root: parent,
+                block_hash: [0xbb; 32],
+                prev_randao: [0; 32],
+                fee_recipient: [0; 20],
+                gas_limit: 0,
+                builder_index: BUILDER,
+                slot,
+                value,
+                execution_payment: 0,
+                blob_kzg_commitments: Default::default(),
+                execution_requests_root: [0; 32],
+            },
+            signature: [BUILDER_KEY[0]; 96],
+            xmss_signature: None,
+        }
+    }
+
+    fn hear_bid(node: &mut Node, signed: &SignedExecutionPayloadBid) -> Result<(), Invalid> {
+        on_bid(
+            &node.config,
+            &node.bls,
+            &mut node.store,
+            &mut node.seen,
+            signed,
+            true,
+        )
+    }
+
+    #[test]
+    fn should_not_advance_a_state_for_a_bid_no_builder_signed() {
+        let (mut node, parent) = node_with_a_builder();
+        for value in 1..=64 {
+            let mut forged = bid(&node, parent, EPOCH_START, value);
+            forged.signature = [0xff; 96];
+            assert!(hear_bid(&mut node, &forged).is_err());
+            let mut nobodys = bid(&node, parent, EPOCH_START, value);
+            nobodys.message.builder_index = 1 + value;
+            assert!(hear_bid(&mut node, &nobodys).is_err());
+        }
+        assert_eq!(node.epochs_crossed(), 0);
+        let honest = bid(&node, parent, EPOCH_START, 1);
+        assert_eq!(hear_bid(&mut node, &honest), Ok(()));
+    }
+
+    #[test]
+    fn should_advance_a_state_once_for_all_the_bids_on_the_head() {
+        let (mut node, parent) = node_with_a_builder();
+        // A builder may raise its bid as often as it likes, and for both slots in turn.
+        for value in 1..=16 {
+            for slot in [EPOCH_START, EPOCH_START + 1] {
+                let raised = bid(&node, parent, slot, value);
+                assert_eq!(hear_bid(&mut node, &raised), Ok(()));
+            }
+        }
+        assert_eq!(node.epochs_crossed(), 1);
+    }
+
+    #[test]
+    fn should_judge_the_builder_of_a_signed_bid_at_the_bids_slot() {
+        let (mut node, parent) = node_with_a_builder();
+        // Signed, and by one who is no payload builder.
+        let mut other = bid(&node, parent, EPOCH_START, 1);
+        other.message.builder_index = 0;
+        other.signature = [0xb0; 96];
+        let refused = hear_bid(&mut node, &other);
+        assert_eq!(
+            refused,
+            Err(Invalid("the bid's builder is not a payload builder"))
+        );
+        // And by one who cannot cover it.
+        let dear = bid(
+            &node,
+            parent,
+            EPOCH_START,
+            100 * helpers::MIN_DEPOSIT_AMOUNT,
+        );
+        let refused = hear_bid(&mut node, &dear);
+        assert_eq!(refused, Err(Invalid("the builder cannot cover its bid")));
     }
 }
 

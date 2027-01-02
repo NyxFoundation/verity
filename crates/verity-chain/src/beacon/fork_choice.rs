@@ -37,6 +37,7 @@
 //! port.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use verity_types::beacon::{
     Attestation, AttestationData, AttesterSlashing, BeaconState, Checkpoint,
@@ -45,13 +46,14 @@ use verity_types::beacon::{
 };
 use verity_types::{Bytes32, Slot, ZERO_HASH};
 
+use super::advanced::Advanced;
 use super::block::{
     attesting_indices, is_valid_indexed_attestation, payload_attesting_indices,
     verify_execution_payload_envelope,
 };
 use super::epoch::process_justification_and_finalization;
 use super::helpers::{self, Committees, PTC_SIZE, SLOTS_PER_EPOCH, at};
-use super::{Bls, ChainConfig, Invalid, ensure, process_slots, state_transition, xmss};
+use super::{Bls, ChainConfig, Invalid, apply_block, ensure, process_slots, xmss};
 
 /// `on_block`: the parent is not in the store. A node that sees this fetches the gap.
 pub const UNKNOWN_PARENT: Invalid = Invalid("the block's parent is unknown");
@@ -246,6 +248,8 @@ pub struct Store {
     /// `store.checkpoint_states`, for the targets no block's own state can speak for: a
     /// target more than an epoch past the block it names ([`Store::target_state`]).
     checkpoint_states: HashMap<Checkpoint, BeaconState>,
+    /// The states of the slots around the current one ([`Store::advanced`]).
+    advanced: Advanced,
 }
 
 impl Store {
@@ -289,6 +293,7 @@ impl Store {
             latest_messages: HashMap::new(),
             queued_messages: Vec::new(),
             checkpoint_states: HashMap::new(),
+            advanced: Advanced::default(),
         }
     }
 
@@ -535,6 +540,7 @@ impl Store {
         }
         let new_epoch = helpers::epoch_at(slot) > helpers::epoch_at(self.current_slot);
         self.current_slot = slot;
+        self.advanced.prune(slot);
         self.proposer_boost_root = ZERO_HASH;
         if new_epoch {
             self.update_checkpoints(self.unrealized_justified, self.unrealized_finalized);
@@ -659,8 +665,13 @@ impl Store {
             "the block does not descend from the finalized checkpoint"
         );
 
-        let mut state = parent.state.clone();
-        state_transition(config, bls, &mut state, signed_block)?;
+        // Read and not kept: a peer may send blocks for any slot, on any block held.
+        let (parent_root, slot) = (block.parent_root, block.slot);
+        let ready = self
+            .advanced
+            .reach(config, bls, parent_root, &parent.state, slot)?;
+        let mut state = Arc::unwrap_or_clone(ready);
+        apply_block(config, bls, &mut state, signed_block)?;
 
         // `compute_pulled_up_tip`, on a copy: what this block's chain will justify and
         // finalize at the next epoch boundary.
@@ -1042,6 +1053,46 @@ impl Store {
             self.checkpoint_states.insert(target, state);
         }
         Ok(&self.checkpoint_states[&target])
+    }
+
+    /// `process_slots` of the state that `root`'s block leaves, up to `slot`. Kept until
+    /// `slot` is over, for whoever asks next: a caller must not let a peer choose the two
+    /// freely.
+    ///
+    /// # Errors
+    ///
+    /// [`Invalid`] when the block is not held, or is not before `slot`.
+    pub fn advanced(
+        &mut self,
+        config: &ChainConfig,
+        bls: &impl Bls,
+        root: Bytes32,
+        slot: Slot,
+    ) -> Result<Arc<BeaconState>, Invalid> {
+        let block = self.blocks.get(&root).ok_or(UNKNOWN_BLOCK)?;
+        let state = self.advanced.reach(config, bls, root, &block.state, slot)?;
+        if slot >= self.current_slot {
+            self.advanced.keep(root, Arc::clone(&state));
+        }
+        Ok(state)
+    }
+
+    /// Where [`Store::advanced`] would start from, for a caller that advances the state
+    /// elsewhere and hands it in with [`Store::keep_advanced`]. `None` when there is
+    /// nothing to do: it is kept already, or the block is not held or not before `slot`.
+    #[must_use]
+    pub fn to_advance(&self, root: Bytes32, slot: Slot) -> Option<&BeaconState> {
+        let block = self.blocks.get(&root)?;
+        let needed = block.state.slot < slot && !self.advanced.holds(root, slot);
+        needed.then(|| self.advanced.nearest(root, &block.state, slot))
+    }
+
+    /// Takes the state that `root`'s block leaves, advanced by `process_slots`.
+    pub fn keep_advanced(&mut self, root: Bytes32, state: BeaconState) {
+        if self.blocks.contains_key(&root) {
+            self.advanced.keep(root, Arc::new(state));
+            self.advanced.prune(self.current_slot);
+        }
     }
 
     /// `on_attestation` for an attestation from the wire. Returns its attesters. The vote
@@ -1706,6 +1757,7 @@ pub(crate) mod tests {
     /// payload hash is its root, and its payload is verified when `payload` says so.
     fn add(store: &mut Store, root: u8, slot: u64, parent: Bytes32, on_full: bool, payload: bool) {
         let parent_hash = store.blocks[&parent].block_hash;
+        let unrealized_justified = store.blocks[&parent].unrealized_justified;
         let state = store.blocks[&parent].state.clone();
         store.blocks.insert(
             [root; 32],
@@ -1726,7 +1778,7 @@ pub(crate) mod tests {
                     Payload::Unseen
                 },
                 timeliness: [false, false],
-                unrealized_justified: Checkpoint::default(),
+                unrealized_justified,
                 ptc_votes: vec![None; at(PTC_SIZE)],
             },
         );
