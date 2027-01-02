@@ -6,7 +6,7 @@
 //! reached before, on a thread of its own. When the head is another by then, the slot
 //! begins as it would have.
 
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use tokio::sync::mpsc::WeakSender;
 use verity_chain::beacon::gossip::preferences_read_from;
@@ -27,15 +27,49 @@ struct Work {
     result: Receiver<Result<BeaconState, Invalid>>,
 }
 
+/// A thread's end of the work. The chain task hears of it when the work is over, by a panic
+/// too: nobody else may have anything to say to it for long.
+struct Finish {
+    reached: Option<Sender<Result<BeaconState, Invalid>>>,
+    commands: WeakSender<Command>,
+}
+
+impl Finish {
+    fn with(mut self, result: Result<BeaconState, Invalid>) {
+        if let Some(reached) = self.reached.take() {
+            let _ = reached.send(result);
+        }
+    }
+}
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        // Before the task looks for what came of it.
+        self.reached = None;
+        // A queue that is full wakes the task by itself.
+        if let Some(commands) = self.commands.upgrade() {
+            let _ = commands.try_send(Command::Ahead);
+        }
+    }
+}
+
+/// Runs work elsewhere, or says why it cannot.
+type Spawn = fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+pub(super) fn on_a_thread(work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(work).map(drop)
+}
+
 /// The state being reached, if one is: one at a time, however often the head changes. What
 /// has begun cannot be stopped, and is as long as an epoch transition. The state of a newer
 /// head waits behind it.
 pub(super) struct Ahead {
     work: Option<Work>,
-    /// What could not be reached, and is not tried again.
+    /// What could not be reached, and is not tried again until [`Self::forget_failure`].
     failed: Option<(Bytes32, Slot)>,
     /// Wakes the chain task when a state is reached.
     commands: WeakSender<Command>,
+    spawn: Spawn,
 }
 
 impl Ahead {
@@ -44,6 +78,7 @@ impl Ahead {
             work: None,
             failed: None,
             commands,
+            spawn: on_a_thread,
         }
     }
 
@@ -65,18 +100,20 @@ impl Ahead {
         let Some(from) = store.to_advance(root, slot) else {
             return;
         };
-        let (mut state, config, commands) = (from.clone(), config.clone(), self.commands.clone());
+        let (mut state, config) = (from.clone(), config.clone());
         let (reached, result) = channel();
-        let thread = std::thread::Builder::new().spawn(move || {
+        let finish = Finish {
+            reached: Some(reached),
+            commands: self.commands.clone(),
+        };
+        let begun = (self.spawn)(Box::new(move || {
+            // Taken whole, so that a panic below drops it.
+            let finish = finish;
             let result = process_slots(&config, &BlstVerifier, &mut state, slot);
-            let _ = reached.send(result.map(|()| state));
-            // A queue that is full wakes the task by itself.
-            if let Some(commands) = commands.upgrade() {
-                let _ = commands.try_send(Command::Ahead);
-            }
-        });
-        match thread {
-            Ok(_) => self.work = Some(Work { root, slot, result }),
+            finish.with(result.map(|()| state));
+        }));
+        match begun {
+            Ok(()) => self.work = Some(Work { root, slot, result }),
             Err(error) => {
                 tracing::warn!(slot = slot.0, %error, "no thread to reach a state on");
                 self.failed = Some((root, slot));
@@ -87,6 +124,11 @@ impl Ahead {
     /// Whether the state of `root`'s block at `slot` was tried last and not reached.
     pub(super) fn has_failed(&self, root: Bytes32, slot: Slot) -> bool {
         self.failed == Some((root, slot))
+    }
+
+    /// Lets what could not be reached be tried again. A thread fails for reasons that pass.
+    pub(super) const fn forget_failure(&mut self) {
+        self.failed = None;
     }
 
     /// Whether the state of `root`'s block at `slot` is on its way.
@@ -188,6 +230,11 @@ impl Ahead {
         self.work.is_some()
     }
 
+    /// Has `spawn` run the work from here on.
+    pub(super) const fn spawn_with(&mut self, spawn: Spawn) {
+        self.spawn = spawn;
+    }
+
     /// One that is on the state of `root`'s block at `slot` until it is sent it, and wakes
     /// nobody then.
     pub(super) fn stuck(
@@ -204,8 +251,6 @@ impl Ahead {
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    use std::sync::mpsc::Sender;
 
     use tokio::sync::{mpsc, oneshot};
     use verity_types::beacon::SignedExecutionPayloadBid;

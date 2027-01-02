@@ -11,6 +11,10 @@
 //! ([`Store::remember_proposers`]), and a block of anybody else is refused at once. So a
 //! validator that is not the proposer has one state reached for a parent and an epoch, and not
 //! one for each block it signs.
+//!
+//! When a state cannot be reached, the blocks that wait for it are refused, and that is the end
+//! of it: one that is given again has its state tried again. Every block of the chain may come
+//! after that one.
 
 use verity_types::beacon::BeaconState;
 
@@ -134,6 +138,7 @@ impl ChainTask {
                 self.distant.held.push(held);
             }
         }
+        self.distant.reaching.forget_failure();
         self.reach_distant();
     }
 
@@ -152,9 +157,26 @@ impl ChainTask {
         }
     }
 
-    /// Begins on the state of a block that waits, of one on the head first: that is where a
-    /// chain goes on.
+    /// Begins on the state of a block that waits. What cannot be begun on is refused here:
+    /// nothing would come back to it.
     fn reach_distant(&mut self) {
+        while let Some((root, slot)) = self.next_distant() {
+            let reaching = &mut self.distant.reaching;
+            reaching.reach(&self.config, &self.store, root, slot);
+            if !reaching.has_failed(root, slot) {
+                return;
+            }
+            reaching.forget_failure();
+            let unreached = |held: &mut Held| held.builds_on() == (root, slot);
+            for held in self.distant.held.extract_if(.., unreached) {
+                let _ = held.reply.send(Err(UNREACHED));
+            }
+        }
+    }
+
+    /// The state to reach next, by block and slot: one on the head first, since that is where a
+    /// chain goes on.
+    fn next_distant(&self) -> Option<(Bytes32, Slot)> {
         let head = self.publish.borrow().head.root;
         let waiting = || {
             self.distant
@@ -164,11 +186,7 @@ impl ChainTask {
                 .filter(|(root, slot)| !self.ahead.is_reaching(*root, *slot))
         };
         let next = waiting().find(|(root, _)| *root == head);
-        if let Some((root, slot)) = next.or_else(|| waiting().next()) {
-            self.distant
-                .reaching
-                .reach(&self.config, &self.store, root, slot);
-        }
+        next.or_else(|| waiting().next())
     }
 
     fn import(&mut self, held: Held) {
@@ -391,6 +409,77 @@ mod tests {
         // As a thread that panicked does.
         drop(never);
         assert_eq!(chain.wait_for_after_a_wake(answer), Err(UNREACHED));
+    }
+
+    #[test]
+    fn should_try_again_when_a_block_comes_back_after_its_state_was_not_reached() {
+        let mut chain = Chain::new();
+        // A thread that panics drops what it was given, and that alone wakes the task.
+        let panics = |work| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(work);
+            });
+            Ok(())
+        };
+        let refused = |_| Err(std::io::Error::other("no thread"));
+        for spawn in [panics, refused, panics] {
+            chain.task.distant.reaching.spawn_with(spawn);
+            let answer = chain.give(&chain.proposal.clone(), true);
+            assert_eq!(chain.wait_for(answer), Err(UNREACHED));
+            assert!(chain.task.distant.held.is_empty());
+        }
+        chain.task.distant.reaching.spawn_with(ahead::on_a_thread);
+        let answer = chain.give(&chain.proposal.clone(), true);
+        assert!(chain.wait_for(answer).is_ok());
+    }
+
+    #[test]
+    fn should_refuse_at_once_every_block_that_waits_when_no_thread_can_be_begun() {
+        let (mut chain, [first, second]) = chain_with(SLOT, [SLOT, Slot(40)]);
+        // One waits behind the other, whose thread is the last there is.
+        let (never, mut reaching) = ahead::Ahead::stuck(chain.anchor, SLOT);
+        reaching.spawn_with(|_| Err(std::io::Error::other("no thread")));
+        chain.task.distant.reaching = reaching;
+        let mut answers = [&first, &second].map(|block| chain.give(block, true));
+        drop(never);
+        chain.task.step(Command::Ahead);
+        for answer in &mut answers {
+            assert_eq!(answer.try_recv(), Ok(Err(UNREACHED)));
+        }
+    }
+
+    /// A task in `now` and blocks for `slots`, all on the anchor and made by another node.
+    fn chain_with(now: Slot, slots: [Slot; 2]) -> (Chain, [SignedBeaconBlock; 2]) {
+        let genesis_time = genesis_time(now);
+        let (_, mut elsewhere) = silent_chain(genesis_time, now);
+        let blocks = slots.map(|slot| propose(&mut elsewhere, &key(), slot).0);
+        let (handle, task) = silent_chain(genesis_time, now);
+        let chain = Chain {
+            _handle: handle,
+            anchor: task.store.head().root,
+            task,
+            proposal: blocks[0].clone(),
+        };
+        (chain, blocks)
+    }
+
+    #[test]
+    fn should_reach_the_state_of_the_next_block_when_one_is_through() {
+        let (mut chain, [first, second]) = chain_with(SLOT, [SLOT, Slot(40)]);
+        let answers = [chain.give(&first, true), chain.give(&second, true)];
+        for answer in answers {
+            assert!(chain.wait_for(answer).is_ok());
+        }
+    }
+
+    #[test]
+    fn should_not_take_the_proposers_of_one_epoch_for_those_of_another() {
+        let (mut chain, blocks) = chain_with(Slot(110), [SLOT, Slot(109)]);
+        for block in blocks {
+            let answer = chain.give(&block, true);
+            assert!(chain.wait_for(answer).is_ok());
+        }
     }
 
     impl Chain {
