@@ -40,6 +40,7 @@
 pub mod aggregate;
 pub mod bls;
 pub mod containers;
+pub mod durable;
 pub mod error;
 pub mod key;
 pub mod keystore;

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use libssz::{SszDecode, SszEncode};
 use verity_chain::beacon::helpers;
+use verity_crypto::durable::{self, Outlasts};
 use verity_crypto::kzg::BYTES_PER_BLOB;
 use verity_types::beacon::{
     ExecutionPayloadEnvelope, KzgProof, NUMBER_OF_COLUMNS, SignedExecutionPayloadEnvelope,
@@ -154,10 +155,8 @@ impl File {
     }
 
     pub fn write(&self, payload: &Payload) -> std::io::Result<()> {
-        let mut beside = self.0.as_os_str().to_owned();
-        beside.push(".tmp");
-        std::fs::write(&beside, payload.to_bytes())?;
-        std::fs::rename(&beside, &self.0)
+        let bytes = payload.to_bytes();
+        durable::replace(&durable::Os, &self.0, &bytes, Outlasts::Process)
     }
 
     /// Puts `signature` behind `payload`, which was written before.

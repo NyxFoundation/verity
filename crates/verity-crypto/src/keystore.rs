@@ -46,6 +46,7 @@ use serde::Deserialize;
 use verity_types::{Bytes52, ValidatorIndex};
 
 use crate::containers::PublicKey;
+use crate::durable::{self, Outlasts};
 use crate::error::KeyLoadError;
 use crate::key::SecretKey;
 use crate::scheme::Role;
@@ -167,17 +168,16 @@ fn load_role(
 
 /// Rewrites one role's secret key file, atomically.
 ///
-/// This is how an advanced key becomes durable. It is written to a temporary file beside the
-/// original and renamed over it, so a crash mid-write leaves the previous key intact rather
-/// than a truncated one: a stale key costs preparation work after a restart, a truncated one
-/// costs the validator its duties.
+/// This is how an advanced key becomes durable ([`durable::replace`]): a crash or a power cut
+/// mid-write leaves the previous key intact rather than a truncated one. A stale key costs
+/// preparation work after a restart, a truncated one costs the validator its duties.
 ///
 /// The layout is the loader's, so the writer lives beside it — a caller that had to spell the
 /// file name itself would be a second place the naming convention is known.
 ///
 /// # Errors
 ///
-/// [`KeyLoadError::Unwritable`] when the temporary file cannot be written or renamed. The
+/// [`KeyLoadError::Unwritable`] when the file cannot be replaced. The
 /// caller should log it and carry on: the advanced key in memory is unaffected, and nothing
 /// about the no-reuse guarantee is written to disk in the first place.
 pub fn persist_secret_key(
@@ -187,15 +187,13 @@ pub fn persist_secret_key(
     secret: &SecretKey,
 ) -> Result<(), KeyLoadError> {
     let path = key_file(key_directory, index, role, "sk");
-    let temporary = path.with_extension("ssz.tmp");
-
-    let unwritable = |path: &Path, error: std::io::Error| KeyLoadError::Unwritable {
-        path: path.to_path_buf(),
-        reason: error.to_string(),
-    };
-
-    fs::write(&temporary, secret.to_ssz_bytes()).map_err(|error| unwritable(&temporary, error))?;
-    fs::rename(&temporary, &path).map_err(|error| unwritable(&path, error))
+    let bytes = secret.to_ssz_bytes();
+    durable::replace(&durable::Os, &path, &bytes, Outlasts::PowerCut).map_err(|error| {
+        KeyLoadError::Unwritable {
+            path,
+            reason: error.to_string(),
+        }
+    })
 }
 
 fn key_file(key_directory: &Path, index: ValidatorIndex, role: Role, half: &str) -> PathBuf {
