@@ -59,9 +59,13 @@ toolchain and build cache live.
 ## Host build requirements
 
 Beyond the Rust toolchain, which `rust-toolchain.toml` pins and `rustup` installs on its own,
-a Rust build needs two things from the host. Both come from `verity-db`'s RocksDB dependency,
-which is compiled from source rather than linked against a system library:
+a Rust build needs three things from the host. The last two come from `verity-db`'s RocksDB
+dependency, which is compiled from source rather than linked against a system library:
 
+- **Lean, through [elan](https://github.com/leanprover/elan).** `verity-ssz-sys` generates the
+  beacon containers' SSZ functions with a Lean program. elan fetches the right Lean version by
+  itself. The first build makes the generator, which downloads Lean's libraries and takes minutes; set
+  `VERITY_SSZ_GEN_DIR` to a directory of your own to share the result between worktrees.
 - **A C++ toolchain.** `librocksdb-sys` builds RocksDB itself, plus `lz4-sys`.
 - **libclang.** `librocksdb-sys` generates its FFI bindings with bindgen on every build, in
   `bindgen-runtime` mode, which loads `libclang` dynamically. On Debian and Ubuntu this is

@@ -1,6 +1,6 @@
 ---
 title: Verity Architecture
-last_updated: 2026-09-11
+last_updated: 2027-01-02
 tags:
   - architecture
   - verification-boundary
@@ -59,7 +59,9 @@ verification frontier moves; see [boundary migration](#boundary-migration).
   [capability contracts](#capability-contracts), so Verity Consensus receives precomputed roots and
   verified signatures rather than recomputing or trusting them itself. That is a placement, not a
   contract: were a Lean-verified serialization to satisfy the same contract across the FFI seam, Verified Core
-  would compute those roots itself and Runtime Shell's consumers would not change.
+  would compute those roots itself and Runtime Shell's consumers would not change. The beacon
+  containers already validate and hash through assembly proved in Lean (`verity-ssz-sys`, below);
+  it runs in this zone, because the Rust that calls it is not proved.
 
 - **I/O Edge — Rust, concurrent.** The only place where concurrency and the outside world
   live: networking, the slot clock, validator duties, RPC, metrics, and node orchestration. Bounded
@@ -142,7 +144,7 @@ sequenceDiagram
 This layout is the **target** shape. The kickoff decision of 2026-07-22 was to start from a
 single `verity-consensus` crate and split only when a second crate earned its existence; that
 split has since happened, crate by crate, and the workspace now holds `verity-types`,
-`verity-chain`, `verity-crypto`, `verity-db`, `verity-p2p`, `verity-validator`, `verity-node`,
+`verity-ssz-sys`, `verity-chain`, `verity-crypto`, `verity-db`, `verity-p2p`, `verity-validator`, `verity-node`,
 `verity-rpc`, `verity-metrics`, and the `verity` binary. What is still ahead is named as such
 below.
 
@@ -162,12 +164,22 @@ upstream Lean library name per Rust's `-sys` convention.
   Serialization capability (SSZ encode / decode, `hash_tree_root`) is *currently* satisfied by an
   external SSZ library behind an adapter in Runtime Shell; the contract (typed value ↔ bytes / root) is stable
   whether that implementation is the external Rust library or a Lean implementation reached over FFI.
-  Foundational; depended on by every other crate.
+  Foundational; depended on by every other crate. For the top-level beacon containers,
+  `beacon::ssz` validates encodings and takes roots through `verity-ssz-sys`; libssz still reads
+  and writes every value, and serves the lean containers alone. The beacon state's root is
+  updated from the last one: the trees of its validators and balances are kept.
+- `verity-ssz-sys` — the code [ssz-asm](https://github.com/NyxFoundation/ssz-asm) generates for the
+  beacon containers: an encoding validator and a `hash_tree_root` per container and fork, in assembly for
+  x86-64 Linux, AArch64 Linux and AArch64 macOS, proved in Lean against the SSZ specification.
+  The only crate that allows `unsafe` today, and only in the generated bindings. Not proved: the
+  Rust around the assembly, libssz's own reading and writing, the transcription of the
+  declarations, and, on AArch64, the SHA-256 routine that uses the processor's SHA instructions.
+  See [beacon-ssz.md](https://github.com/NyxFoundation/verity/blob/develop/docs/design/beacon-ssz.md).
 - `verity-consensus-sys` — raw FFI bindings to Verity Consensus, which is built and proven in
   [formal-leanSpec](https://github.com/NyxFoundation/formal-leanSpec) and consumed here as a static
   library: Verity Consensus is the compiled, exported subset of that repository's Lean model — the
   intended mechanism is a dedicated export target (`VerityConsensus`) holding the `@[export]`
-  wrappers over the model. Confines all `unsafe`. Named after that export target. It is the
+  wrappers over the model. Confines the `unsafe` of that seam. Named after that export target. It is the
   swappable backend behind the
   [capability contracts](#capability-contracts): its exported function set is exactly *whatever Verified Core
   currently hosts*, and is expected to expand or contract as the frontier moves.
@@ -215,7 +227,7 @@ upstream Lean library name per Rust's `-sys` convention.
   serves them all. A leaf crate; the crate that owns each collection event records into it.
 
 Layer mapping: **Verified Core** = Verity Consensus (the compiled export subset of formal-leanSpec, not a Cargo crate); **Runtime Shell** = `verity-consensus-sys`,
-`verity-types`, `verity-chain`, `verity-crypto`, `verity-db`; **I/O Edge** = `verity-p2p`,
+`verity-ssz-sys`, `verity-types`, `verity-chain`, `verity-crypto`, `verity-db`; **I/O Edge** = `verity-p2p`,
 `verity-validator`, `verity-node`, `verity-rpc`, `verity-metrics`, `verity` (binary).
 
 ```mermaid
@@ -233,6 +245,7 @@ flowchart TB
         CRYPTO["verity-crypto"]
         DB["verity-db"]
         TYPES["verity-types"]
+        SSZSYS["verity-ssz-sys"]
         SYS["verity-consensus-sys"]
     end
     subgraph ZA["Verified Core · Verity Consensus"]
@@ -252,6 +265,7 @@ flowchart TB
     CHAIN --> SYS
     SYS ==> LEAN
     CHAIN --> DB
+    TYPES --> SSZSYS
     CHAIN --> TYPES
     CRYPTO --> TYPES
     DB --> TYPES
@@ -437,7 +451,7 @@ already in the design:
 
 | Capability | Today | Anticipated move | Trigger | Effect |
 |---|---|---|---|---|
-| SSZ / `hash_tree_root` | Runtime Shell | Runtime Shell → Verified Core | A Lean-verified merkleization becomes available | Verified Core computes its own roots; "Verity Consensus receives precomputed roots" no longer holds; `verity-types` calls inward to Verified Core for the `Serialization` contract |
+| SSZ / `hash_tree_root` | Runtime Shell; beacon containers through proved assembly | Runtime Shell → Verified Core | A Lean-verified merkleization becomes available | Verified Core computes its own roots; "Verity Consensus receives precomputed roots" no longer holds; `verity-types` calls inward to Verified Core for the `Serialization` contract |
 | Fork choice | Verified Core (decision) + Runtime Shell (`Store`) | — | — | The worked example of a capability split across the boundary: a pure decision in Verified Core over a mutable `Store` owned in Runtime Shell |
 | Proposer selection | Runtime Shell (pure function, chain-side) | Runtime Shell → Verified Core (candidate) | Verified in Lean and pulled into the export set | Same pattern as SSZ: a pure decision whose shape is already what the core requires |
 

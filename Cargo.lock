@@ -5643,6 +5643,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "ssz-asm"
+version = "0.1.0"
+source = "git+https://github.com/NyxFoundation/ssz-asm?rev=5704f301b67a48371a021f20ac68ce634966a942#5704f301b67a48371a021f20ac68ce634966a942"
+dependencies = [
+ "ssz-asm-derive",
+]
+
+[[package]]
+name = "ssz-asm-build"
+version = "0.1.0"
+source = "git+https://github.com/NyxFoundation/ssz-asm?rev=5704f301b67a48371a021f20ac68ce634966a942#5704f301b67a48371a021f20ac68ce634966a942"
+
+[[package]]
+name = "ssz-asm-derive"
+version = "0.1.0"
+source = "git+https://github.com/NyxFoundation/ssz-asm?rev=5704f301b67a48371a021f20ac68ce634966a942#5704f301b67a48371a021f20ac68ce634966a942"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6305,6 +6328,7 @@ dependencies = [
  "sha3 0.10.9",
  "snap",
  "verity-crypto",
+ "verity-ssz-sys",
  "verity-types",
 ]
 
@@ -6423,6 +6447,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "verity-ssz-sys"
+version = "0.0.0"
+dependencies = [
+ "ssz-asm",
+ "ssz-asm-build",
+]
+
+[[package]]
 name = "verity-types"
 version = "0.0.0"
 dependencies = [
@@ -6434,6 +6466,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "verity-ssz-sys",
 ]
 
 [[package]]

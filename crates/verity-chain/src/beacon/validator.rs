@@ -30,8 +30,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use libssz_merkle::HashTreeRoot;
 use libssz_types::{ProgressiveBitlist, SszBitvector};
+use verity_types::beacon::ssz::BeaconSsz;
 use verity_types::beacon::{
     Attestation, AttestationData, BeaconBlock, BeaconBlockBody, BeaconState, Checkpoint, Epoch,
     ExecutionAddress, ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope,
@@ -89,7 +89,7 @@ impl Signing {
 
     /// `compute_signing_root(object, get_domain(state, domain_type, epoch))`.
     #[must_use]
-    pub fn root(&self, domain_type: u8, epoch: Epoch, object: &impl HashTreeRoot) -> Bytes32 {
+    pub fn root(&self, domain_type: u8, epoch: Epoch, object: &impl BeaconSsz) -> Bytes32 {
         let version = if epoch < self.fork.epoch {
             self.fork.previous_version
         } else {

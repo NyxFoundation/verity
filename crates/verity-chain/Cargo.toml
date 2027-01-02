@@ -33,6 +33,7 @@ verity-types.workspace = true
 # (`tests/beacon_spec_*.rs`): the vectors carry real BLS signatures and KZG proofs, are
 # snappy-compressed, and are described in YAML. The library itself still links none of them.
 [dev-dependencies]
+verity-ssz-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true

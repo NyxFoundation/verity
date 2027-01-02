@@ -11,8 +11,8 @@ repository = "https://github.com/NyxFoundation/verity"
 authors = ["Nyx Foundation"]
 
 # Lints are defined once here and inherited by every crate via `[lints] workspace = true`.
-# `unsafe_code` is denied workspace-wide; per docs/src/reference/architecture.md the only crate allowed to opt back
-# in is `verity-consensus-sys` (the FFI boundary), which will override this locally when it lands.
+# `unsafe_code` is denied workspace-wide; per docs/src/reference/architecture.md only the FFI boundary may opt back
+# in: `verity-ssz-sys` (the generated SSZ assembly) does, and `verity-consensus-sys` will when it lands.
 [workspace.lints.rust]
 unsafe_code = "deny"
 # `cfg(kani)` is set by `cargo kani`, not by cargo, so it is unknown to the stable toolchain the
@@ -108,6 +108,12 @@ libssz = "0.3.0"
 libssz-derive = "0.3.0"
 libssz-merkle = "0.3.0"
 libssz-types = "0.3.0"
+# The beacon containers' proved SSZ: validation and Merkleization in assembly generated from
+# Lean, with theorems against the SSZ specification in EthLib (`verity-ssz-sys`,
+# `verity_types::beacon::ssz`). The lean client does not use it. `verity-ssz-sys`'s build
+# script builds the generator from this same revision.
+ssz-asm = { git = "https://github.com/NyxFoundation/ssz-asm", rev = "5704f301b67a48371a021f20ac68ce634966a942", version = "0.1.0" }
+ssz-asm-build = { git = "https://github.com/NyxFoundation/ssz-asm", rev = "5704f301b67a48371a021f20ac68ce634966a942", version = "0.1.0" }
 
 # --- Networking ----------------------------------------------------------------------------
 # Upstream rust-libp2p, unforked. `default-features = false` keeps the transport set to what the
@@ -257,6 +263,7 @@ base64 = "0.22"
 # `version` is redundant for a path dependency inside the workspace, but omitting it leaves a
 # wildcard requirement, which `deny.toml` bans for the same reason it bans one on a git
 # dependency: nothing in the manifest then states what the dependent was built against.
+verity-ssz-sys = { path = "crates/verity-ssz-sys", version = "0.0.0" }
 verity-types = { path = "crates/verity-types", version = "0.0.0" }
 verity-chain = { path = "crates/verity-chain", version = "0.0.0" }
 verity-crypto = { path = "crates/verity-crypto", version = "0.0.0" }

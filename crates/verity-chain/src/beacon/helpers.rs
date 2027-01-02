@@ -4,9 +4,9 @@
 //! Validator indices are bare `u64`s inside this module and wrapped only where a container
 //! field requires the newtype.
 
-use libssz_merkle::{HashTreeRoot, Sha2Hasher};
 use libssz_types::{ProgressiveList, SszVector};
 use sha2::{Digest, Sha256};
+use verity_types::beacon::ssz::{self, BeaconSsz};
 use verity_types::beacon::{
     BeaconState, BuilderPendingPayment, Epoch, PendingDeposit, Validator, Version,
     compute_fork_data_root,
@@ -147,8 +147,8 @@ pub fn sha256(parts: &[&[u8]]) -> Bytes32 {
 
 /// `hash_tree_root`.
 #[must_use]
-pub fn root(value: &impl HashTreeRoot) -> Bytes32 {
-    value.hash_tree_root(&Sha2Hasher)
+pub fn root(value: &impl BeaconSsz) -> Bytes32 {
+    ssz::hash_tree_root(value)
 }
 
 /// A list index from a specification `uint64`.
@@ -215,7 +215,7 @@ pub fn domain(state: &BeaconState, domain_type: u8, epoch: Epoch) -> Bytes32 {
 
 /// `compute_signing_root`: the root of `SigningData { object_root, domain }`.
 #[must_use]
-pub fn signing_root(object: &impl HashTreeRoot, domain: Bytes32) -> Bytes32 {
+pub fn signing_root(object: &impl BeaconSsz, domain: Bytes32) -> Bytes32 {
     sha256(&[&root(object), &domain])
 }
 

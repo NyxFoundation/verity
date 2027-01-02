@@ -57,7 +57,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use libssz::{SszDecode, SszEncode};
+use libssz::SszEncode;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use verity_chain::beacon::fork_choice::{PARENT_PAYLOAD_UNVERIFIED, UNKNOWN_PARENT};
@@ -72,6 +72,7 @@ use verity_p2p::beacon::{
 };
 use verity_p2p::multiaddr::Protocol;
 use verity_p2p::{Multiaddr, PeerId, identity::Keypair};
+use verity_types::beacon::ssz::{self, BeaconSsz};
 use verity_types::beacon::{ExecutionAddress, ForkDigest, SignedBeaconBlock};
 use verity_types::{Bytes32, Slot};
 
@@ -919,13 +920,13 @@ impl Conversation {
         }
     }
 
-    fn decode<T: SszDecode>(
+    fn decode<T: BeaconSsz>(
         &self,
         kind: GossipKind,
         source: PeerId,
         payload: &[u8],
     ) -> Result<T, Invalid> {
-        let Ok(message) = T::from_ssz_bytes(payload) else {
+        let Ok(message) = ssz::decode::<T>(payload) else {
             BeaconCounters::bump(&self.counters.gossip_undecodable);
             tracing::warn!(?kind, bytes = payload.len(), %source, "undecodable gossip");
             return Err(UNDECODABLE);

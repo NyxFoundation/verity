@@ -320,13 +320,18 @@ pub(crate) fn decode<T: SszDecode>(
     url: &str,
     what: &str,
 ) -> Result<T, CheckpointError> {
-    T::from_ssz_bytes(bytes).map_err(|_| CheckpointError::Rejected {
+    T::from_ssz_bytes(bytes).map_err(|_| undecodable(bytes, url, what))
+}
+
+/// The refusal of a payload that is not the SSZ it should be.
+pub(crate) fn undecodable(bytes: &[u8], url: &str, what: &str) -> CheckpointError {
+    CheckpointError::Rejected {
         url: url.to_string(),
         reason: format!(
             "the {what} payload is not SSZ this build can read ({} bytes)",
             bytes.len()
         ),
-    })
+    }
 }
 
 /// leanSpec's own structural check on a downloaded state.

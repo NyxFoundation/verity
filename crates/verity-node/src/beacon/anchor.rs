@@ -7,14 +7,14 @@
 //! What can be checked is checked — that it is a Gloas state of this network, on an epoch
 //! boundary, and that the block served with it is the block the state names.
 
-use libssz_merkle::{HashTreeRoot, Sha2Hasher};
 use verity_p2p::beacon::Status;
 use verity_types::beacon::preset::SLOTS_PER_EPOCH;
+use verity_types::beacon::ssz::{self, BeaconSsz};
 use verity_types::beacon::{BeaconState, Epoch, ForkDigest, SignedBeaconBlock};
 use verity_types::{Bytes32, Slot, ZERO_HASH};
 
 use super::config::{NetworkSpec, epoch_of};
-use crate::sync::checkpoint::{CheckpointError, decode, fetch, http_client};
+use crate::sync::checkpoint::{CheckpointError, fetch, http_client, undecodable};
 
 /// Beacon API: the finalized state, as SSZ.
 pub const FINALIZED_STATE_ENDPOINT: &str = "/eth/v2/debug/beacon/states/finalized";
@@ -57,7 +57,7 @@ impl Anchor {
         spec: &NetworkSpec,
     ) -> Result<Self, String> {
         let anchor = Self::of_state(state, spec)?;
-        if block.message.hash_tree_root(&Sha2Hasher) != anchor.block_root {
+        if ssz::hash_tree_root(&block.message) != anchor.block_root {
             return Err(format!(
                 "the finalized block (slot {}) is not the block the finalized state names \
                  (slot {})",
@@ -108,9 +108,9 @@ impl Anchor {
         // The block root is the root of the completed header.
         let mut header = state.latest_block_header;
         if header.state_root == ZERO_HASH {
-            header.state_root = state.hash_tree_root(&Sha2Hasher);
+            header.state_root = ssz::hash_tree_root(state);
         }
-        let block_root = header.hash_tree_root(&Sha2Hasher);
+        let block_root = ssz::hash_tree_root(&header);
 
         Ok(Self {
             genesis_time: state.genesis_time,
@@ -147,6 +147,11 @@ impl Anchor {
             earliest_available_slot: self.block_slot,
         }
     }
+}
+
+/// The container a checkpoint endpoint served.
+fn decode<T: BeaconSsz>(bytes: &[u8], url: &str, what: &str) -> Result<T, CheckpointError> {
+    ssz::decode(bytes).map_err(|_| undecodable(bytes, url, what))
 }
 
 /// Fetches the finalized state and block from the beacon node at `url` and derives the

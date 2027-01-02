@@ -9,11 +9,10 @@
 //! `specs/fulu/beacon-chain.md` (`compute_fork_digest`) at `v1.7.0`.
 
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
-use libssz_merkle::{HashTreeRoot, Sha2Hasher};
 use sha2::{Digest, Sha256};
 
 use super::misc::Epoch;
-use super::{ForkDigest, Version};
+use super::{ForkDigest, Version, ssz};
 use crate::primitives::Bytes32;
 
 /// The pair a fork-data root commits to.
@@ -40,11 +39,10 @@ pub fn compute_fork_data_root(
     current_version: Version,
     genesis_validators_root: Bytes32,
 ) -> Bytes32 {
-    ForkData {
+    ssz::hash_tree_root(&ForkData {
         current_version,
         genesis_validators_root,
-    }
-    .hash_tree_root(&Sha2Hasher)
+    })
 }
 
 /// `compute_fork_digest` for an epoch at or after Fulu: the fork-data root masked with the
