@@ -65,6 +65,9 @@ pub enum PublishError {
     InsufficientPeers,
     /// The exact message is already in the duplicate cache.
     Duplicate,
+    /// The data column is out already, from a peer or from here. Nothing is the matter:
+    /// whoever has a block's blobs makes the same columns.
+    ColumnOut,
     /// The payload exceeds the transmit cap.
     PayloadTooLarge,
     /// Any other gossipsub-internal failure.
@@ -90,6 +93,7 @@ impl std::fmt::Display for PublishError {
         match self {
             Self::InsufficientPeers => write!(f, "no mesh peer subscribed to the topic"),
             Self::Duplicate => write!(f, "message already published"),
+            Self::ColumnOut => write!(f, "data column already out"),
             Self::PayloadTooLarge => write!(f, "payload exceeds the transmit cap"),
             Self::Other(e) => write!(f, "publish failed: {e}"),
             Self::ServiceStopped => write!(f, "network service stopped"),
@@ -190,6 +194,7 @@ mod tests {
         let publish = [
             PublishError::InsufficientPeers,
             PublishError::Duplicate,
+            PublishError::ColumnOut,
             PublishError::PayloadTooLarge,
             PublishError::Other("mesh".to_string()),
             PublishError::ServiceStopped,

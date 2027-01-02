@@ -22,7 +22,7 @@
 //! - **Data-column requests are events too**, answered through [`BeaconHandle::respond`]:
 //!   the columns are the chain's to give.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -39,16 +39,20 @@ use verity_types::beacon::ForkDigest;
 use super::BeaconConfig;
 use super::behaviour::{Behaviour, BehaviourEvent};
 use super::messages::{MetaData, Protocol, Request, Response, Status};
-use super::topic::GossipTopic;
+use super::topic::{GossipKind, GossipTopic};
 use super::waggle::{ObjectPieces, Waggle};
 use crate::config::MAX_PAYLOAD_SIZE;
 use crate::error::{BuildError, CommandError, PublishError, RequestError};
+use crate::gossip::message_id::compute_message_id;
 use crate::reqresp::messages::{ErrorCode, MALFORMED_REQUEST};
 use crate::service::{
     ConnectFailure, Direction, DisconnectReason, NetworkCounters, NetworkEvents, NetworkTask,
     event_channels, log_another_connection, log_connection_lost,
 };
 use crate::wire::snappy::{compress_block, decompress_block};
+
+/// How many data columns are remembered as being out already: eight blocks' worth.
+const COLUMNS_REMEMBERED: usize = 1024;
 
 /// The channel an inbound request is answered on.
 pub type StatusChannel = request_response::ResponseChannel<Response>;
@@ -267,6 +271,12 @@ impl BeaconHandle {
 
     /// Publishes uncompressed SSZ bytes this node originated on `topic`. A topic the node
     /// has not joined is reached through the peers that have.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError::ColumnOut`] for a data column that a peer sent or that was published
+    /// before; any other message of which that is so is a [`PublishError::Duplicate`], and
+    /// gossipsub warns of it. So is a column that came and was refused: it went no further.
     pub async fn publish(&self, topic: GossipTopic, payload: Vec<u8>) -> Result<(), PublishError> {
         let (reply, response) = oneshot::channel();
         self.commands
@@ -383,6 +393,7 @@ pub async fn spawn(
         control_events: control_tx,
         pending: HashMap::new(),
         topics: config.topics,
+        columns: VecDeque::new(),
         metadata: config.metadata,
         waggle,
         counters: Arc::clone(&counters),
@@ -447,6 +458,9 @@ struct Service {
         HashMap<(Protocol, OutboundRequestId), oneshot::Sender<Result<Response, RequestError>>>,
     /// The gossip topics joined.
     topics: Vec<GossipTopic>,
+    /// The data columns that are out, newest first: those a peer sent, unless they were
+    /// refused, and those published here.
+    columns: VecDeque<MessageId>,
     metadata: MetaData,
     waggle: Waggle,
     counters: Arc<NetworkCounters>,
@@ -576,12 +590,26 @@ impl Service {
         if payload.len() > MAX_PAYLOAD_SIZE {
             return Err(PublishError::PayloadTooLarge);
         }
-        self.swarm
+        let (name, data) = (topic.to_string(), compress_block(payload));
+        let is_column = matches!(topic.kind, GossipKind::DataColumnSidecar(_));
+        // Gossipsub would refuse it too, and warn of each.
+        if is_column && self.columns.contains(&compute_message_id(&name, &data)) {
+            return Err(PublishError::ColumnOut);
+        }
+        let id = self
+            .swarm
             .behaviour_mut()
             .gossipsub
-            .publish(IdentTopic::new(topic.to_string()), compress_block(payload))
-            .map(|_| ())
-            .map_err(PublishError::from)
+            .publish(IdentTopic::new(name), data)?;
+        if is_column {
+            self.remember_column(id);
+        }
+        Ok(())
+    }
+
+    fn remember_column(&mut self, id: MessageId) {
+        self.columns.truncate(COLUMNS_REMEMBERED - 1);
+        self.columns.push_front(id);
     }
 
     /// Tells gossipsub what became of a message it is holding.
@@ -589,6 +617,8 @@ impl Service {
         let acceptance = if accept {
             MessageAcceptance::Accept
         } else {
+            // It is not out: gossipsub lets go of it, and takes no second one.
+            self.columns.retain(|column| column != id);
             MessageAcceptance::Ignore
         };
         // `false` is a verdict that came after the message left the cache: nothing is
@@ -771,6 +801,9 @@ impl Service {
         if self.events.try_send(event).is_err() {
             self.counters.gossip_dropped.fetch_add(1, Ordering::Relaxed);
             return false;
+        }
+        if matches!(topic.kind, GossipKind::DataColumnSidecar(_)) {
+            self.remember_column(id.clone());
         }
         true
     }

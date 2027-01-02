@@ -11,6 +11,7 @@ use verity_chain::beacon::das;
 use verity_chain::beacon::fork_choice::PAYLOAD_DUE_BPS;
 use verity_chain::beacon::gossip::SEEN;
 use verity_crypto::kzg::Kzg;
+use verity_p2p::PublishError;
 use verity_p2p::beacon::{BeaconHandle, GossipKind, GossipTopic};
 use verity_types::Slot;
 use verity_types::beacon::{
@@ -329,18 +330,29 @@ impl Reveal {
         if sidecars.is_empty() {
             return;
         }
-        let mut published = 0usize;
+        let (mut published, mut out_already, mut without_peer) = (0usize, 0usize, 0usize);
         for sidecar in sidecars {
-            // A subnet none of this node's peers is on has nobody to publish to.
             let topic = self.topic(GossipKind::DataColumnSidecar(sidecar.index as u8));
-            if self.network.publish(topic, sidecar.to_ssz()).await.is_ok() {
-                published += 1;
+            match self.network.publish(topic, sidecar.to_ssz()).await {
+                Ok(()) => published += 1,
+                // A peer whose execution client had the blobs was first.
+                Err(PublishError::ColumnOut) => out_already += 1,
+                // A subnet none of this node's peers is on has nobody to publish to.
+                Err(PublishError::InsufficientPeers) => without_peer += 1,
+                Err(error) => tracing::warn!(
+                    slot = self.payload.slot().0,
+                    index = sidecar.index,
+                    %error,
+                    "data column not published"
+                ),
             }
         }
         tracing::info!(
             slot = self.payload.slot().0,
             blobs = self.payload.blobs.len(),
             published,
+            out_already,
+            without_peer,
             "data columns published"
         );
     }
