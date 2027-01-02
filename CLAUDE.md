@@ -445,6 +445,11 @@ The fork after Heze, on top of the Heze node and in the same modules. The design
 - **A leaf signs once.** The slashing-protection record has a fifth column, the next
   unused leaf, synced before each signature. Taking keys over from another signer needs
   `--xmss-first-leaf` above every leaf it used; nothing can check that.
+- **One process signs with a key** (`verity_crypto::lock`, `flock`): beacon locks the keys file
+  and `<record>.lock`, lean the public key file of each validator it loads, before reading what
+  is signed with. A lock stays with an inode, so never lock a file that `durable::replace`
+  replaces, and never remove `<record>.lock`. Whatever writes a key or the record holds the lock
+  until it has written. A lock that cannot be had stops the node: do not make that a warning.
 - **Silver's QUIC port (9001/udp) is not published to the host.** From the host, relay
   it: `docker run -d --network kt-<enclave> -p 19001:19001/udp alpine/socat -T 120
   UDP4-LISTEN:19001,fork,reuseaddr UDP4:<cl ip>:9001`, then `--peer

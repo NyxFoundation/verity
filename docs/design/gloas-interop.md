@@ -197,7 +197,9 @@ the gossip it validated, and finds its peers by discovery.*
     highest attestation source and target, signs only above them, and syncs the record to
     disk before the signature leaves. A validator it has never seen starts at the slot and
     epoch of first sight, so nothing another signer did earlier in that epoch can be
-    contradicted. It is not an EIP-3076 interchange and imports none.
+    contradicted. It is not an EIP-3076 interchange and imports none. The keys and the record
+    are locked for as long as the node runs, and a second node that is given either does not
+    start ([Validator Keys](../src/getting-started/validator-keys.md)).
 14. **What a validator here does not do.** Through stage 3 this list held aggregation,
     builders' bids, data-column sidecars and subnet subscription; stage 4 removed them
     (decisions 15 to 19). What is left: it never re-orgs as proposer (decision 10), it

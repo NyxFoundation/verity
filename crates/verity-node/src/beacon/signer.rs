@@ -35,6 +35,11 @@
 //! directory included ([`durable::replace`]): a power cut does not bring the one before back.
 //! A record that cannot be written means nothing is signed.
 //!
+//! What the record keeps from happening twice, a second process with the same keys would do
+//! again. So both files are locked before the record is read, and stay locked until the
+//! process ends ([`FileLock`]): the keys because two records can be given for them, and the
+//! record, through a file beside it, because the keys can be given from a copy.
+//!
 //! A block's payload is signed after the block went out, and only for the block the record has
 //! last ([`Signer::sign_payload`]). Two payloads for one slot would take two blocks.
 //!
@@ -51,6 +56,7 @@ use core::ops::RangeInclusive;
 use verity_chain::beacon::xmss::message;
 use verity_crypto::bls::SecretKey;
 use verity_crypto::durable::{self, Disk, Outlasts};
+use verity_crypto::lock::FileLock;
 use verity_crypto::{vrf, xmss};
 use verity_types::beacon::xmss::deposit_pubkey;
 use verity_types::beacon::{
@@ -108,6 +114,8 @@ pub struct Signer {
     records: HashMap<u64, Record>,
     path: PathBuf,
     disk: Box<dyn Disk>,
+    /// On the keys and on the record, for as long as anything can be signed.
+    _locks: Vec<FileLock>,
 }
 
 impl Signer {
@@ -118,8 +126,8 @@ impl Signer {
     ///
     /// # Errors
     ///
-    /// [`ConfigError`] when either file is unreadable or malformed, or the record cannot be
-    /// written.
+    /// [`ConfigError`] when either file is unreadable, malformed or another process's, or the
+    /// record cannot be written.
     pub fn load(
         keys_path: &Path,
         protection_path: &Path,
@@ -129,6 +137,11 @@ impl Signer {
     ) -> Result<Self, ConfigError> {
         let text =
             std::fs::read_to_string(keys_path).map_err(|error| unreadable(keys_path, error))?;
+        let protection_path = &resolved(protection_path)?;
+        let locks = vec![
+            FileLock::of(keys_path).map_err(ConfigError::Locked)?,
+            FileLock::beside(protection_path).map_err(ConfigError::Locked)?,
+        ];
         let mut keys = HashMap::new();
         let mut seeds = Vec::new();
         for (number, line) in text.lines().enumerate() {
@@ -241,8 +254,9 @@ impl Signer {
         let signer = Self {
             keys,
             records,
-            path: protection_path.to_path_buf(),
+            path: protection_path.clone(),
             disk: Box::new(durable::Os),
+            _locks: locks,
         };
         signer
             .persist()
@@ -412,6 +426,18 @@ fn unreadable(path: &Path, error: std::io::Error) -> ConfigError {
     }
 }
 
+/// The file `path` links to, or `path` when it is no link. A record replaced through a link
+/// would take the link's place, and who reads the file it linked to would find leaves unused
+/// that have signed.
+fn resolved(path: &Path) -> Result<PathBuf, ConfigError> {
+    match path.canonicalize() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            Ok(path.to_path_buf())
+        }
+        found => found.map_err(|error| unreadable(path, error)),
+    }
+}
+
 /// The records in the file at `path`; none when there is no file.
 fn read_records(path: &Path) -> Result<HashMap<u64, Record>, ConfigError> {
     let mut records = HashMap::new();
@@ -548,6 +574,8 @@ fn build(
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use verity_crypto::lock::LockError;
+
     use super::*;
 
     fn signer(directory: &Path, records: &[(u64, Record)]) -> Signer {
@@ -557,6 +585,7 @@ mod tests {
             records: records.iter().copied().collect(),
             path: directory.join("protection"),
             disk: Box::new(durable::Os),
+            _locks: Vec::new(),
         }
     }
 
@@ -607,6 +636,7 @@ mod tests {
             records: HashMap::from([(5, Record { leaf: 4, ..START })]),
             path: directory.path().join("protection"),
             disk: Box::new(durable::Os),
+            _locks: Vec::new(),
         };
 
         // A reveal is the slot's VRF proof and takes no leaf.
@@ -679,6 +709,54 @@ mod tests {
         let mut lost = signer(&directory.path().join("missing"), &[(5, START)]);
         assert!(lost.sign_block(5, Slot(500), &ROOT).is_none());
         assert_eq!(lost.records[&5], START);
+    }
+
+    /// As a node starts, with keys the registry does not know.
+    fn load(keys: &Path, record: &Path) -> Result<Signer, ConfigError> {
+        let state = crate::beacon::chain::genesis(0, [0; 48]);
+        Signer::load(keys, record, &state, Slot(1), &KeyRanges::default())
+    }
+
+    #[test]
+    fn should_not_start_on_the_keys_or_the_record_of_a_node_that_runs() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let file = |name: &str| directory.path().join(name);
+        std::fs::write(file("keys"), hex::encode([7; 32])).expect("keys");
+        std::fs::write(file("copy"), hex::encode([7; 32])).expect("keys");
+        std::os::unix::fs::symlink(file("record"), file("link")).expect("a link");
+        let refused = |keys: &str, record: &str| {
+            matches!(
+                load(&file(keys), &file(record)),
+                Err(ConfigError::Locked(LockError::InUse { .. }))
+            )
+        };
+
+        let first = load(&file("keys"), &file("record")).expect("the first");
+        assert!(refused("keys", "record"));
+        assert!(refused("keys", "another"));
+        assert!(refused("copy", "record"));
+        assert!(refused("copy", "link"));
+
+        drop(first);
+        load(&file("keys"), &file("record")).expect("the first is gone");
+    }
+
+    #[test]
+    fn should_replace_the_record_a_link_leads_to_and_not_the_link() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let file = |name: &str| directory.path().join(name);
+        std::fs::write(file("keys"), "").expect("keys");
+        std::fs::write(file("record"), "5 140 3 4\n").expect("a record");
+        std::os::unix::fs::symlink(file("record"), file("link")).expect("a link");
+
+        load(&file("keys"), &file("link")).expect("it starts");
+        assert!(file("link").is_symlink());
+        let text = std::fs::read_to_string(file("record")).expect("a record");
+        assert_eq!(text, "5 140 3 4 0\n");
+
+        // One that leads nowhere has lost its record.
+        std::fs::remove_file(file("record")).expect("there");
+        assert!(load(&file("keys"), &file("link")).is_err());
     }
 
     /// A file system that loses the power after so many steps, or refuses one of them. What
@@ -809,6 +887,7 @@ mod tests {
             records,
             path: PathBuf::from("keys/protection"),
             disk: Box::new(disk.clone()),
+            _locks: Vec::new(),
         };
         // As loading the keys does.
         signer.persist().ok();

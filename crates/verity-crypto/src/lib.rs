@@ -22,7 +22,8 @@
 //! because a call carries no memory of the last one. That guarantee is the validator duty
 //! loop's structure: block production runs once per slot at interval 0, and attestation is
 //! collapsed to one signature per slot by an in-memory already-attested set. Nothing about
-//! signing is persisted. See `docs/design/key-management.md`, Decision 1.
+//! signing is persisted. What this crate adds is that one process at a time has the keys
+//! ([`lock`]). See `docs/design/key-management.md`, Decision 1.
 //!
 //! # Two SSZ libraries meet here
 //!
@@ -45,6 +46,7 @@ pub mod error;
 pub mod key;
 pub mod keystore;
 pub mod kzg;
+pub mod lock;
 pub mod scheme;
 pub mod signature;
 pub mod vrf;
@@ -59,6 +61,6 @@ pub use containers::{
 };
 pub use error::{AggregationError, KeyLoadError, SignatureError};
 pub use key::SecretKey;
-pub use keystore::{RoleKeys, ValidatorKeys, persist_secret_key};
+pub use keystore::{RoleKeys, SecretKeyFile, ValidatorKeys};
 pub use scheme::{Role, epoch_for_slot};
 pub use signature::{sign, verify};

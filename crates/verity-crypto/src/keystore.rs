@@ -31,6 +31,12 @@
 //! roles when only one file is present, and that is precisely the dual-role reuse that
 //! breaks a key rather than costing a duty.
 //!
+//! # One process at a time
+//!
+//! A key directory is shared: on one machine every node of a devnet is given the same one and
+//! loads its own validators from it. So the lock that keeps a second process from signing with
+//! the same keys ([`crate::lock`]) is on each key and not on the directory.
+//!
 //! # What this cannot check
 //!
 //! Nothing here proves that a `_sk.ssz` file is the secret half of the `_pk.ssz` file beside
@@ -41,6 +47,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 use verity_types::{Bytes52, ValidatorIndex};
@@ -49,6 +56,7 @@ use crate::containers::PublicKey;
 use crate::durable::{self, Outlasts};
 use crate::error::KeyLoadError;
 use crate::key::SecretKey;
+use crate::lock::FileLock;
 use crate::scheme::Role;
 
 /// File name of the manifest inside the key directory.
@@ -61,6 +69,8 @@ pub struct RoleKeys {
     pub public: PublicKey,
     /// The secret key this node signs with.
     pub secret: SecretKey,
+    /// Where it is kept.
+    pub file: SecretKeyFile,
 }
 
 /// Everything one validator needs in order to perform both of its duties.
@@ -159,41 +169,65 @@ fn load_role(
         });
     }
 
-    let secret_path = key_file(key_directory, index, role, "sk");
-    let secret = SecretKey::from_ssz_bytes(&read(&secret_path)?)
-        .map_err(|()| KeyLoadError::MalformedKeyFile { path: secret_path })?;
+    let file = SecretKeyFile {
+        path: key_file(key_directory, index, role, "sk"),
+        _lock: Arc::new(FileLock::of(&public_path)?),
+        public_path,
+        public: public.clone(),
+    };
+    let secret = SecretKey::from_ssz_bytes(&read(&file.path)?).map_err(|()| {
+        KeyLoadError::MalformedKeyFile {
+            path: file.path.clone(),
+        }
+    })?;
 
-    Ok(RoleKeys { public, secret })
+    Ok(RoleKeys {
+        public,
+        secret,
+        file,
+    })
 }
 
-/// Rewrites one role's secret key file, atomically.
-///
-/// This is how an advanced key becomes durable ([`durable::replace`]): a crash or a power cut
-/// mid-write leaves the previous key intact rather than a truncated one. A stale key costs
-/// preparation work after a restart, a truncated one costs the validator its duties.
-///
-/// The layout is the loader's, so the writer lives beside it — a caller that had to spell the
-/// file name itself would be a second place the naming convention is known.
-///
-/// # Errors
-///
-/// [`KeyLoadError::Unwritable`] when the file cannot be replaced. The
-/// caller should log it and carry on: the advanced key in memory is unaffected, and nothing
-/// about the no-reuse guarantee is written to disk in the first place.
-pub fn persist_secret_key(
-    key_directory: &Path,
-    index: ValidatorIndex,
-    role: Role,
-    secret: &SecretKey,
-) -> Result<(), KeyLoadError> {
-    let path = key_file(key_directory, index, role, "sk");
-    let bytes = secret.to_ssz_bytes();
-    durable::replace(&durable::Os, &path, &bytes, Outlasts::PowerCut).map_err(|error| {
-        KeyLoadError::Unwritable {
-            path,
-            reason: error.to_string(),
+/// The file a secret key came from, and goes back to when it has advanced. While this is
+/// held no other process loads the key.
+#[derive(Debug, Clone)]
+pub struct SecretKeyFile {
+    path: PathBuf,
+    public_path: PathBuf,
+    public: PublicKey,
+    /// On the public key's file, which a node never replaces.
+    _lock: Arc<FileLock>,
+}
+
+impl SecretKeyFile {
+    /// Rewrites the file, atomically.
+    ///
+    /// This is how an advanced key becomes durable ([`durable::replace`]): a crash or a power
+    /// cut mid-write leaves the previous key intact rather than a truncated one. A stale key
+    /// costs preparation work after a restart, a truncated one costs the validator its duties.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyLoadError::Unwritable`] when the file cannot be replaced, and
+    /// [`KeyLoadError::Superseded`] when a new genesis put other keys in the directory: the
+    /// lock does not stop the generator, and nothing could tell later that the secret key is
+    /// not the public key's. The caller should log it and carry on: the advanced key in memory
+    /// is unaffected, and nothing about the no-reuse guarantee is written to disk in the first
+    /// place.
+    pub fn replace(&self, secret: &SecretKey) -> Result<(), KeyLoadError> {
+        if read_public_key(&self.public_path)? != self.public {
+            return Err(KeyLoadError::Superseded {
+                path: self.public_path.clone(),
+            });
         }
-    })
+        let bytes = secret.to_ssz_bytes();
+        durable::replace(&durable::Os, &self.path, &bytes, Outlasts::PowerCut).map_err(|error| {
+            KeyLoadError::Unwritable {
+                path: self.path.clone(),
+                reason: error.to_string(),
+            }
+        })
+    }
 }
 
 fn key_file(key_directory: &Path, index: ValidatorIndex, role: Role, half: &str) -> PathBuf {
@@ -340,6 +374,7 @@ mod tests {
     use super::{MANIFEST_FILE_NAME, decode_hex, load};
     use crate::containers::{Fp, HashDigest, Parameter, PublicKey};
     use crate::error::KeyLoadError;
+    use crate::lock::{FileLock, LockError};
     use crate::scheme::Role;
 
     /// A key directory that cleans itself up, so a failing test leaves nothing behind.
@@ -500,6 +535,52 @@ mod tests {
                 role: Role::Attestation,
             }
         );
+    }
+
+    /// A directory for two validators whose secret keys do not decode, which is as far as
+    /// loading gets once the locks are taken.
+    fn two_validators() -> TempDir {
+        let dir = key_dir();
+        let keys = [1, 2, 3, 4].map(public_key);
+        write(
+            &dir,
+            MANIFEST_FILE_NAME,
+            dual_key_manifest(&[
+                (keys[0].clone(), keys[1].clone()),
+                (keys[2].clone(), keys[3].clone()),
+            ]),
+        );
+        for (key, (index, role)) in keys.iter().zip([
+            (0, Role::Attestation),
+            (0, Role::Proposal),
+            (1, Role::Attestation),
+            (1, Role::Proposal),
+        ]) {
+            write(&dir, &pk_file_name(index, role), key.to_ssz());
+            write(&dir, &sk_file_name(index, role), b"not a secret key");
+        }
+        dir
+    }
+
+    #[test]
+    fn should_refuse_keys_another_process_holds_and_no_other_keys_of_the_directory() {
+        let dir = two_validators();
+        let path = dir.path().join(pk_file_name(0, Role::Attestation));
+        let held = FileLock::of(&path).expect("free");
+
+        assert_eq!(
+            load(dir.path(), &[ValidatorIndex(0)]).unwrap_err(),
+            KeyLoadError::Locked(LockError::InUse { path })
+        );
+        let past_the_lock = |index| {
+            matches!(
+                load(dir.path(), &[ValidatorIndex(index)]),
+                Err(KeyLoadError::MalformedKeyFile { .. })
+            )
+        };
+        assert!(past_the_lock(1));
+        drop(held);
+        assert!(past_the_lock(0));
     }
 
     #[test]

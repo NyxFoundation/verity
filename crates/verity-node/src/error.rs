@@ -8,6 +8,7 @@ use core::fmt;
 use std::path::PathBuf;
 
 use verity_chain::RejectionReason;
+use verity_crypto::lock::LockError;
 use verity_db::StorageError;
 use verity_metrics::MetricsError;
 use verity_p2p::BuildError;
@@ -34,6 +35,8 @@ pub enum ConfigError {
         /// What the parser objected to.
         reason: String,
     },
+    /// What this node would sign with is another process's, or cannot be kept from one.
+    Locked(LockError),
     /// A genesis public key is not 52 bytes of hex.
     MalformedKey {
         /// The validator whose entry is malformed.
@@ -80,6 +83,7 @@ impl fmt::Display for ConfigError {
             Self::Malformed { path, reason } => {
                 write!(f, "malformed {}: {reason}", path.display())
             }
+            Self::Locked(error) => write!(f, "{error}"),
             Self::MalformedBootnode {
                 source,
                 entry,

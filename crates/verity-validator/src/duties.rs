@@ -362,7 +362,7 @@ impl DutyService {
             if self.advancing.holds(index, role) {
                 continue;
             }
-            let copy = match self.keyring.duplicate(index, role) {
+            let (copy, file) = match self.keyring.duplicate(index, role) {
                 Ok(Some(copy)) => copy,
                 Ok(None) => continue,
                 Err(error) => {
@@ -377,11 +377,10 @@ impl DutyService {
                 slot = slot.0,
                 "advancing key preparation"
             );
-            let directory = self.keyring.directory().to_path_buf();
             self.advancing.insert(
                 index,
                 role,
-                tokio::task::spawn_blocking(move || advance(&directory, index, role, copy)),
+                tokio::task::spawn_blocking(move || advance(&file, index, role, copy)),
             );
         }
     }
