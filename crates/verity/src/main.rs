@@ -220,18 +220,27 @@ struct BeaconArgs {
     jwt_secret: Option<PathBuf>,
 
     /// File holding one BLS secret key per line, as hex: the validators to perform duties
-    /// for. In Izar a line is a leanXMSS seed and a VRF seed instead. Devnet key handling
-    /// — there is no keystore and no remote signer.
+    /// for. In Izar a line is a leanXMSS seed and a VRF seed instead, or the path is a
+    /// directory of ERC-8519 keystores (`<name>/voting-keystore.json` or `<name>.json`,
+    /// with their caches beside them). Devnet key handling — there is no remote signer.
     #[arg(long, value_name = "PATH", requires = "execution_endpoint")]
     validator_keys: Option<PathBuf>,
 
-    /// The leaves the network's leanXMSS keys are built over, `first:last`, both included.
-    /// A key's public key depends on it. Needed with seeds in `--validator-keys`.
+    /// Directory holding the password of each keystore of `--validator-keys`, in a file
+    /// named as the keystore is (`<name>`, or `<name>.txt`).
+    #[arg(long, value_name = "DIR", requires = "validator_keys")]
+    validator_secrets: Option<PathBuf>,
+
+    /// The leaves the network's leanXMSS keys are built over, `first:last`, both included:
+    /// `0:2^b-1`. A key's public key depends on it. Needed with seeds in
+    /// `--validator-keys`; with keystores, which say their own range, it is what allows a
+    /// pruned key, and a keystore over another range is refused.
     #[arg(long, value_name = "FIRST:LAST", requires = "validator_keys", value_parser = parse_range)]
     xmss_leaves: Option<RangeInclusive<u32>>,
 
     /// The slots the network's VRF trees are built over, `first:last`, both included. A
-    /// tree's root depends on it. Needed with seeds in `--validator-keys`.
+    /// tree's root depends on it. Needed with seeds in `--validator-keys`; with keystores
+    /// as `--xmss-leaves` is.
     #[arg(long, value_name = "FIRST:LAST", requires = "validator_keys", value_parser = parse_range)]
     vrf_slots: Option<RangeInclusive<u32>>,
 
@@ -430,6 +439,7 @@ async fn run_beacon(args: BeaconArgs) -> Result<(), verity_node::error::NodeErro
                 vrf_slots: args.vrf_slots.clone(),
                 first_leaf: args.xmss_first_leaf,
             },
+            secrets: args.validator_secrets.clone(),
             fee_recipient: args.fee_recipient.unwrap_or_default(),
             graffiti,
             target_gas_limit: args.target_gas_limit,

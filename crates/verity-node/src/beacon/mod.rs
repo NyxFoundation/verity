@@ -47,6 +47,7 @@ pub mod discovery;
 pub mod duties;
 pub mod engine;
 pub mod enr;
+pub mod keystore;
 pub mod range;
 pub mod signer;
 
@@ -206,10 +207,12 @@ pub struct EngineConfig {
 #[derive(Debug)]
 pub struct ValidatorConfig {
     /// File holding one BLS secret key per line, as hex — or, in Izar, a leanXMSS seed
-    /// and a VRF seed.
+    /// and a VRF seed. Or a directory of ERC-8519 keystores.
     pub keys: PathBuf,
     /// What keys made from seeds are built over, and where their unused leaves start.
     pub key_ranges: signer::KeyRanges,
+    /// The directory holding the passwords of keystores, when `keys` is a directory.
+    pub secrets: Option<PathBuf>,
     /// File the slashing-protection record is kept in. Created when absent.
     pub slashing_protection: PathBuf,
     /// Where a proposed payload's fees go.
@@ -375,6 +378,10 @@ impl BeaconNode {
                     &anchor_state,
                     current_slot,
                     &validator.key_ranges,
+                    &signer::Keystores {
+                        secrets: validator.secrets.clone(),
+                        chain_id: config.spec.deposit_chain_id,
+                    },
                 )
                 .map_err(NodeError::Config)?,
             ),

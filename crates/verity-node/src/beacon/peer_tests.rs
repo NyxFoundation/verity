@@ -31,6 +31,7 @@ fn spec() -> NetworkSpec {
             max_blobs_per_block: 9,
         },
         slot_duration_ms: SLOT_MS,
+        deposit_chain_id: None,
         chain: verity_chain::beacon::ChainConfig::default(),
     }
 }

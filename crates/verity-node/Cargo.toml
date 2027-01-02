@@ -19,8 +19,13 @@ publish = false
 #
 # `serde_json`, `hmac`, `sha2` and `base64` belong to the beacon node's Engine API client:
 # JSON-RPC bodies and the HS256 token that authenticates them.
+#
+# `aes`, `ctr`, `pbkdf2`, `scrypt` and `unicode-normalization` open a validator's keystore
+# (`beacon::keystore`, ERC-8519), with the `hmac` and `sha2` above.
 [dependencies]
+aes.workspace = true
 base64.workspace = true
+ctr.workspace = true
 discv5.workspace = true
 enr.workspace = true
 hex.workspace = true
@@ -28,15 +33,18 @@ hmac.workspace = true
 libssz.workspace = true
 libssz-merkle.workspace = true
 libssz-types.workspace = true
+pbkdf2.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
+scrypt.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+unicode-normalization.workspace = true
 verity-chain.workspace = true
 verity-crypto.workspace = true
 verity-db.workspace = true

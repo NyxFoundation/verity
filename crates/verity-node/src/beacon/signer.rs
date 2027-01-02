@@ -13,6 +13,16 @@
 //! built over a range — of leaves, of slots — that is the network's and that the public
 //! key and the VRF root depend on, so the operator names both ranges ([`KeyRanges`]).
 //!
+//! Or the path is a directory of ERC-8519 keystores ([`super::keystore`]), as the key
+//! tool of the devnets lays them out: `<name>/voting-keystore.json` — or `<name>.json` —
+//! with the password in a file `<name>` of a second directory ([`Keystores`]). A keystore
+//! says its own ranges; the operator's, when given, must be the same. Beside a keystore
+//! may lie its caches, `.xmsscache` and `.vrfcache` in place of `.json`: the nodes of one
+//! level of each tree, which spare the start the hashing of every leaf and slot. A cache
+//! is only a hint — what is built from it must be the key the keystore names, and one
+//! that is not read is replaced by building from the seed. A cache is written where none
+//! lies.
+//!
 //! # Leaves
 //!
 //! A leanXMSS leaf signs once: a second message at the same leaf lets anyone forge at it.
@@ -50,6 +60,7 @@ use verity_types::beacon::xmss::deposit_pubkey;
 use verity_types::beacon::{BeaconState, BlsSignature, Epoch, VrfProof, XmssSignature};
 use verity_types::{Bytes32, Slot};
 
+use super::keystore;
 use crate::error::ConfigError;
 
 /// The highest a validator has signed, and the next leaf of its leanXMSS key.
@@ -73,6 +84,15 @@ pub struct KeyRanges {
     /// never seen starts, and what one it has seen is moved up to. Absent means the first
     /// leaf of the range — keys nothing has signed with.
     pub first_leaf: Option<u32>,
+}
+
+/// What a directory of keystores is opened with.
+#[derive(Debug, Clone, Default)]
+pub struct Keystores {
+    /// The directory holding each keystore's password, in a file named as the keystore.
+    pub secrets: Option<PathBuf>,
+    /// The network's `DEPOSIT_CHAIN_ID`: a keystore of another network is refused.
+    pub chain_id: Option<u64>,
 }
 
 /// What one validator signs with.
@@ -105,7 +125,7 @@ impl Signer {
     /// Loads the keys in `keys_path`, binds each to its index in `state`, and opens the
     /// slashing-protection record at `protection_path`. `current_slot` is where a validator
     /// the record has never seen starts. `ranges` are what a line of two seeds is built
-    /// over.
+    /// over. A `keys_path` that is a directory holds keystores, opened with `keystores`.
     ///
     /// # Errors
     ///
@@ -117,6 +137,7 @@ impl Signer {
         state: &BeaconState,
         current_slot: Slot,
         ranges: &KeyRanges,
+        keystores: &Keystores,
     ) -> Result<Self, ConfigError> {
         let malformed = |path: &Path, reason: String| ConfigError::Malformed {
             path: path.to_path_buf(),
@@ -127,10 +148,52 @@ impl Signer {
             reason: error.to_string(),
         };
 
-        let text =
-            std::fs::read_to_string(keys_path).map_err(|error| unreadable(keys_path, error))?;
         let mut keys = HashMap::new();
         let mut seeds = Vec::new();
+        // [New in Izar:EIP8530] A directory of ERC-8519 keystores.
+        let text = if keys_path.is_dir() {
+            let files = keystore_files(keys_path, keystores.secrets.as_deref())
+                .map_err(|reason| malformed(keys_path, reason))?;
+            let Some(chain_id) = keystores.chain_id else {
+                return Err(malformed(
+                    keys_path,
+                    "keystores are of one network, and the network's configuration names no \
+                     DEPOSIT_CHAIN_ID"
+                        .to_string(),
+                ));
+            };
+            tracing::info!(count = files.len(), "opening the keystores");
+            for (file, built) in files.iter().zip(open_keystores(&files, chain_id, ranges)) {
+                let (key, tree) = built.map_err(|reason| malformed(&file.keystore, reason))?;
+                let public = deposit_pubkey(&key.public_key());
+                match state
+                    .validators
+                    .iter()
+                    .position(|validator| validator.pubkey == public)
+                {
+                    // The keystore's root is its tree's; the registry's must be it too.
+                    Some(index) if state.validators[index].vrf_root != tree.root() => {
+                        return Err(malformed(
+                            &file.keystore,
+                            format!(
+                                "the VRF root of the keystore is not the one validator \
+                                 {index} registered"
+                            ),
+                        ));
+                    }
+                    Some(index) => {
+                        keys.insert(index as u64, Key::Xmss(Box::new((key, tree))));
+                    }
+                    None => tracing::warn!(
+                        keystore = %file.keystore.display(),
+                        "a keystore's leanXMSS key is not in the validator registry; unused"
+                    ),
+                }
+            }
+            String::new()
+        } else {
+            std::fs::read_to_string(keys_path).map_err(|error| unreadable(keys_path, error))?
+        };
         for (number, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -417,6 +480,232 @@ impl Signer {
     }
 }
 
+/// A keystore of a directory, and where its password is.
+#[derive(Debug)]
+struct KeystoreFile {
+    keystore: PathBuf,
+    password: PathBuf,
+}
+
+/// The keystores of `directory`, in the order of their names: `<name>.json`, or the one
+/// `.json` file of a directory `<name>`, each with the password file `<name>` — or
+/// `<name>.txt` — of `secrets`.
+fn keystore_files(directory: &Path, secrets: Option<&Path>) -> Result<Vec<KeystoreFile>, String> {
+    let Some(secrets) = secrets else {
+        return Err(
+            "a directory of keystores needs the directory of their passwords: \
+             --validator-secrets"
+                .to_string(),
+        );
+    };
+    let is_keystore = |path: &Path| {
+        path.extension()
+            .is_some_and(|extension| extension == "json")
+    };
+    let listed = |path: &Path| -> Result<Vec<PathBuf>, String> {
+        let mut entries = std::fs::read_dir(path)
+            .and_then(|entries| {
+                entries
+                    .map(|entry| entry.map(|entry| entry.path()))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|error| format!("cannot list {}: {error}", path.display()))?;
+        entries.sort();
+        Ok(entries)
+    };
+    let mut files = Vec::new();
+    for entry in listed(directory)? {
+        let keystore = if entry.is_dir() {
+            let mut inside = listed(&entry)?;
+            inside.retain(|path| is_keystore(path));
+            match inside.len() {
+                0 => continue,
+                1 => inside.remove(0),
+                _ => return Err(format!("{} holds more than one keystore", entry.display())),
+            }
+        } else if is_keystore(&entry) {
+            entry.clone()
+        } else {
+            continue;
+        };
+        let name = if entry.is_dir() {
+            entry.file_name()
+        } else {
+            entry.file_stem()
+        };
+        let Some(name) = name else { continue };
+        let password = [secrets.join(name), secrets.join(name).with_extension("txt")]
+            .into_iter()
+            .find(|path| path.is_file())
+            .ok_or_else(|| {
+                format!(
+                    "no password for {} in {}",
+                    keystore.display(),
+                    secrets.display()
+                )
+            })?;
+        files.push(KeystoreFile { keystore, password });
+    }
+    if files.is_empty() {
+        return Err("the directory holds no keystore".to_string());
+    }
+    Ok(files)
+}
+
+/// The key and the tree of each keystore, opened and built on every core: a password
+/// alone takes a second to verify.
+fn open_keystores(
+    files: &[KeystoreFile],
+    chain_id: u64,
+    ranges: &KeyRanges,
+) -> Vec<Result<(xmss::SecretKey, vrf::Key), String>> {
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let per_worker = files.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(per_worker)
+            .map(|chunk| {
+                let worker = scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|file| open_keystore(file, chain_id, ranges))
+                        .collect::<Vec<_>>()
+                });
+                (chunk.len(), worker)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|(count, worker)| {
+                // A worker that did not return: its keystores are refused, not left out.
+                worker.join().unwrap_or_else(|_| {
+                    (0..count)
+                        .map(|_| Err("it could not be opened".to_string()))
+                        .collect()
+                })
+            })
+            .collect()
+    })
+}
+
+/// Opens one keystore as ERC-8519's "Loading" has a signer do, and builds its key and its
+/// tree — from the caches beside it when they are the trees the keystore names, from the
+/// seeds otherwise.
+fn open_keystore(
+    file: &KeystoreFile,
+    chain_id: u64,
+    ranges: &KeyRanges,
+) -> Result<(xmss::SecretKey, vrf::Key), String> {
+    let text = std::fs::read_to_string(&file.keystore).map_err(|error| error.to_string())?;
+    let password = std::fs::read_to_string(&file.password)
+        .map_err(|error| format!("its password {}: {error}", file.password.display()))?;
+    // Naming a range is what asks for pruned keys: the ranges of a development network.
+    let pruning = ranges.xmss_leaves.is_some() || ranges.vrf_slots.is_some();
+    let opened = keystore::open(
+        &text,
+        password.trim_end_matches(['\r', '\n']),
+        chain_id,
+        pruning,
+    )?;
+    for (named, log_lifetime, flag) in [
+        (
+            &ranges.xmss_leaves,
+            opened.xmss_log_lifetime,
+            "--xmss-leaves",
+        ),
+        (&ranges.vrf_slots, opened.vrf_log_lifetime, "--vrf-slots"),
+    ] {
+        if let Some(named) = named
+            && xmss::log_lifetime(named) != Some(log_lifetime)
+        {
+            return Err(format!(
+                "its range is 0:{}, which is not {flag}",
+                (1u64 << log_lifetime) - 1
+            ));
+        }
+    }
+
+    let cache = file.keystore.with_extension("xmsscache");
+    let key = read_cache(
+        &cache,
+        opened.xmss_log_lifetime,
+        xmss::CACHE_LEVEL,
+        xmss::NODE_LENGTH,
+    )
+    .and_then(|nodes| {
+        let key = xmss::SecretKey::from_cache(opened.xmss_seed, &opened.pubkey, &nodes);
+        if key.is_none() {
+            tracing::warn!(cache = %cache.display(), "not the cache of the keystore's key; building the key");
+        }
+        key
+    });
+    let key = match key {
+        Some(key) => key,
+        None => {
+            let key = xmss::SecretKey::from_seed(opened.xmss_seed, opened.xmss_log_lifetime)
+                .ok_or("no leanXMSS key can be built over its leaves")?;
+            // The public parameter and the root, both: a seed of another key, or of
+            // another range, gives another.
+            if key.public_key() != opened.pubkey {
+                return Err("its pubkey is not the leanXMSS key of its seed".to_string());
+            }
+            write_cache(&cache, xmss::CACHE_LEVEL, &key.cache());
+            key
+        }
+    };
+
+    let cache = file.keystore.with_extension("vrfcache");
+    let level = vrf::cache_level(opened.vrf_log_lifetime);
+    let tree = read_cache(&cache, opened.vrf_log_lifetime, level, vrf::NODE_LENGTH).and_then(
+        |nodes| {
+            let tree = vrf::Key::from_cache(opened.vrf_seed, &opened.vrf_root, &nodes);
+            if tree.is_none() {
+                tracing::warn!(cache = %cache.display(), "not the cache of the keystore's VRF tree; building the tree");
+            }
+            tree
+        },
+    );
+    let tree = match tree {
+        Some(tree) => tree,
+        None => {
+            let last = u32::try_from((1u64 << opened.vrf_log_lifetime) - 1)
+                .map_err(|_| "no VRF tree can be built over its slots")?;
+            let tree = vrf::Key::pruned(opened.vrf_seed, 0..=last)
+                .ok_or("no VRF tree can be built over its slots")?;
+            if tree.root() != opened.vrf_root {
+                return Err("its vrf_root is not the root of its seed's VRF tree".to_string());
+            }
+            write_cache(&cache, level, &tree.cache());
+            tree
+        }
+    };
+    Ok((key, tree))
+}
+
+/// The nodes of the cache at `path`, when there is one and its header is that of the
+/// keystore's tree. A cache that is refused is said so: the start is then minutes longer.
+fn read_cache(path: &Path, log_lifetime: u32, level: u32, node: usize) -> Option<Vec<u8>> {
+    let file = std::fs::read(path).ok()?;
+    match keystore::cache_nodes(&file, log_lifetime, level, node) {
+        Ok(nodes) => Some(nodes.to_vec()),
+        Err(reason) => {
+            tracing::warn!(cache = %path.display(), %reason, "a cache is not read; building from the seed");
+            None
+        }
+    }
+}
+
+/// Writes the cache of a tree built from its seed where no file lies, so that the next
+/// start reads it. A cache that was refused is another tool's, and is left as it is.
+fn write_cache(path: &Path, level: u32, nodes: &[u8]) {
+    if path.exists() {
+        return;
+    }
+    if let Err(error) = std::fs::write(path, keystore::cache_file(level, nodes)) {
+        tracing::warn!(cache = %path.display(), %error, "a cache could not be written");
+    }
+}
+
 /// The key and the tree of each seed pair, built on every core: each takes seconds.
 fn build(
     seeds: &[([u8; 32], [u8; 32])],
@@ -495,6 +784,159 @@ mod tests {
         // An older source with a newer target would surround the vote just signed.
         assert!(signer.sign_attestation(5, 2, 6, &ROOT).is_none());
         assert!(signer.sign_attestation(5, 4, 5, &ROOT).is_some());
+    }
+
+    /// The pruned validator of ERC-8519 as the key tool lays a keystore out: four leaves,
+    /// eight slots, chain 12345.
+    fn keystore_directory(caches: bool) -> (tempfile::TempDir, KeyRanges) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let key = directory.path().join("keys/0xe286");
+        std::fs::create_dir_all(&key).expect("keys");
+        std::fs::create_dir_all(directory.path().join("secrets")).expect("secrets");
+        std::fs::write(key.join("voting-keystore.json"), keystore::tests::pruned())
+            .expect("keystore");
+        std::fs::write(
+            directory.path().join("secrets/0xe286"),
+            format!("{}\n", keystore::tests::PASSWORD),
+        )
+        .expect("password");
+        if caches {
+            std::fs::write(key.join("voting-keystore.xmsscache"), xmss_cache()).expect("cache");
+            std::fs::write(key.join("voting-keystore.vrfcache"), vrf_cache()).expect("cache");
+        }
+        let ranges = KeyRanges {
+            xmss_leaves: Some(0..=3),
+            vrf_slots: Some(0..=7),
+            first_leaf: None,
+        };
+        (directory, ranges)
+    }
+
+    /// "Pruned cache test vectors" of ERC-8519.
+    fn xmss_cache() -> Vec<u8> {
+        hex::decode("010d0000000003000000de475bc0e98c313618e30e17cb34f32e5701ae3e").expect("hex")
+    }
+
+    fn vrf_cache() -> Vec<u8> {
+        hex::decode(
+            "010200000000070000001260209ae35a612583aae5a9c8e70c6b928980ccab93c138cc6250df03b00d54\
+             f36f5e877f89ddc69c022e58f5ea471f40b8419894546f44f43ff52a889a27db4ed738c88643c3ff\
+             125b3fbd5aa4bab5",
+        )
+        .expect("hex")
+    }
+
+    fn files(directory: &Path) -> Vec<KeystoreFile> {
+        keystore_files(&directory.join("keys"), Some(&directory.join("secrets")))
+            .expect("one keystore and its password")
+    }
+
+    const PRUNED_PUBKEY: &str =
+        "e286c0b665d14c236e86e5bb44eecb2d059c40fb31264802dba2ecbe51cb73385e36bc95a8d91b54";
+    const PRUNED_VRF_ROOT: &str =
+        "365fafdde7525be731d78ac0bfdafb8cb593515d31a6052319eda46c5613efdb41fd9cb5c8cf4654";
+
+    #[test]
+    fn should_open_a_keystore_from_its_caches_and_sign_with_it() {
+        let (directory, ranges) = keystore_directory(true);
+        let files = files(directory.path());
+        assert_eq!(files.len(), 1);
+
+        let (key, tree) = open_keystore(&files[0], 12345, &ranges).expect("the keystore");
+
+        assert_eq!(hex::encode(key.public_key()), PRUNED_PUBKEY);
+        assert_eq!(hex::encode(tree.root()), PRUNED_VRF_ROOT);
+        assert_eq!(key.leaves(), 0..=3);
+        let signature = key.sign(&[9; 40], 3).expect("a leaf of the range");
+        assert!(xmss::verify(&key.public_key(), &[9; 40], &signature));
+        let reveal = tree.proof(7).expect("a slot of the range");
+        assert!(vrf::verify(&tree.root(), 7, &reveal));
+    }
+
+    #[test]
+    fn should_build_a_keystore_s_key_from_its_seed_and_write_the_caches() {
+        let (directory, ranges) = keystore_directory(false);
+        let files = files(directory.path());
+
+        let (key, tree) = open_keystore(&files[0], 12345, &ranges).expect("the keystore");
+
+        assert_eq!(hex::encode(key.public_key()), PRUNED_PUBKEY);
+        assert_eq!(hex::encode(tree.root()), PRUNED_VRF_ROOT);
+        // What was written is the cache the standard gives for this key, byte for byte.
+        let written = |extension: &str| {
+            std::fs::read(files[0].keystore.with_extension(extension)).expect("a cache")
+        };
+        assert_eq!(written("xmsscache"), xmss_cache());
+        assert_eq!(written("vrfcache"), vrf_cache());
+    }
+
+    #[test]
+    fn should_build_from_the_seed_when_a_cache_is_not_the_key_s_and_leave_it() {
+        let (directory, ranges) = keystore_directory(true);
+        let files = files(directory.path());
+        // A cache of a level that is not read, and one whose node is another tree's.
+        let mut level_ten = xmss_cache();
+        level_ten[1] = 10;
+        let mut forged = vrf_cache();
+        forged[20] ^= 1;
+        let xmss_path = files[0].keystore.with_extension("xmsscache");
+        let vrf_path = files[0].keystore.with_extension("vrfcache");
+        std::fs::write(&xmss_path, &level_ten).expect("cache");
+        std::fs::write(&vrf_path, &forged).expect("cache");
+
+        let (key, tree) = open_keystore(&files[0], 12345, &ranges).expect("the keystore");
+
+        assert_eq!(hex::encode(key.public_key()), PRUNED_PUBKEY);
+        assert_eq!(hex::encode(tree.root()), PRUNED_VRF_ROOT);
+        assert_eq!(std::fs::read(&xmss_path).expect("cache"), level_ten);
+        assert_eq!(std::fs::read(&vrf_path).expect("cache"), forged);
+    }
+
+    #[test]
+    fn should_refuse_a_keystore_of_other_ranges_or_of_another_network() {
+        let (directory, ranges) = keystore_directory(true);
+        let files = files(directory.path());
+        let refused = |chain_id: u64, ranges: &KeyRanges| {
+            open_keystore(&files[0], chain_id, ranges).expect_err("a refused keystore")
+        };
+
+        // Pruned, and no range was named: pruning was not asked for.
+        assert!(refused(12345, &KeyRanges::default()).contains("pruned"));
+        let other_leaves = KeyRanges {
+            xmss_leaves: Some(0..=7),
+            ..ranges.clone()
+        };
+        assert!(refused(12345, &other_leaves).contains("--xmss-leaves"));
+        let other_slots = KeyRanges {
+            vrf_slots: Some(0..=3),
+            ..ranges.clone()
+        };
+        assert!(refused(12345, &other_slots).contains("--vrf-slots"));
+        assert!(refused(1, &ranges).contains("DEPOSIT_CHAIN_ID"));
+    }
+
+    #[test]
+    fn should_need_a_password_for_every_keystore_of_a_directory() {
+        let (directory, _) = keystore_directory(true);
+        let keys = directory.path().join("keys");
+
+        let none = keystore_files(&keys, None).expect_err("no secrets directory");
+        assert!(none.contains("--validator-secrets"), "{none}");
+        std::fs::remove_file(directory.path().join("secrets/0xe286")).expect("password");
+        let missing = keystore_files(&keys, Some(&directory.path().join("secrets")))
+            .expect_err("no password");
+        assert!(missing.contains("no password"), "{missing}");
+        // A keystore beside the directory form, with its password as `<name>.txt`.
+        std::fs::rename(
+            keys.join("0xe286/voting-keystore.json"),
+            keys.join("flat.json"),
+        )
+        .expect("keystore");
+        std::fs::write(directory.path().join("secrets/flat.txt"), "password").expect("password");
+        let flat = keystore_files(&keys, Some(&directory.path().join("secrets")))
+            .expect("the flat keystore");
+        assert_eq!(flat.len(), 1);
+        assert!(flat[0].keystore.ends_with("flat.json"));
     }
 
     #[test]

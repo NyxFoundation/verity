@@ -39,6 +39,9 @@ pub struct NetworkSpec {
     pub electra_blob_parameters: BlobParameters,
     /// `SLOT_DURATION_MS`.
     pub slot_duration_ms: u64,
+    /// `DEPOSIT_CHAIN_ID`, when the file names it: the network a validator's keystore must
+    /// be of (`keystore`, ERC-8519).
+    pub deposit_chain_id: Option<u64>,
     /// What the state transition reads. A key the file leaves out keeps its mainnet value.
     pub chain: ChainConfig,
 }
@@ -300,6 +303,10 @@ impl NetworkSpec {
                 max_blobs_per_block: max_blobs_per_block_electra,
             },
             slot_duration_ms,
+            deposit_chain_id: match &raw.deposit_chain_id {
+                Some(value) => Some(value.uint("DEPOSIT_CHAIN_ID")?),
+                None => None,
+            },
             chain,
         })
     }
@@ -483,6 +490,8 @@ struct RawConfig {
     izar_fork_version: Option<Scalar>,
     #[serde(rename = "IZAR_FORK_EPOCH")]
     izar_fork_epoch: Option<Scalar>,
+    #[serde(rename = "DEPOSIT_CHAIN_ID")]
+    deposit_chain_id: Option<Scalar>,
     #[serde(rename = "CORE_SIZE")]
     core_size: Option<Scalar>,
     #[serde(rename = "ORBIT_SIZE")]

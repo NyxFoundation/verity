@@ -262,6 +262,17 @@ sha3 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
 
+# --- Keystores (beacon chain) ----------------------------------------------------------------
+# ERC-8519's keystore is ERC-2335's with a longer key: scrypt or PBKDF2 for the decryption
+# key, AES-256 in counter mode for the secret, and a password that is NFKD-normalized first.
+# `pbkdf2` 0.12 and `scrypt` 0.11 are the lines on the `sha2` 0.10 and `hmac` 0.12 above;
+# `aes` and `ctr` are the versions already in the tree behind libp2p and discv5.
+scrypt = { version = "0.11", default-features = false }
+pbkdf2 = "0.12"
+aes = "0.9"
+ctr = "0.10"
+unicode-normalization = "0.1"
+
 # --- Workspace members ---------------------------------------------------------------------
 # Declared here so a member's path appears in one place, like every external dependency.
 #
@@ -294,7 +305,9 @@ serde = { version = "1.0", features = ["derive"] }
 # YAML, for lean-quickstart's key manifest. A maintained fork of `serde_yaml`, which was
 # archived and now carries an unmaintained advisory that `deny.toml` refuses.
 serde_norway = "0.9.42"
-serde_json = "1.0"
+# `raw_value` keeps a number as it was written: ERC-8519 has a keystore's lifetimes be exact
+# integers, and `31.9999999999999999` is 32 once it is a float.
+serde_json = { version = "1.0", features = ["raw_value"] }
 
 # Dependencies are optimized even in dev and test builds; workspace members are not.
 #
