@@ -134,8 +134,20 @@ impl Scripted {
                 let _ = reply.send(Ok(held.cloned().map(Arc::new).collect()));
             }
             Command::Envelopes(BlocksQuery::Roots(roots), reply) => {
-                let held = roots.iter().filter_map(|root| self.envelopes.get(root));
+                let held = roots
+                    .iter()
+                    .filter_map(|root| self.envelopes.get(root).or_else(|| self.held.get(root)));
                 let _ = reply.send(Ok(held.cloned().map(Arc::new).collect()));
+            }
+            Command::PayloadProgress(root, reply) => {
+                let progress = if self.held.contains_key(&root) {
+                    PayloadProgress::AwaitsColumns
+                } else if self.envelopes.contains_key(&root) {
+                    PayloadProgress::Imported
+                } else {
+                    PayloadProgress::Missing
+                };
+                let _ = reply.send(Ok(progress));
             }
             Command::MissingColumns(root, reply) => {
                 let missing = self.lacks_column(&root).then_some(COLUMN);
@@ -205,7 +217,7 @@ impl Scripted {
             self.early.keep(slot, about, seen, reply);
             return;
         }
-        let verdict = self.judge(&seen.envelope);
+        let verdict = was_just_now(seen.seen_ms).and_then(|()| self.judge(&seen.envelope));
         let _ = reply.send(verdict);
         if verdict.is_ok() {
             let _ = self.import_or_hold(seen.envelope);
@@ -237,6 +249,13 @@ impl Scripted {
         let _ = self.taken.send(Taken::Payload(root));
         Ok(())
     }
+}
+
+/// A payload is voted on by when it arrived, so gossip has to say when.
+fn was_just_now(seen_ms: u64) -> Result<(), Invalid> {
+    (Clock::now_ms().abs_diff(seen_ms) < 10_000)
+        .then_some(())
+        .ok_or(Invalid("the envelope did not arrive just now"))
 }
 
 /// The signature this chain takes for a payload's.

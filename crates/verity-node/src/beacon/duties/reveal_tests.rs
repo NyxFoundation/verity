@@ -19,8 +19,8 @@ use verity_types::beacon::{ExecutionRequests, ForkDigest, SignedBeaconBlock};
 use verity_types::{Bytes32, ZERO_HASH};
 
 use super::*;
-use crate::beacon::chain::genesis;
 use crate::beacon::chain::scripted::{self, block, envelope};
+use crate::beacon::chain::{DATA_UNAVAILABLE, genesis};
 use crate::beacon::config::NetworkSpec;
 use crate::beacon::peer_tests::spec;
 use crate::beacon::signer::KeyRanges;
@@ -92,7 +92,9 @@ impl Node {
         let parent = block(SLOT.0 - 1, [0; 32], 0xa0, 0);
         let parent_root = helpers::root(&parent.message);
         let (chain, _) = scripted::spawn(parent);
-        let block = block(SLOT.0, parent_root, 0xa1, 0xa0);
+        let mut block = block(SLOT.0, parent_root, 0xa1, 0xa0);
+        let bid = &mut block.message.body.signed_execution_payload_bid.message;
+        bid.blob_kzg_commitments = vec![[0xc0; 48]; blobs].into();
         let mut envelope = envelope(helpers::root(&block.message), 0xa1).message;
         envelope.payload.slot_number = SLOT.0;
         envelope.execution_requests = ExecutionRequests::empty_pq();
@@ -414,6 +416,32 @@ async fn should_not_reveal_again_after_a_restart_what_is_out() {
     let (mut signer, mut payloads) = node.start();
     node.settled(&mut payloads, &mut signer).await;
     node.assert_nothing_heard().await;
+}
+
+/// The process stopped between sending the payload and its columns, and a peer gave the
+/// payload back. Its columns are still this node's to send.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_send_the_columns_after_a_restart_when_the_payload_waits_for_them() {
+    let mut node = Node::new(1, 1).await;
+    let (mut signer, mut payloads) = node.start();
+    assert!(node.sign_block(&mut signer));
+    payloads.owe(node.payload.clone());
+    node.publish_block().await;
+    assert_eq!(node.heard().await.0, GossipKind::BeaconBlock);
+    drop((signer, payloads));
+    let root = node.payload.block_root();
+    let given = SeenEnvelope::now(envelope(root, 0xa1));
+    let held = node.chain.import_envelope(given).await;
+    assert_eq!(held, Err(DATA_UNAVAILABLE));
+    assert!(
+        node.holds_payload().await,
+        "a peer that asks by root has it"
+    );
+
+    let (mut signer, mut payloads) = node.start();
+    payloads.look_after(&mut signer).await;
+    node.assert_payload_heard().await;
+    assert_eq!(node.heard().await.0, GossipKind::DataColumnSidecar(0));
 }
 
 /// The process stopped with the block signed for and never sent.

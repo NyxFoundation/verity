@@ -324,6 +324,11 @@ the gossip it validated, and finds its peers by discovery.*
     - **Out**: both column protocols are served from what is held. A proposer that
       self-builds extends the engine's blobs into cells (`compute_cells`; the proofs come
       from `engine_getPayloadV6`'s bundle), publishes all 128 sidecars and keeps its own.
+      Most of them may be out by then: a client whose execution client had the blobs sends
+      the columns it keeps as soon as it has the block (`specs/fulu/p2p-interface.md`,
+      "Distributed blob publishing"). `data columns published` counts those as
+      `out_already`, and gossipsub's warning of a duplicate is kept for what should have no
+      second sender, and for a column that was refused here.
       The envelope and the sidecars are published *before* the node verifies its own
       columns — the one place it publishes what it has not yet checked. The check takes
       seconds for a full block and the payload is due at the PTC's deadline; an engine
@@ -359,7 +364,9 @@ the gossip it validated, and finds its peers by discovery.*
     them with the store's own pruning at finalization. By range, blocks are those of the
     chain the head ends, and envelopes only those of payloads that chain went on with —
     the next block built on it, or the head is the full node
-    (`Store::canonical_payloads`); by root, whatever is held. `Status` therefore names the
+    (`Store::canonical_payloads`); by root, whatever is held, a verified payload that still
+    waits for its columns included (since 2027-01-02, #146): it was passed on, so a peer may
+    know that it is here. `Status` therefore names the
     finalized block's slot as `earliest_available_slot`, not the anchor's (and the slot
     after the anchor until finality passes it: the checkpoint brought the anchor's state,
     never its block). That is short of `MIN_EPOCHS_FOR_BLOCK_REQUESTS`: a node further
@@ -725,8 +732,8 @@ is not the hash of its header`.
 
 Running against Lighthouse (needs docker and [Kurtosis](https://docs.kurtosis.com/)):
 
-1. Start a devnet with ethereum-package: two `lighthouse` (`ethpandaops/lighthouse:unstable`)
-   + `geth` (`ethpandaops/geth:master`) participants, `gloas_fork_epoch: 0`, mainnet preset.
+1. Start a devnet with ethereum-package: two `lighthouse` (`ethpandaops/lighthouse:unstable`) and
+   `geth` (`ethpandaops/geth:master`) participants, `gloas_fork_epoch: 0`, mainnet preset.
 2. Copy `config.yaml` out of the enclave's genesis artifact; note a node's Beacon API port,
    its published TCP libp2p port, and its peer id (`/eth/v1/node/identity`).
 3. Wait for the first finalized epoch, then:

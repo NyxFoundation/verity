@@ -206,7 +206,8 @@ pub struct World {
     pub envelope: SignedExecutionPayloadEnvelope,
     /// The sidecar of every column.
     pub sidecars: Vec<DataColumnSidecar>,
-    _handle: ChainHandle,
+    /// Reaches the task only while it runs.
+    pub handle: ChainHandle,
 }
 
 impl World {
@@ -236,13 +237,21 @@ impl World {
             block,
             root,
             envelope,
-            _handle: handle,
+            handle,
         }
     }
 
     /// The moment `ms` milliseconds into [`SLOT`], in Unix milliseconds.
     pub fn at(&self, ms: u64) -> u64 {
         self.task.clock.start_ms(SLOT) + ms
+    }
+
+    /// Moves the wall clock to as far into `slot` as it is into its own now, and lets the
+    /// task find that.
+    pub fn move_to(&mut self, slot: Slot) {
+        let now = self.task.clock.position().0;
+        self.task.clock.genesis_time -= (slot.0 - now.0) * SLOT_MS / 1000;
+        self.task.step(Command::Ahead);
     }
 
     /// Hands the task a command, and back where its answer comes, if not at once.

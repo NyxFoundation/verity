@@ -199,7 +199,8 @@ extending this. Facts that break interop silently when wrong:
   finality is lost, with or without Verity on the network.
 - **The import of a payload waits for its data columns, its relay does not**
   (`chain/payloads.rs`): an envelope is judged and passed on once its block is here, and
-  then held, verified, until every custody column of the block is verified; the node asks
+  then held, verified and served by root (`ChainHandle::payload_progress` says which of the
+  two it is), until every custody column of the block is verified; the node asks
   the forwarding peer by root for the ones gossip did not bring. An envelope ahead of its
   block is kept unjudged, so what is kept is bounded per peer (`chain/early.rs`): do not
   keep one per block or a shared handful, a forgery then takes the real one's place. A

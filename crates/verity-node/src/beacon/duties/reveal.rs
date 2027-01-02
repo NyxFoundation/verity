@@ -11,13 +11,14 @@ use verity_chain::beacon::das;
 use verity_chain::beacon::fork_choice::PAYLOAD_DUE_BPS;
 use verity_chain::beacon::gossip::SEEN;
 use verity_crypto::kzg::Kzg;
+use verity_p2p::PublishError;
 use verity_p2p::beacon::{BeaconHandle, GossipKind, GossipTopic};
 use verity_types::Slot;
 use verity_types::beacon::{
     DataColumnSidecar, KzgProof, NUMBER_OF_COLUMNS, SignedExecutionPayloadEnvelope,
 };
 
-use super::super::chain::{BlocksQuery, ChainHandle, Clock, Gossip, SeenEnvelope};
+use super::super::chain::{BlocksQuery, ChainHandle, Clock, Gossip, PayloadProgress, SeenEnvelope};
 use super::super::config::ForkDigests;
 use super::super::signer::{Signature, Signer};
 use super::owed::{File, Payload};
@@ -166,15 +167,15 @@ impl Payloads {
 
     async fn standing(&self, payload: &Payload) -> Standing {
         let root = payload.block_root();
-        let query = || BlocksQuery::Roots(vec![root]);
         // A chain task too busy to answer is asked again the next time.
-        let (Ok(envelopes), Ok(blocks)) = (
-            self.chain.envelopes(query()).await,
-            self.chain.blocks(query()).await,
+        let (Ok(progress), Ok(blocks)) = (
+            self.chain.payload_progress(root).await,
+            self.chain.blocks(BlocksQuery::Roots(vec![root])).await,
         ) else {
             return Standing::Unknown;
         };
-        if !envelopes.is_empty() {
+        // One that waits for its columns is not out: nobody else may have them.
+        if progress == PayloadProgress::Imported {
             return Standing::Revealed;
         }
         let (now, _) = self.clock.position();
@@ -329,18 +330,29 @@ impl Reveal {
         if sidecars.is_empty() {
             return;
         }
-        let mut published = 0usize;
+        let (mut published, mut out_already, mut without_peer) = (0usize, 0usize, 0usize);
         for sidecar in sidecars {
-            // A subnet none of this node's peers is on has nobody to publish to.
             let topic = self.topic(GossipKind::DataColumnSidecar(sidecar.index as u8));
-            if self.network.publish(topic, sidecar.to_ssz()).await.is_ok() {
-                published += 1;
+            match self.network.publish(topic, sidecar.to_ssz()).await {
+                Ok(()) => published += 1,
+                // A peer whose execution client had the blobs was first.
+                Err(PublishError::ColumnOut) => out_already += 1,
+                // A subnet none of this node's peers is on has nobody to publish to.
+                Err(PublishError::InsufficientPeers) => without_peer += 1,
+                Err(error) => tracing::warn!(
+                    slot = self.payload.slot().0,
+                    index = sidecar.index,
+                    %error,
+                    "data column not published"
+                ),
             }
         }
         tracing::info!(
             slot = self.payload.slot().0,
             blobs = self.payload.blobs.len(),
             published,
+            out_already,
+            without_peer,
             "data columns published"
         );
     }

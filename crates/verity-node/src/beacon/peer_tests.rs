@@ -102,9 +102,16 @@ fn column(root: Bytes32) -> DataColumnSidecar {
     }
 }
 
-/// A peer on the topics of every digest, which serves `payloads` and any block's column by
-/// root, and no range.
-async fn peer(payloads: Vec<SignedExecutionPayloadEnvelope>) -> (BeaconHandle, Reports) {
+/// What a peer gives to who asks by root. It serves no range.
+#[derive(Default)]
+struct Serves {
+    payloads: Vec<SignedExecutionPayloadEnvelope>,
+    /// How many requests it has no column for; then it has any block's.
+    no_column_for: usize,
+}
+
+/// A peer on the topics of every digest.
+async fn peer(mut serves: Serves) -> (BeaconHandle, Reports) {
     let on = |kind| [0, 1, 3].map(|epoch| GossipTopic::new(kind, digest(epoch)));
     let mut config = config(GossipKind::ALL.into_iter().flat_map(on).collect());
     config.waggle = on(GossipKind::AggregateAndProof).to_vec();
@@ -121,7 +128,8 @@ async fn peer(payloads: Vec<SignedExecutionPayloadEnvelope>) -> (BeaconHandle, R
                     request, channel, ..
                 } => {
                     let chunks = match &request {
-                        Request::EnvelopesByRoot(roots) => payloads
+                        Request::EnvelopesByRoot(roots) => serves
+                            .payloads
                             .iter()
                             .filter(|held| roots.contains(&held.message.beacon_block_root))
                             .map(|held| Chunk {
@@ -129,6 +137,10 @@ async fn peer(payloads: Vec<SignedExecutionPayloadEnvelope>) -> (BeaconHandle, R
                                 payload: held.to_ssz(),
                             })
                             .collect(),
+                        Request::ColumnsByRoot(_) if serves.no_column_for > 0 => {
+                            serves.no_column_for -= 1;
+                            Vec::new()
+                        }
                         Request::ColumnsByRoot(wanted) => wanted
                             .iter()
                             .map(|wanted| Chunk {
@@ -171,6 +183,15 @@ impl Scene {
         anchor: SignedBeaconBlock,
         payloads: Vec<SignedExecutionPayloadEnvelope>,
     ) -> Self {
+        let serves = Serves {
+            payloads,
+            ..Serves::default()
+        };
+        Self::beside(slot, anchor, serves).await
+    }
+
+    /// The same, with a peer that gives what `serves` says.
+    async fn beside(slot: Slot, anchor: SignedBeaconBlock, serves: Serves) -> Self {
         let now_s = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("after 1970")
@@ -223,7 +244,7 @@ impl Scene {
         };
         tokio::spawn(task.run());
 
-        let (peer, reports) = peer(payloads).await;
+        let (peer, reports) = peer(serves).await;
         handle.dial(reports.address).await.expect("a dial");
         Self {
             clock,
@@ -555,6 +576,56 @@ async fn should_pass_on_a_payload_before_its_columns_are_here() {
         scene.asked.try_recv(),
         Ok(Request::ColumnsByRoot(_))
     ));
+}
+
+/// Who it was passed on to may ask for it, and scores an empty answer down.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_give_a_payload_whose_columns_never_come_to_a_peer_that_asks() {
+    let anchor = block(9, [0; 32], 0xa0, 0);
+    let proposal = Proposal::on(&anchor, true);
+    let root = root(&proposal.block);
+    let serves = Serves {
+        no_column_for: usize::MAX,
+        ..Serves::default()
+    };
+    let mut scene = Scene::beside(ELSEWHERE, anchor, serves).await;
+    scene.at(ELSEWHERE, 20).await;
+    scene.gossip_block(&proposal.block).await;
+    assert_eq!(scene.take().await, Taken::Block(root));
+    scene.gossip_payload(&proposal.payload).await;
+    let request = Request::EnvelopesByRoot(vec![root].try_into().expect("one root"));
+    match scene.peer.request(scene.node, request).await {
+        Ok(Response::Chunks(chunks)) => {
+            let given: Vec<_> = chunks.into_iter().map(|chunk| chunk.payload).collect();
+            assert_eq!(given, [proposal.payload.to_ssz()]);
+        }
+        other => panic!("no payload: {other:?}"),
+    }
+    assert!(scene.taken.try_recv().is_err(), "it is not imported");
+}
+
+/// The peer has no column yet when it is asked first. The envelope is here: it is the
+/// columns that are asked for again.
+#[tokio::test(flavor = "multi_thread")]
+async fn should_ask_for_the_columns_again_when_a_payload_still_waits_for_them() {
+    let anchor = block(9, [0; 32], 0xa0, 0);
+    let proposal = Proposal::on(&anchor, true);
+    let root = root(&proposal.block);
+    let serves = Serves {
+        no_column_for: 1,
+        payloads: vec![proposal.payload.clone()],
+    };
+    let mut scene = Scene::beside(ELSEWHERE, anchor, serves).await;
+    scene.at(ELSEWHERE, 20).await;
+    scene.gossip_block(&proposal.block).await;
+    scene.gossip_payload(&proposal.payload).await;
+    assert_eq!(scene.take().await, Taken::Block(root));
+    assert_eq!(scene.take().await, Taken::Payload(root));
+    for _ in 0..2 {
+        let asked = scene.asked.try_recv();
+        assert!(matches!(asked, Ok(Request::ColumnsByRoot(_))), "{asked:?}");
+    }
+    assert!(scene.asked.try_recv().is_err(), "the envelope was here");
 }
 
 /// Gossip brings no column here: the peer that forwarded the payload is asked for it.
